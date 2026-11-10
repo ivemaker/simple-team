@@ -1,0 +1,10 @@
+{
+  "name": "Remix Remix SimpleTeam",
+  "description": "Минималистичный бесконечный холст для команды",
+  "requestFramePermissions": [
+    "microphone"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

@@ -1,0 +1,8955 @@
+import { useTranslation } from "react-i18next";
+import i18n, { translateDbError } from "../i18n";
+import { LanguageSwitch } from "./LanguageSwitch";
+import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
+import { Card, Room, BreadcrumbItem, CanvasTransform, Profile, SharedPinCard, CardAttachment, Label, TaskStatus, RoomPreview, RoomMemberInfo, ChecklistItem } from '../types';
+import { CardItem } from './CardItem';
+import { MediaPreviewModal } from './MediaPreviewModal';
+import { FloatingSelectionMenu } from './FloatingSelectionMenu';
+import { Breadcrumbs } from './Breadcrumbs';
+import { Minimap } from './Minimap';
+import { MyTasksView } from './MyTasksView';
+import { AiUsageDashboard } from './AiUsageDashboard';
+import { AgentChatPanel } from './AgentChatPanel';
+import { ShareRoomModal } from './ShareRoomModal';
+import { resolveRoomBreadcrumbs } from '../utils/roomHierarchy';
+import { displayRootTitle } from '../utils/displayRootTitle';
+import { calculateHomeView } from '../utils/canvasMath';
+import { cameraController } from '../utils/cameraController';
+import { computeArrangedPositions, ArrangeMode, CardPositionItem } from '../utils/arrangeCards';
+import { buildArrangeUnits, computeExpandedStickerBounds } from '../utils/arrangeUnits';
+import { parseCardContent } from '../utils/cardMetadata';
+import { getSupabase } from '../lib/supabase';
+import { getNextAvailableCardTitle } from '../lib/cardTitleService';
+import { deleteCardAttachmentsFolder, uploadRawMedia, triggerAttachmentProcess, uploadCardAttachment, RawMediaUploadResult } from '../lib/storageService';
+import { fetchRoomsPreview, fetchRoomsMembers } from '../lib/cardMediaService';
+import { fetchSingleRoomMembers } from '../lib/roomMembersService';
+import { moveChecklistItem, checklistItemToCard, moveCardsIntoCard, cardsToChecklistItems, normalizeChecklist, visibleToRawPosition } from '../lib/checklistService';
+
+import * as htmlToImage from 'html-to-image';
+import { SKETCH_ASPECT_RATIO } from './AppleDrawingModal';
+import { StickerItem } from './StickerItem';
+import { ConfirmDialog } from './ConfirmDialog';
+import { Minus, Plus, RotateCcw, RotateCw, LogOut, CheckSquare, Bot, UserPlus, Users, BarChart3, Network, Shield, Camera, X, Loader2, ChevronDown, Layers, Upload, Check, AlertCircle, HelpCircle, Keyboard, MousePointer, Zap } from 'lucide-react';
+import { APP_VERSION } from '../version';
+
+interface CanvasProps {
+  userEmail?: string;
+  userId?: string;
+  onSignOut?: () => void;
+  isOfflineDemo?: boolean;
+  onOpenMemoryMap?: (roomId: string, roomTitle: string) => void;
+  onOpenAdmin?: () => void;
+  initialFocusTarget?: { cardId: string; roomId: string } | null;
+  onClearInitialFocusTarget?: () => void;
+}
+
+const HINTS_KEYS = [
+  "doubleClick",
+  "cornerArrow",
+  "showAll",
+  "focus",
+  "undoRedo",
+  "pasteFiles",
+  "holdSpace",
+  "dragInto",
+  "stickerTool",
+];
+
+// Shared constant for empty arrays across renders
+const EMPTY_ARRAY: any[] = [];
+
+// LocalStorage camera helper functions
+const getCameraStorageKey = (roomId: string) => `simpleteam:camera:${roomId}`;
+
+const loadSavedCamera = (roomId: string): CanvasTransform | null => {
+  try {
+    const raw = localStorage.getItem(getCameraStorageKey(roomId));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (
+      typeof parsed.x === 'number' &&
+      typeof parsed.y === 'number' &&
+      (typeof parsed.zoom === 'number' || typeof parsed.scale === 'number')
+    ) {
+      return {
+        x: parsed.x,
+        y: parsed.y,
+        scale: typeof parsed.zoom === 'number' ? parsed.zoom : parsed.scale,
+      };
+    }
+  } catch (err) {
+    console.error('Failed to load camera from localStorage:', err);
+  }
+  return null;
+};
+
+const persistCamera = (roomId: string, camera: CanvasTransform) => {
+  try {
+    localStorage.setItem(
+      getCameraStorageKey(roomId),
+      JSON.stringify({ x: camera.x, y: camera.y, zoom: camera.scale })
+    );
+  } catch (err) {
+    console.error('Failed to save camera to localStorage:', err);
+  }
+};
+
+
+
+interface RoomMemoryCacheEntry {
+  cards: Card[];
+  previews: Record<string, RoomPreview>;
+  members: Record<string, RoomMemberInfo[]>;
+  savedAt: number;
+}
+
+const roomMemoryCache = new Map<string, RoomMemoryCacheEntry>();
+
+function setRoomMemoryCache(roomId: string, entry: RoomMemoryCacheEntry) {
+  if (roomMemoryCache.has(roomId)) {
+    roomMemoryCache.delete(roomId);
+  } else if (roomMemoryCache.size >= 30) {
+    const oldestKey = roomMemoryCache.keys().next().value;
+    if (oldestKey) roomMemoryCache.delete(oldestKey);
+  }
+  roomMemoryCache.set(roomId, entry);
+}
+
+function getRoomMemoryCache(roomId: string): RoomMemoryCacheEntry | undefined {
+  const entry = roomMemoryCache.get(roomId);
+  if (entry) {
+    roomMemoryCache.delete(roomId);
+    roomMemoryCache.set(roomId, entry);
+  }
+  return entry;
+}
+
+export const Canvas: React.FC<CanvasProps> = ({
+  userEmail,
+  userId,
+  onSignOut,
+  isOfflineDemo = false,
+  onOpenMemoryMap,
+  onOpenAdmin,
+  initialFocusTarget,
+  onClearInitialFocusTarget,
+}) => {
+  const { t } = useTranslation();
+  // Current active room state
+  const [currentRoomId, setCurrentRoomId] = useState<string | null>(null);
+  const [userRootRoomId, setUserRootRoomId] = useState<string | null>(null);
+  const userRootRoomIdRef = useRef<string | null>(userRootRoomId);
+  userRootRoomIdRef.current = userRootRoomId;
+  const [roomHistory, setRoomHistory] = useState<string[]>([]);
+  const [roomsCache, setRoomsCache] = useState<Record<string, Room>>({});
+  const roomsCacheRef = useRef<Record<string, Room>>(roomsCache);
+  roomsCacheRef.current = roomsCache;
+  const [breadcrumbs, setBreadcrumbs] = useState<BreadcrumbItem[]>([]);
+  const [cards, setCards] = useState<Card[]>([]);
+  const [sharedPins, setSharedPins] = useState<SharedPinCard[]>([]);
+  const sharedPinsRef = useRef<SharedPinCard[]>(sharedPins);
+  sharedPinsRef.current = sharedPins;
+  const [loadingRoom, setLoadingRoom] = useState(true);
+  const [isRoomLoading, setIsRoomLoading] = useState(false);
+  const roomLoadSeqRef = useRef<number>(0);
+
+  // Zoom / Pan state
+  const [transform, setTransform] = useState<CanvasTransform>({ x: 0, y: 0, scale: 1 });
+  const scaleRef = useRef<number>(transform.scale);
+  scaleRef.current = transform.scale;
+  const pendingTransformRef = useRef<CanvasTransform | null>(null);
+  const transformRafRef = useRef<number | null>(null);
+
+  const scheduleTransform = useCallback((updater: (prev: CanvasTransform) => CanvasTransform) => {
+    const current = pendingTransformRef.current || transformRef.current;
+    const next = updater(current);
+    pendingTransformRef.current = next;
+    transformRef.current = next;
+    scaleRef.current = next.scale;
+
+    if (transformRafRef.current === null) {
+      transformRafRef.current = requestAnimationFrame(() => {
+        transformRafRef.current = null;
+        if (pendingTransformRef.current) {
+          setTransform(pendingTransformRef.current);
+          pendingTransformRef.current = null;
+        }
+      });
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (transformRafRef.current !== null) {
+        cancelAnimationFrame(transformRafRef.current);
+        transformRafRef.current = null;
+      }
+    };
+  }, []);
+  const [isPanning, setIsPanning] = useState(false);
+  const [syncStatus, setSyncStatus] = useState<'synced' | 'saving' | 'offline' | 'error'>('synced');
+  const [selectedCardId, setSelectedCardId] = useState<string | null>(null);
+  const [selectedCardIds, setSelectedCardIds] = useState<Set<string>>(new Set());
+  const selectedCardIdsRef = useRef<Set<string>>(selectedCardIds);
+  selectedCardIdsRef.current = selectedCardIds;
+  const [draggingCardIds, setDraggingCardIds] = useState<Set<string>>(new Set());
+  const draggingCardIdsRef = useRef<Set<string>>(draggingCardIds);
+  draggingCardIdsRef.current = draggingCardIds;
+  const [isModifierHeld, setIsModifierHeld] = useState(false);
+  const [selectionBox, setSelectionBox] = useState<{
+    startX: number;
+    startY: number;
+    currentX: number;
+    currentY: number;
+  } | null>(null);
+  const [activeTool, setActiveTool] = useState<'select' | 'sticker'>('select');
+  const [stickerDrawBox, setStickerDrawBox] = useState<{
+    startX: number;
+    startY: number;
+    currentX: number;
+    currentY: number;
+  } | null>(null);
+  const [highlightedStickerId, setHighlightedStickerId] = useState<string | null>(null);
+  const multiDragStartPosRef = useRef<Map<string, { x: number; y: number }> | null>(null);
+
+  // Separate normal cards and stickers
+  const stickerCards = useMemo(() => cards.filter((c) => c.type === 'sticker'), [cards]);
+  const normalCards = useMemo(() => cards.filter((c) => c.type !== 'sticker'), [cards]);
+
+  // Projected bounds for sticker highlighted as drag target
+  const projectedStickerBounds = useMemo(() => {
+    if (!highlightedStickerId) return null;
+    const sticker = cards.find((c) => c.id === highlightedStickerId);
+    if (!sticker) return null;
+    const draggedNormalCardIds = Array.from(draggingCardIds).filter((id) =>
+      cards.some((c) => c.id === id && c.type !== 'sticker')
+    );
+    if (draggedNormalCardIds.length === 0) return null;
+
+    const tempPosMap = new Map<string, { pos_x: number; pos_y: number; width?: number; height?: number }>();
+    draggedNormalCardIds.forEach((id) => {
+      const c = cards.find((card) => card.id === id);
+      if (c) {
+        tempPosMap.set(id, { pos_x: c.pos_x, pos_y: c.pos_y, width: c.width, height: c.height });
+      }
+    });
+    return computeExpandedStickerBounds(sticker, cards, tempPosMap, draggedNormalCardIds);
+  }, [highlightedStickerId, cards, draggingCardIds]);
+
+  // Helper to find the smallest live sticker covering a canvas point
+  const findStickerAtCanvasCoords = useCallback(
+    (cx: number, cy: number, tempMovedPositions?: Map<string, { pos_x: number; pos_y: number }>): string | null => {
+      const aliveStickers = cardsRef.current.filter((s) => s.type === 'sticker' && !s.deleted_at);
+      const candidates: Card[] = [];
+      for (const s of aliveStickers) {
+        const sPos = (tempMovedPositions && tempMovedPositions.get(s.id)) || { pos_x: s.pos_x, pos_y: s.pos_y };
+        const sW = s.width || 480;
+        const sH = s.height || 320;
+        if (cx >= sPos.pos_x && cx <= sPos.pos_x + sW && cy >= sPos.pos_y && cy <= sPos.pos_y + sH) {
+          candidates.push(s);
+        }
+      }
+      if (candidates.length === 0) return null;
+      candidates.sort((a, b) => {
+        const areaA = (a.width || 480) * (a.height || 320);
+        const areaB = (b.width || 480) * (b.height || 320);
+        return areaA - areaB;
+      });
+      return candidates[0].id;
+    },
+    []
+  );
+
+  // Drag over empty canvas with files state (ghost 240x160 under cursor)
+  const [canvasFileDragOver, setCanvasFileDragOver] = useState<{
+    clientX: number;
+    clientY: number;
+    fileCount: number;
+  } | null>(null);
+
+  // Client-side placeholders with upload progress during batch file upload
+  const [uploadPlaceholders, setUploadPlaceholders] = useState<
+    Array<{
+      id: string;
+      name: string;
+      posX: number;
+      posY: number;
+      width: number;
+      height: number;
+      progress: number;
+      previewUrl?: string;
+    }>
+  >([]);
+
+  // Color Labels state
+  const [labels, setLabels] = useState<Label[]>([]);
+
+  // Room members list for task assignment (loaded per room via get_room_members)
+  const [roomMembers, setRoomMembers] = useState<Profile[]>([]);
+
+  // Toast notifications (e.g. for Undo/Redo feedback)
+  interface ToastState {
+    text: string;
+    onUndo?: () => void;
+    undoLabel?: string;
+  }
+  const [toastState, setToastState] = useState<ToastState | null>(null);
+  const toastTimerRef = useRef<any>(null);
+
+  const showToast = useCallback((msg: string, onUndo?: () => void, undoLabel?: string) => {
+    let cleanMsg = msg;
+    cleanMsg = translateDbError(msg);
+    if (
+      msg.toLowerCase().includes("\u043d\u0435\u0442 \u043f\u0440\u0430\u0432") ||
+      msg.includes("permission denied") ||
+      msg.includes("row-level security") ||
+      msg.includes("42501")
+    ) {
+      cleanMsg = i18n.t("toasts.viewOnlyRejected", "View only: action rejected");
+    }
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    setToastState({ text: cleanMsg, onUndo, undoLabel });
+    toastTimerRef.current = setTimeout(() => {
+      setToastState(null);
+    }, onUndo ? 6000 : 2500);
+  }, []);
+
+  // "My Tasks" full screen state
+  const [showMyTasks, setShowMyTasks] = useState(false);
+  const pendingCardFocusRef = useRef<Card | null>(null);
+
+  // Room role for current user: 'owner' | 'editor' | 'viewer'
+  const [currentRoomRole, setCurrentRoomRole] = useState<'owner' | 'editor' | 'viewer' | null>('owner');
+  const isViewer = currentRoomRole === 'viewer';
+  const canEditRoom = !isViewer;
+
+  // Active checklist item drag state
+  const [activeChecklistDrag, setActiveChecklistDrag] = useState<{
+    srcCardId: string;
+    groupId: string;
+    item: ChecklistItem;
+    itemIdx: number;
+    startX: number;
+    startY: number;
+    currentX: number;
+    currentY: number;
+    isDragging: boolean;
+    target: {
+      type: 'item_slot' | 'group_header' | 'card' | 'canvas' | 'forbidden';
+      targetCardId?: string;
+      targetListId?: string | null;
+      position?: number | null;
+      stickerId?: string | null;
+      canvasX?: number;
+      canvasY?: number;
+    } | null;
+  } | null>(null);
+
+  const checklistDragRef = useRef(activeChecklistDrag);
+  checklistDragRef.current = activeChecklistDrag;
+  const checklistDragGhostRef = useRef<HTMLDivElement | null>(null);
+
+  // Active hover target during normal card drag for absorb / move inside
+  const [activeCardDragHoverTarget, setActiveCardDragHoverTarget] = useState<{
+    type: 'checklist_slot' | 'checklist_header' | 'card_drop_inside';
+    targetCardId: string;
+    targetListId?: string | null;
+    position?: number | null;
+    allSimple?: boolean;
+    clientX: number;
+    clientY: number;
+  } | null>(null);
+
+  const activeCardDragHoverTargetRef = useRef(activeCardDragHoverTarget);
+  activeCardDragHoverTargetRef.current = activeCardDragHoverTarget;
+
+  // Tombstones & Locks against UI flickering (Task 2a & 2b)
+  const recentlyDeletedRef = useRef<Map<string, number>>(new Map());
+  const pendingCardsRef = useRef<Set<string>>(new Set());
+  const reloadSeqRef = useRef<number>(0);
+  const [confirmingCardDropIds, setConfirmingCardDropIds] = useState<Set<string>>(new Set());
+  const [confirmDialog, setConfirmDialog] = useState<{
+    isOpen: boolean;
+    title: string;
+    message?: string;
+    confirmLabel?: string;
+    cancelLabel?: string;
+    isDestructive?: boolean;
+    onConfirm: () => void;
+    onCancel?: () => void;
+  } | null>(null);
+
+  const isRecentlyDeleted = useCallback((id: string): boolean => {
+    const ts = recentlyDeletedRef.current.get(id);
+    if (!ts) return false;
+    if (Date.now() - ts < 10000) {
+      return true;
+    }
+    recentlyDeletedRef.current.delete(id);
+    return false;
+  }, []);
+
+  // Smooth programmatic movement transition (280ms cubic-bezier(0.32, 0.72, 0, 1))
+  const [animatingCardIds, setAnimatingCardIds] = useState<Set<string>>(new Set());
+  const triggerCardPositionAnimation = useCallback((cardIds: string[]) => {
+    if (!cardIds || cardIds.length === 0) return;
+    const prefersReducedMotion =
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    if (prefersReducedMotion) return;
+
+    setAnimatingCardIds((prev) => {
+      const next = new Set(prev);
+      cardIds.forEach((id) => next.add(id));
+      return next;
+    });
+
+    window.setTimeout(() => {
+      setAnimatingCardIds((prev) => {
+        const next = new Set(prev);
+        cardIds.forEach((id) => next.delete(id));
+        return next;
+      });
+    }, 320);
+  }, []);
+
+  // Refetch only specific affected cards instead of full room reload (Task 3g)
+  const refetchSpecificCards = useCallback(
+    async (ids: string[]) => {
+      const validIds = ids.filter((id) => !isRecentlyDeleted(id));
+      if (validIds.length === 0 || isOfflineDemo || !currentRoomId) return;
+      const supabase = getSupabase();
+      if (!supabase) return;
+
+      try {
+        const { data, error } = await supabase
+          .from('cards')
+          .select('*, labels:label_id(name, color)')
+          .in('id', validIds)
+          .is('deleted_at', null);
+
+        if (error) {
+          console.warn('Error refetching specific cards:', error);
+          return;
+        }
+
+        if (data) {
+          setCards((prev) => {
+            const dataMap = new Map(data.map((c: any) => [c.id, c]));
+            const updated = prev.map((c) => {
+              const fresh = dataMap.get(c.id);
+              if (!fresh) return c;
+              dataMap.delete(c.id);
+              return {
+                ...c,
+                ...fresh,
+                media: c.media,
+                attachments: c.attachments,
+                coverDisabled: c.coverDisabled,
+              };
+            });
+            for (const remaining of dataMap.values()) {
+              if (
+                remaining.room_id === currentRoomId &&
+                !remaining.deleted_at &&
+                !isRecentlyDeleted(remaining.id) &&
+                !updated.some((c) => c.id === remaining.id)
+              ) {
+                updated.push(remaining);
+              }
+            }
+            return updated;
+          });
+        }
+      } catch (err) {
+        console.warn('Unexpected error refetching specific cards:', err);
+      }
+    },
+    [isOfflineDemo, currentRoomId, isRecentlyDeleted]
+  );
+
+  const isCardSimple = useCallback((c: Card, preview?: RoomPreview): boolean => {
+    if (c.type === 'sticker') return false;
+    if (c.media) return false;
+    if (c.attachments && c.attachments.length > 0) return false;
+    if (c.body && c.body.trim().length > 0) return false;
+    if (c.checklist && Array.isArray(c.checklist)) {
+      const hasItems = (c.checklist as any[]).some((g) => {
+        if ('items' in g && Array.isArray(g.items)) return g.items.length > 0;
+        return true;
+      });
+      if (hasItems) return false;
+    }
+    if (c.child_room_id && preview && preview.totalCount > 0) return false;
+    return true;
+  }, []);
+
+  const handleStartDragChecklistItem = useCallback(
+    (
+      e: React.PointerEvent,
+      cardId: string,
+      groupId: string,
+      item: ChecklistItem,
+      itemIdx: number
+    ) => {
+      if (!canEditRoom) return;
+      e.stopPropagation();
+      e.preventDefault();
+
+      const initialDrag = {
+        srcCardId: cardId,
+        groupId,
+        item,
+        itemIdx,
+        startX: e.clientX,
+        startY: e.clientY,
+        currentX: e.clientX,
+        currentY: e.clientY,
+        isDragging: false,
+        target: null,
+      };
+
+      checklistDragRef.current = initialDrag;
+      setActiveChecklistDrag(initialDrag);
+    },
+    [canEditRoom]
+  );
+
+  // AI Usage Dashboard state & owner role check
+  const [showAiDashboard, setShowAiDashboard] = useState(false);
+  const [showShortcutsModal, setShowShortcutsModal] = useState(false);
+  const [randomHintKey, setRandomHintKey] = useState<string>("doubleClick");
+  const [currentUserRole, setCurrentUserRole] = useState<string | null>(null);
+  const [showProfileMenu, setShowProfileMenu] = useState(false);
+  const [hasSavedDropChoice, setHasSavedDropChoice] = useState(false);
+  const profileMenuRef = useRef<HTMLDivElement | null>(null);
+
+  // Random hint updates whenever room changes
+  useEffect(() => {
+    if (!currentRoomId) return;
+    const nextIdx = Math.floor(Math.random() * HINTS_KEYS.length);
+    setRandomHintKey(HINTS_KEYS[nextIdx]);
+  }, [currentRoomId]);
+
+  useEffect(() => {
+    if (!showShortcutsModal) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setShowShortcutsModal(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [showShortcutsModal]);
+
+  useEffect(() => {
+    if (!showProfileMenu) return;
+    try {
+      setHasSavedDropChoice(Boolean(localStorage.getItem('simpleteam.dropOnMediaCard')));
+    } catch {
+      setHasSavedDropChoice(false);
+    }
+    const handleClickOutside = (e: MouseEvent) => {
+      if (profileMenuRef.current && !profileMenuRef.current.contains(e.target as Node)) {
+        setShowProfileMenu(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, [showProfileMenu]);
+
+  useEffect(() => {
+    if (!userId || isOfflineDemo) return;
+    const supabase = getSupabase();
+    if (!supabase) return;
+    supabase
+      .from('profiles')
+      .select('role')
+      .eq('id', userId)
+      .maybeSingle()
+      .then(({ data }) => {
+        if (data?.role) {
+          setCurrentUserRole(data.role);
+        }
+      });
+  }, [userId, isOfflineDemo]);
+
+  // Load labels: system labels (owner_id is null) + user custom labels (owner_id = userId)
+  const loadLabels = useCallback(async () => {
+    if (isOfflineDemo) {
+      setLabels([
+        { id: "sys-red", owner_id: null, name: i18n.t("labels.red", "Red"), color: "#ef4444", sort_order: 1 },
+        { id: "sys-orange", owner_id: null, name: i18n.t("labels.orange", "Orange"), color: "#f97316", sort_order: 2 },
+        { id: "sys-yellow", owner_id: null, name: i18n.t("labels.yellow", "Yellow"), color: "#eab308", sort_order: 3 },
+        { id: "sys-green", owner_id: null, name: i18n.t("labels.green", "Green"), color: "#22c55e", sort_order: 4 },
+        { id: "sys-blue", owner_id: null, name: i18n.t("labels.blue", "Blue"), color: "#3b82f6", sort_order: 5 },
+        { id: "sys-purple", owner_id: null, name: i18n.t("labels.purple", "Purple"), color: "#a855f7", sort_order: 6 },
+      ]);
+      return;
+    }
+
+    const supabase = getSupabase();
+    if (!supabase) return;
+
+    try {
+      const query = userId
+        ? supabase.from('labels').select('*').or(`owner_id.is.null,owner_id.eq.${userId}`).order('sort_order', { ascending: true })
+        : supabase.from('labels').select('*').is('owner_id', null).order('sort_order', { ascending: true });
+
+      const { data, error } = await query;
+      if (!error && data) {
+        setLabels(data as Label[]);
+      }
+    } catch (err) {
+      console.error('Failed to load labels:', err);
+    }
+  }, [userId, isOfflineDemo]);
+
+  useEffect(() => {
+    loadLabels();
+  }, [loadLabels]);
+
+  const handleCreateLabel = useCallback(
+    async (name: string, color: string): Promise<Label | null> => {
+      if (isOfflineDemo) {
+        const newLbl: Label = {
+          id: `custom-${Date.now()}`,
+          owner_id: userId || 'demo-user',
+          name,
+          color,
+          sort_order: labels.length + 1,
+        };
+        setLabels((prev) => [...prev, newLbl]);
+        return newLbl;
+      }
+
+      const supabase = getSupabase();
+      if (!supabase || !userId) return null;
+
+      try {
+        const { data, error } = await supabase
+          .from('labels')
+          .insert({
+            owner_id: userId,
+            name,
+            color,
+            sort_order: labels.length + 1,
+          })
+          .select()
+          .single();
+
+        if (error) {
+          console.error('Error creating label:', error);
+          return null;
+        }
+
+        const created = data as Label;
+        setLabels((prev) => [...prev, created]);
+        return created;
+      } catch (err) {
+        console.error('Create label error:', err);
+        return null;
+      }
+    },
+    [userId, isOfflineDemo, labels.length]
+  );
+
+  const handleDeleteLabel = useCallback(
+    async (labelId: string) => {
+      setCards((prev) =>
+        prev.map((c) => (c.label_id === labelId ? { ...c, label_id: null } : c))
+      );
+
+      if (isOfflineDemo) {
+        setLabels((prev) => prev.filter((l) => l.id !== labelId));
+        return;
+      }
+
+      const supabase = getSupabase();
+      if (!supabase) return;
+
+      try {
+        await supabase.from('cards').update({ label_id: null }).eq('label_id', labelId);
+        await supabase.from('labels').delete().eq('id', labelId);
+        setLabels((prev) => prev.filter((l) => l.id !== labelId));
+      } catch (err) {
+        console.error('Delete label error:', err);
+      }
+    },
+    [isOfflineDemo]
+  );
+
+  // Room AI Agent side chat panel state
+  const [showAgentChat, setShowAgentChat] = useState(false);
+
+  // Cards pulse highlight when used by agent
+  const [highlightedCardIds, setHighlightedCardIds] = useState<Set<string>>(new Set());
+  const highlightTimerRef = useRef<number | null>(null);
+
+  const handleAgentUsedCards = useCallback((cardIds: string[]) => {
+    if (!cardIds || !Array.isArray(cardIds) || cardIds.length === 0) return;
+    const currentRoomCardIds = new Set(cardsRef.current.map((c) => c.id));
+    const validIds = cardIds.filter((id) => currentRoomCardIds.has(id));
+    if (validIds.length === 0) return;
+
+    setHighlightedCardIds(new Set(validIds));
+    if (highlightTimerRef.current) {
+      window.clearTimeout(highlightTimerRef.current);
+    }
+    highlightTimerRef.current = window.setTimeout(() => {
+      setHighlightedCardIds(new Set());
+    }, 3200);
+  }, []);
+
+  useEffect(() => {
+    setHighlightedCardIds(new Set());
+    if (highlightTimerRef.current) {
+      window.clearTimeout(highlightTimerRef.current);
+      highlightTimerRef.current = null;
+    }
+  }, [currentRoomId]);
+
+  // Share Room modal state
+  const [showShareModal, setShowShareModal] = useState(false);
+  const [newlyCreatedCardId, setNewlyCreatedCardId] = useState<string | null>(null);
+
+  // Child room previews and media preview modal state
+  const [roomPreviews, setRoomPreviews] = useState<Record<string, RoomPreview>>({});
+  const [roomsMembers, setRoomsMembers] = useState<Record<string, RoomMemberInfo[]>>({});
+  const [previewAttachment, setPreviewAttachment] = useState<CardAttachment | null>(null);
+
+  // Room Snapshot for Sketch Background state
+  const [isSnapshotMode, setIsSnapshotMode] = useState(false);
+  const [snapshotTargetCardId, setSnapshotTargetCardId] = useState<string | null>(null);
+  const savedCameraBeforeSnapshotRef = useRef<CanvasTransform | null>(null);
+  const snapshotFrameRef = useRef<HTMLDivElement | null>(null);
+  const [capturedSnapshotBlob, setCapturedSnapshotBlob] = useState<{ cardId: string; blob: Blob } | null>(null);
+  const [isCapturingSnapshot, setIsCapturingSnapshot] = useState(false);
+
+  // Fractal Zoom Transition State
+  const [transitionState, setTransitionState] = useState<{
+    active: boolean;
+    cardTitle: string;
+    targetRoomId: string | null;
+  }>({
+    active: false,
+    cardTitle: '',
+    targetRoomId: null,
+  });
+
+  const transitionOverlayRef = useRef<HTMLDivElement>(null);
+  const cardsContainerRef = useRef<HTMLDivElement>(null);
+  const isTransitioningRef = useRef(false);
+  const cameraAnimRef = useRef<number | null>(null);
+
+  const containerRef = useRef<HTMLDivElement>(null);
+  const transformRef = useRef<CanvasTransform>(transform);
+  transformRef.current = transform;
+
+  const currentRoomIdRef = useRef<string | null>(currentRoomId);
+  currentRoomIdRef.current = currentRoomId;
+
+  const cardsRef = useRef<Card[]>(cards);
+  cardsRef.current = cards;
+
+  const breadcrumbsRef = useRef<BreadcrumbItem[]>(breadcrumbs);
+  breadcrumbsRef.current = breadcrumbs;
+
+  const lastTypingAtRef = useRef<number>(0);
+
+  // Arrival highlight & reduced motion flash states
+  const [arrivalHighlightCardIds, setArrivalHighlightCardIds] = useState<Set<string>>(new Set());
+  const [isReducedMotionArrival, setIsReducedMotionArrival] = useState(false);
+  const arrivalHighlightTimerRef = useRef<number | null>(null);
+
+  const [isCanvasFlashing, setIsCanvasFlashing] = useState(false);
+  const canvasFlashTimerRef = useRef<number | null>(null);
+
+  // Newly created cards reveal animation state (opacity 0 -> 1 and scale 0.96 -> 1 over 220ms at 70% camera flight)
+  const [newlyCreatedHiddenCardIds, setNewlyCreatedHiddenCardIds] = useState<Set<string>>(new Set());
+  const [newlyCreatedRevealingCardIds, setNewlyCreatedRevealingCardIds] = useState<Set<string>>(new Set());
+
+  const handleTriggerArrivalHighlight = useCallback((cardIds: string[], reducedMotion = false) => {
+    if (arrivalHighlightTimerRef.current) {
+      clearTimeout(arrivalHighlightTimerRef.current);
+      arrivalHighlightTimerRef.current = null;
+    }
+    setIsReducedMotionArrival(Boolean(reducedMotion));
+    setArrivalHighlightCardIds(new Set(cardIds));
+
+    const duration = reducedMotion ? 400 : 550;
+    arrivalHighlightTimerRef.current = window.setTimeout(() => {
+      setArrivalHighlightCardIds(new Set());
+      arrivalHighlightTimerRef.current = null;
+    }, duration);
+  }, []);
+
+  const handleTriggerCanvasFlash = useCallback(() => {
+    if (canvasFlashTimerRef.current) {
+      clearTimeout(canvasFlashTimerRef.current);
+    }
+    setIsCanvasFlashing(true);
+    canvasFlashTimerRef.current = window.setTimeout(() => {
+      setIsCanvasFlashing(false);
+      canvasFlashTimerRef.current = null;
+    }, 160);
+  }, []);
+
+  // Set up cameraController context
+  useEffect(() => {
+    cameraController.setContext({
+      getTransform: () => transformRef.current,
+      setTransform: (next) => {
+        setTransform(next);
+      },
+      getCards: () => cardsRef.current,
+      getRoomId: () => currentRoomIdRef.current,
+      persistCamera: (roomId, cam) => {
+        persistCamera(roomId, cam);
+      },
+      triggerArrivalHighlight: (cardIds, reducedMotion) => {
+        handleTriggerArrivalHighlight(cardIds, reducedMotion);
+      },
+      triggerCanvasFlash: () => {
+        handleTriggerCanvasFlash();
+      },
+    });
+    return () => {
+      cameraController.setContext(null);
+    };
+  }, [handleTriggerArrivalHighlight, handleTriggerCanvasFlash]);
+
+  const isAnyCardDraggingRef = useRef(false);
+
+  const selectionBoxRef = useRef<any>(null);
+  selectionBoxRef.current = selectionBox;
+
+  const checkIsUserBusy = useCallback(() => {
+    if (draggingCardIdsRef.current.size > 0 || isAnyCardDraggingRef.current) {
+      return true;
+    }
+    if (selectionBoxRef.current !== null) {
+      return true;
+    }
+    const activeEl = document.activeElement as HTMLElement | null;
+    if (
+      activeEl &&
+      (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA' || activeEl.isContentEditable) &&
+      !activeEl.closest('#agent-chat-panel') &&
+      !activeEl.closest('#agent-chat-drawer')
+    ) {
+      return true;
+    }
+    return false;
+  }, []);
+
+  // Debounce timer for camera position saving (~400ms)
+  const saveCameraTimerRef = useRef<number | null>(null);
+
+  // Synchronously save camera on demand or before leaving room
+  const saveCurrentCameraNow = useCallback(() => {
+    if (saveCameraTimerRef.current) {
+      clearTimeout(saveCameraTimerRef.current);
+      saveCameraTimerRef.current = null;
+    }
+    if (currentRoomIdRef.current) {
+      persistCamera(currentRoomIdRef.current, transformRef.current);
+    }
+  }, []);
+
+  // Save camera on transform changes with ~400ms debounce
+  useEffect(() => {
+    if (!currentRoomId) return;
+
+    if (saveCameraTimerRef.current) {
+      clearTimeout(saveCameraTimerRef.current);
+    }
+
+    saveCameraTimerRef.current = window.setTimeout(() => {
+      if (currentRoomIdRef.current) {
+        persistCamera(currentRoomIdRef.current, transformRef.current);
+      }
+    }, 400);
+
+    return () => {
+      if (saveCameraTimerRef.current) {
+        clearTimeout(saveCameraTimerRef.current);
+      }
+    };
+  }, [transform, currentRoomId]);
+
+  // Apply camera position (stored or home view) for a room immediately
+  const applyRoomCamera = useCallback((targetRoomId: string, preloadedCards?: Card[]) => {
+    const saved = loadSavedCamera(targetRoomId);
+    if (saved) {
+      setTransform(saved);
+      return;
+    }
+
+    // First time entering this room: compute Home view
+    const roomCards =
+      preloadedCards ??
+      (isOfflineDemo
+        ? offlineRoomsRef.current ? offlineCardsRef.current.filter((c) => c.room_id === targetRoomId) : []
+        : cardsRef.current.filter((c) => c.room_id === targetRoomId));
+
+    const homeCam = calculateHomeView(roomCards);
+    setTransform(homeCam);
+  }, [isOfflineDemo]);
+
+  // Switch to room with instant clearing of previous room elements and instant memory cache retrieval
+  const switchToRoom = useCallback(
+    (roomId: string, addToHistory = false) => {
+      if (addToHistory && currentRoomIdRef.current) {
+        setRoomHistory((prev) => [...prev, currentRoomIdRef.current!]);
+      }
+      const cached = getRoomMemoryCache(roomId);
+      if (cached) {
+        setCards(cached.cards);
+        if (cached.previews) setRoomPreviews((prev) => ({ ...prev, ...cached.previews }));
+        if (cached.members) setRoomsMembers((prev) => ({ ...prev, ...cached.members }));
+        setIsRoomLoading(false);
+      } else {
+        // СРАЗУ убирай с экрана карточки и стикеры прежней комнаты — чужая комната не показывается ни на кадр
+        setCards([]);
+        setIsRoomLoading(true);
+      }
+
+      // If new room is NOT user's personal root, clear pins without creating a new array if already empty
+      const isTargetPersonalRoot = Boolean(
+        (userRootRoomIdRef.current && roomId === userRootRoomIdRef.current) ||
+        (userId && roomsCacheRef.current[roomId]?.owner_id === userId && !roomsCacheRef.current[roomId]?.parent_card_id)
+      );
+      if (!isTargetPersonalRoot) {
+        setSharedPins((prev) => (prev.length ? [] : prev));
+      }
+
+      setSelectedCardIds(new Set());
+      setSelectedCardId(null);
+      setCurrentRoomId(roomId);
+      applyRoomCamera(roomId, cached?.cards);
+    },
+    [applyRoomCamera, userId]
+  );
+
+  // Preload room in cache when hovering entry arrow or "Внутри (N)" longer than 150ms
+  const preloadRoom = useCallback(
+    async (targetRoomId: string) => {
+      if (!targetRoomId || isOfflineDemo) return;
+      const cached = roomMemoryCache.get(targetRoomId);
+      if (cached && Date.now() - cached.savedAt < 60000) return;
+
+      const supabase = getSupabase();
+      if (!supabase) return;
+
+      try {
+        const { data: prefetchedCards, error } = await supabase
+          .from('cards')
+          .select('*, labels:label_id(name, color)')
+          .eq('room_id', targetRoomId)
+          .is('deleted_at', null)
+          .order('created_at', { ascending: true });
+
+        if (error || !prefetchedCards) return;
+
+        const childRoomIds = prefetchedCards
+          .map((c: any) => c.child_room_id)
+          .filter(Boolean) as string[];
+
+        let prefetchedPreviews: Record<string, RoomPreview> = {};
+        let prefetchedMembers: Record<string, RoomMemberInfo[]> = {};
+
+        if (childRoomIds.length > 0) {
+          const [previews, membersMap] = await Promise.all([
+            fetchRoomsPreview(childRoomIds, userId),
+            fetchRoomsMembers(childRoomIds),
+          ]);
+          if (previews) prefetchedPreviews = previews;
+          if (membersMap) prefetchedMembers = membersMap;
+        }
+
+        setRoomMemoryCache(targetRoomId, {
+          cards: prefetchedCards,
+          previews: prefetchedPreviews,
+          members: prefetchedMembers,
+          savedAt: Date.now(),
+        });
+      } catch (err) {
+        // Ignore prefetch errors silently
+      }
+    },
+    [isOfflineDemo, userId]
+  );
+
+  // 4–6 skeleton placeholder cards in center of visible viewport
+  const skeletonPositions = useMemo(() => {
+    const cx = (-transform.x + window.innerWidth / 2) / transform.scale;
+    const cy = (-transform.y + window.innerHeight / 2) / transform.scale;
+    return [
+      { x: cx - 280, y: cy - 180, width: 250, height: 170, titleWidth: 65, bodyWidth: 80, hasChecklist: true },
+      { x: cx, y: cy - 200, width: 260, height: 210, titleWidth: 50, bodyWidth: 90, hasChecklist: true },
+      { x: cx + 290, y: cy - 160, width: 240, height: 160, titleWidth: 70, bodyWidth: 60, hasChecklist: false },
+      { x: cx - 260, y: cy + 40, width: 250, height: 190, titleWidth: 80, bodyWidth: 75, hasChecklist: true },
+      { x: cx + 30, y: cy + 50, width: 250, height: 160, titleWidth: 55, bodyWidth: 85, hasChecklist: false },
+    ];
+  }, [transform.x, transform.y, transform.scale]);
+
+  // ----------------------------------------------------
+  // Room Snapshot for Sketch Background Handlers
+  // ----------------------------------------------------
+  const handleRequestRoomSnapshot = useCallback((cardId: string) => {
+    savedCameraBeforeSnapshotRef.current = { ...transformRef.current };
+    setSnapshotTargetCardId(cardId);
+    setIsSnapshotMode(true);
+  }, []);
+
+  const handleCancelRoomSnapshot = useCallback(() => {
+    if (savedCameraBeforeSnapshotRef.current) {
+      setTransform(savedCameraBeforeSnapshotRef.current);
+    }
+    setIsSnapshotMode(false);
+    setSnapshotTargetCardId(null);
+  }, []);
+
+  const handlePerformRoomSnapshot = useCallback(async () => {
+    const containerNode = containerRef.current;
+    if (!containerNode || !snapshotFrameRef.current) return;
+
+    setIsCapturingSnapshot(true);
+    try {
+      const frameRect = snapshotFrameRef.current.getBoundingClientRect();
+      const containerRect = containerNode.getBoundingClientRect();
+
+      // Ensure pixelRatio is high enough so the cutout width is >= 1600px
+      const minPixelRatio = Math.max(
+        2,
+        Math.ceil(1600 / Math.max(1, frameRect.width)),
+        window.devicePixelRatio || 1
+      );
+
+      const dataUrl = await htmlToImage.toPng(containerNode, {
+        pixelRatio: minPixelRatio,
+        cacheBust: true,
+        fetchRequestInit: { mode: 'cors' },
+        imagePlaceholder:
+          'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAAElFTkSuQmCC',
+        filter: (node) => {
+          if ((node as HTMLElement)?.dataset?.snapshotIgnore) return false;
+          return true;
+        },
+      });
+
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      await new Promise<void>((resolve) => {
+        img.onload = () => resolve();
+        img.onerror = () => resolve();
+        img.src = dataUrl;
+      });
+
+      const scaleX = (img.naturalWidth || containerRect.width * minPixelRatio) / containerRect.width;
+      const scaleY = (img.naturalHeight || containerRect.height * minPixelRatio) / containerRect.height;
+
+      const srcX = Math.max(0, (frameRect.left - containerRect.left) * scaleX);
+      const srcY = Math.max(0, (frameRect.top - containerRect.top) * scaleY);
+      const srcW = Math.min(img.naturalWidth - srcX, frameRect.width * scaleX);
+      const srcH = Math.min(img.naturalHeight - srcY, frameRect.height * scaleY);
+
+      const targetW = 1600;
+      const targetH = Math.round(1600 / SKETCH_ASPECT_RATIO); // 1000
+
+      const outCanvas = document.createElement('canvas');
+      outCanvas.width = targetW;
+      outCanvas.height = targetH;
+      const ctx = outCanvas.getContext('2d');
+      if (ctx) {
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, targetW, targetH);
+        ctx.drawImage(img, srcX, srcY, srcW, srcH, 0, 0, targetW, targetH);
+      }
+
+      const blob = await new Promise<Blob | null>((resolve) => {
+        outCanvas.toBlob((b) => resolve(b), 'image/png');
+      });
+
+      if (savedCameraBeforeSnapshotRef.current) {
+        setTransform(savedCameraBeforeSnapshotRef.current);
+      }
+
+      if (blob && snapshotTargetCardId) {
+        setCapturedSnapshotBlob({ cardId: snapshotTargetCardId, blob });
+      }
+
+      setIsSnapshotMode(false);
+    } catch (err) {
+      console.error('Room snapshot capture failed:', err);
+      if (savedCameraBeforeSnapshotRef.current) {
+        setTransform(savedCameraBeforeSnapshotRef.current);
+      }
+      setIsSnapshotMode(false);
+    } finally {
+      setIsCapturingSnapshot(false);
+    }
+  }, [snapshotTargetCardId]);
+
+  const panStartRef = useRef<{ clientX: number; clientY: number; startX: number; startY: number } | null>(null);
+  const touchPointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const initialPinchDistRef = useRef<number | null>(null);
+  const initialPinchScaleRef = useRef<number>(1);
+  const initialPinchCenterRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+
+  // ----------------------------------------------------
+  // Demo offline storage mock
+  // ----------------------------------------------------
+  const offlineRoomsRef = useRef<Room[]>([
+    {
+      id: 'root-room',
+      parent_card_id: null,
+      title: i18n.t("canvas.offlineMainCanvas", "Main canvas"),
+      created_by: userId || null,
+      created_at: new Date().toISOString(),
+    },
+  ]);
+
+  const offlineCardsRef = useRef<Card[]>([
+    {
+      id: 'demo-1',
+      room_id: 'root-room',
+      child_room_id: null,
+      title: i18n.t("canvas.welcomeCardTitle", "Welcome to SimpleTeam"),
+      body: i18n.t("canvas.welcomeCardBody", "Endless canvas for teamwork."),
+      pos_x: 260,
+      pos_y: 180,
+      width: 280,
+      height: 180,
+      type: 'note',
+    },
+    {
+      id: 'demo-2',
+      room_id: 'root-room',
+      child_room_id: null,
+      title: i18n.t("canvas.offlineManagementTitle", "Controls"),
+      body: i18n.t("canvas.offlineManagementBody", "• Drag background — pan\n• Wheel — zoom"),
+      pos_x: 580,
+      pos_y: 180,
+      width: 270,
+      height: 180,
+      type: 'note',
+    },
+    {
+      id: 'demo-task-1',
+      room_id: 'root-room',
+      child_room_id: null,
+      title: i18n.t("canvas.releaseCardTitle", "Prepare SimpleTeam release"),
+      body: i18n.t("canvas.offlineReleaseBody", "Verify minimap, nested rooms, and task cards."),
+      pos_x: 260,
+      pos_y: 390,
+      width: 280,
+      height: 180,
+      type: 'task',
+      status: 'doing',
+      assignee_id: userId || 'demo-user',
+      start_at: new Date().toISOString(),
+      due_at: '2026-09-20T23:59:59+03:00',
+      has_start_time: false,
+      has_due_time: false,
+    },
+  ]);
+
+  // ----------------------------------------------------
+  // Fetch Root Room for Current User (owner_id = userId) and restore active room on refresh
+  // ----------------------------------------------------
+  useEffect(() => {
+    if (isOfflineDemo) {
+      setSyncStatus('offline');
+      const root = offlineRoomsRef.current[0];
+      setUserRootRoomId(root.id);
+      setRoomsCache({ [root.id]: root });
+      let savedRoomId: string | null = null;
+      try {
+        const urlParams = new URLSearchParams(window.location.search);
+        savedRoomId = urlParams.get('room') || localStorage.getItem('simpleteam_active_room_demo');
+      } catch {}
+      const targetRoom = savedRoomId && offlineRoomsRef.current.find((r) => r.id === savedRoomId);
+      const startRoomId = initialFocusTarget?.roomId || (targetRoom ? targetRoom.id : root.id);
+      setCurrentRoomId(startRoomId);
+      applyRoomCamera(startRoomId, offlineCardsRef.current.filter((c) => c.room_id === startRoomId));
+      setLoadingRoom(false);
+      return;
+    }
+
+    const supabase = getSupabase();
+    if (!supabase || !userId) return;
+
+    let isMounted = true;
+
+    const findRootRoom = async () => {
+      setLoadingRoom(true);
+      try {
+        let rootData: any = null;
+
+        // 1. Try finding room with owner_id = userId and parent_card_id is null
+        const { data: directRoot, error: directErr } = await supabase
+          .from('rooms')
+          .select('id, title, owner_id, parent_card_id')
+          .eq('owner_id', userId)
+          .is('parent_card_id', null)
+          .order('created_at', { ascending: true })
+          .limit(1)
+          .maybeSingle();
+
+        if (!directErr && directRoot) {
+          rootData = directRoot;
+        } else {
+          // 2. Fallback to any room owned by userId
+          const { data: fallbackRoom } = await supabase
+            .from('rooms')
+            .select('id, title, owner_id, parent_card_id')
+            .eq('owner_id', userId)
+            .order('created_at', { ascending: true })
+            .limit(1)
+            .maybeSingle();
+          rootData = fallbackRoom;
+        }
+
+        if (rootData && isMounted) {
+          setUserRootRoomId(rootData.id);
+          setRoomsCache((prev) => ({ ...prev, [rootData.id]: rootData }));
+
+          // Check if a specific room was requested via URL query (?room=...), hash (#room=...), or localStorage
+          let savedRoomId: string | null = null;
+          try {
+            const urlParams = new URLSearchParams(window.location.search);
+            savedRoomId = urlParams.get('room');
+            if (!savedRoomId && window.location.hash) {
+              const hashMatch = window.location.hash.match(/room=([a-zA-Z0-9_-]+)/);
+              if (hashMatch) savedRoomId = hashMatch[1];
+            }
+            if (!savedRoomId) {
+              savedRoomId = localStorage.getItem(`simpleteam_active_room_${userId}`);
+            }
+          } catch {}
+
+          let targetRoomId = initialFocusTarget?.roomId || savedRoomId || rootData.id;
+
+          // If targetRoomId is not root, verify if room exists and fetch its record to cache
+          if (targetRoomId !== rootData.id) {
+            try {
+              const { data: targetRoom, error: targetRoomErr } = await supabase
+                .from('rooms')
+                .select('id, title, owner_id, parent_card_id')
+                .eq('id', targetRoomId)
+                .maybeSingle();
+
+              if (!targetRoomErr && targetRoom) {
+                setRoomsCache((prev) => ({ ...prev, [targetRoom.id]: targetRoom }));
+              } else {
+                targetRoomId = rootData.id;
+              }
+            } catch {
+              targetRoomId = rootData.id;
+            }
+          }
+
+          setCurrentRoomId(targetRoomId);
+          applyRoomCamera(targetRoomId);
+        } else if (!rootData && isMounted) {
+          console.warn('User root room with owner_id was not found for userId:', userId);
+        }
+      } catch (err) {
+        console.error('Unexpected error finding root room:', err);
+      } finally {
+        if (isMounted) setLoadingRoom(false);
+      }
+    };
+
+    findRootRoom();
+
+    return () => {
+      isMounted = false;
+    };
+  }, [isOfflineDemo, userId, applyRoomCamera]);
+
+  // Keep URL query param (?room=...) and localStorage in sync with currentRoomId
+  useEffect(() => {
+    if (!currentRoomId) return;
+    try {
+      const url = new URL(window.location.href);
+      const storageKey = isOfflineDemo ? 'simpleteam_active_room_demo' : `simpleteam_active_room_${userId}`;
+      if (userRootRoomId && currentRoomId === userRootRoomId) {
+        url.searchParams.delete('room');
+        localStorage.removeItem(storageKey);
+      } else {
+        url.searchParams.set('room', currentRoomId);
+        localStorage.setItem(storageKey, currentRoomId);
+      }
+      window.history.replaceState(null, '', url.pathname + (url.search ? url.search : '') + url.hash);
+    } catch {}
+  }, [currentRoomId, userRootRoomId, userId, isOfflineDemo]);
+
+  // Check if current room is personal root
+  const isPersonalRoot = Boolean(
+    (userRootRoomId && currentRoomId === userRootRoomId) ||
+    (userId && roomsCache[currentRoomId || '']?.owner_id === userId && !roomsCache[currentRoomId || '']?.parent_card_id)
+  );
+
+  // ----------------------------------------------------
+  // Fetch Shared Rooms (room_access) when on Personal Root
+  // ----------------------------------------------------
+  const fetchSharedRoomsRef = useRef<() => Promise<void>>(async () => {});
+
+  const fetchSharedRooms = useCallback(async () => {
+    if (!isPersonalRoot || !userId || isOfflineDemo) {
+      setSharedPins([]);
+      return;
+    }
+
+    const supabase = getSupabase();
+    if (!supabase) return;
+
+    try {
+      let rawPins: any[] = [];
+      const { data, error } = await supabase.rpc('get_shared_pins', {
+        requesting_user_id: userId,
+      });
+
+      if (!error && Array.isArray(data)) {
+        rawPins = data;
+      } else {
+        if (error) {
+          console.warn('get_shared_pins RPC returned error, falling back:', error);
+        }
+        // Fallback path when get_shared_pins RPC is not available:
+        // loads room_access + rooms directly. Note: checklist, task fields and assignees are not available here, so card displays as note.
+        const { data: directPins } = await supabase
+          .from('room_access')
+          .select('id, room_id, user_id, granted_by, pos_x, pos_y, created_at, rooms(title)')
+          .eq('user_id', userId);
+
+        if (Array.isArray(directPins)) {
+          rawPins = directPins.map((r: any) => ({
+            room_access_id: r.id,
+            room_id: r.room_id,
+            user_id: r.user_id,
+            granted_by: r.granted_by,
+            pos_x: r.pos_x,
+            pos_y: r.pos_y,
+            title: r.rooms?.title || t("common.untitled"),
+            body: '',
+            attachments_json: [],
+          }));
+        }
+      }
+
+      // Collect existing card and pin bounding boxes for overlap checking
+      const obstacles: { x: number; y: number; w: number; h: number }[] = [];
+      cardsRef.current.forEach((c) => {
+        obstacles.push({
+          x: c.pos_x ?? 0,
+          y: c.pos_y ?? 0,
+          w: c.width || 240,
+          h: c.height || 180,
+        });
+      });
+
+      for (const pin of rawPins) {
+        if (pin.pos_x !== null && pin.pos_x !== undefined && pin.pos_y !== null && pin.pos_y !== undefined) {
+          obstacles.push({
+            x: pin.pos_x,
+            y: pin.pos_y,
+            w: pin.width || 240,
+            h: pin.height || 180,
+          });
+        }
+      }
+
+      // Calculate view center in world coordinates
+      const curTransform = transformRef.current;
+      const vw = typeof window !== 'undefined' ? window.innerWidth : 1200;
+      const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
+      const viewCenterX = (vw / 2 - curTransform.x) / curTransform.scale;
+      const viewCenterY = (vh / 2 - curTransform.y) / curTransform.scale;
+
+      const pinWidth = 240;
+      const pinHeight = 180;
+      const startX = viewCenterX - pinWidth / 2;
+      const startY = viewCenterY - pinHeight / 2;
+
+      const isOverlapping = (ax: number, ay: number, aw: number, ah: number) => {
+        const padding = 12;
+        return obstacles.some((obs) => {
+          return !(
+            ax + aw + padding <= obs.x ||
+            obs.x + obs.w + padding <= ax ||
+            ay + ah + padding <= obs.y ||
+            obs.y + obs.h + padding <= ay
+          );
+        });
+      };
+
+      const findFreePositionInView = () => {
+        const stepX = 280;
+        const stepY = 200;
+
+        if (!isOverlapping(startX, startY, pinWidth, pinHeight)) {
+          return { x: startX, y: startY };
+        }
+
+        for (let ring = 1; ring <= 30; ring++) {
+          for (let dx = -ring; dx <= ring; dx++) {
+            for (let dy = -ring; dy <= ring; dy++) {
+              if (Math.max(Math.abs(dx), Math.abs(dy)) === ring) {
+                const candX = startX + dx * stepX;
+                const candY = startY + dy * stepY;
+                if (!isOverlapping(candX, candY, pinWidth, pinHeight)) {
+                  return { x: candX, y: candY };
+                }
+              }
+            }
+          }
+        }
+
+        return { x: startX + Math.random() * 200, y: startY + Math.random() * 200 };
+      };
+
+      const movesToSave: { room_access_id: string; pos_x: number; pos_y: number }[] = [];
+      const positionedPins: SharedPinCard[] = [];
+
+      for (const pin of rawPins) {
+        const pinId = pin.room_access_id || pin.id;
+        let px = pin.pos_x;
+        let py = pin.pos_y;
+        const needsPosition = px === null || px === undefined || py === null || py === undefined;
+
+        if (needsPosition) {
+          const freePos = findFreePositionInView();
+          px = freePos.x;
+          py = freePos.y;
+
+          obstacles.push({ x: px, y: py, w: pinWidth, h: pinHeight });
+
+          movesToSave.push({
+            room_access_id: pinId,
+            pos_x: Math.round(px),
+            pos_y: Math.round(py),
+          });
+        }
+
+        // Parse attachments from attachments_json
+        let rawAttachments: any[] = [];
+        if (Array.isArray(pin.attachments_json)) {
+          rawAttachments = pin.attachments_json;
+        } else if (typeof pin.attachments_json === 'string') {
+          try {
+            rawAttachments = JSON.parse(pin.attachments_json);
+          } catch {
+            rawAttachments = [];
+          }
+        }
+
+        const mappedAttachments: CardAttachment[] = rawAttachments.map((att: any) => {
+          const storagePath = att.storage_path || '';
+          let fileName = att.name || t("card.attachmentDefaultName");
+          if (!att.name && storagePath) {
+            const parts = storagePath.split('/');
+            const last = parts[parts.length - 1] || '';
+            fileName = last.replace(/^\d+_/, '') || last;
+          } else if (!att.name && att.url) {
+            try {
+              const u = new URL(att.url);
+              const parts = u.pathname.split('/');
+              fileName = parts[parts.length - 1] || t("card.attachmentDefaultName");
+            } catch {
+              fileName = t("card.attachmentDefaultName");
+            }
+          }
+
+          return {
+            id: att.id,
+            card_id: pin.source_card_id || pinId,
+            name: fileName,
+            url: att.url,
+            storagePath: att.storage_path,
+            type: att.content_type || 'application/octet-stream',
+            description: att.description || null,
+            createdAt: att.created_at || new Date().toISOString(),
+            table_snapshot: att.table_snapshot || null,
+            snapshot_at: att.snapshot_at || null,
+          };
+        });
+
+        const parsed = parseCardContent(pin.card_body || pin.body || '');
+        const cleanBody = parsed.cleanBody;
+        const targetRoomId = pin.target_room_id || pin.room_id;
+        const cardTitle = pin.card_title || pin.room_title || pin.title || t("common.untitled");
+        const finalAttachments =
+          mappedAttachments.length > 0 ? mappedAttachments : parsed.attachments;
+
+        // Parse assignees if returned as array or JSON string
+        let pinAssignees: Profile[] = [];
+        if (Array.isArray(pin.assignees)) {
+          pinAssignees = pin.assignees;
+        } else if (typeof pin.assignees === 'string') {
+          try {
+            pinAssignees = JSON.parse(pin.assignees);
+          } catch {
+            pinAssignees = [];
+          }
+        }
+
+        positionedPins.push({
+          id: pinId,
+          room_access_id: pinId,
+          target_room_id: targetRoomId,
+          source_card_id: pin.source_card_id || null,
+          access_role: (pin.access_role as 'editor' | 'viewer') || 'viewer',
+          room_id: currentRoomId || userRootRoomId || '',
+          child_room_id: targetRoomId,
+          title: cardTitle,
+          body: cleanBody,
+          pos_x: px,
+          pos_y: py,
+          width: pin.width || 240,
+          height: pin.height || 180,
+          auto_height: pin.auto_height !== false,
+          type: (pin.type as any) || 'note',
+          status: pin.status || null,
+          checklist: pin.checklist || null,
+          label_id: pin.label_id || null,
+          assignee_id: pin.assignee_id || null,
+          assignee_email: pin.assignee_email || null,
+          start_at: pin.start_at || null,
+          due_at: pin.due_at || null,
+          has_start_time: pin.has_start_time ?? null,
+          has_due_time: pin.has_due_time ?? null,
+          effective_due: pin.effective_due || null,
+          assignees: pinAssignees,
+          attachments: finalAttachments,
+          coverDisabled: false,
+          isNewlyPlaced: needsPosition,
+        });
+      }
+
+      // Save positions for all newly placed pins in a single RPC call
+      if (movesToSave.length > 0) {
+        const { error: moveErr } = await supabase.rpc('move_pins', {
+          moves: movesToSave,
+        });
+        if (moveErr) {
+          console.error('Error saving shared pin positions via move_pins RPC:', moveErr);
+        }
+      }
+
+      setSharedPins(positionedPins);
+
+      // Check for unseen pins to show notification toast
+      if (userId && positionedPins.length > 0) {
+        const seenStorageKey = `simpleteam:seen_pins:${userId}`;
+        let seenSet = new Set<string>();
+        try {
+          const rawSeen = localStorage.getItem(seenStorageKey);
+          if (rawSeen) {
+            const parsed = JSON.parse(rawSeen);
+            if (Array.isArray(parsed)) {
+              seenSet = new Set(parsed);
+            }
+          }
+        } catch (e) {
+          console.error('Error reading seen_pins from localStorage:', e);
+        }
+
+        const unseenPins = positionedPins.filter((p) => !seenSet.has(p.id));
+
+        // Update seen set in localStorage
+        const updatedSeen = Array.from(new Set([...seenSet, ...positionedPins.map((p) => p.id)]));
+        try {
+          localStorage.setItem(seenStorageKey, JSON.stringify(updatedSeen));
+        } catch (e) {
+          console.error('Error saving seen_pins to localStorage:', e);
+        }
+
+        if (unseenPins.length > 0) {
+          const count = unseenPins.length;
+          const toastMessage =
+            count === 1
+              ? t("toasts.sharedRoomsNotification_one", { title: unseenPins[0].title })
+              : t("toasts.sharedRoomsNotification_other", { count });
+
+          showToast(
+            toastMessage,
+            () => {
+              let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+              unseenPins.forEach((pin) => {
+                const px = pin.pos_x;
+                const py = pin.pos_y;
+                const pw = pin.width || 240;
+                const ph = pin.height || 180;
+                if (px < minX) minX = px;
+                if (py < minY) minY = py;
+                if (px + pw > maxX) maxX = px + pw;
+                if (py + ph > maxY) maxY = py + ph;
+              });
+
+              if (minX !== Infinity) {
+                const pad = 60;
+                cameraController.flyToRect({
+                  minX: minX - pad,
+                  minY: minY - pad,
+                  maxX: maxX + pad,
+                  maxY: maxY + pad,
+                });
+                handleTriggerArrivalHighlight(unseenPins.map((p) => p.id));
+              }
+            },
+            t("toasts.showAction")
+          );
+        }
+      }
+
+      // Fetch members for shared pins via get_rooms_members
+      const pinRoomIds = positionedPins
+        .map((p) => p.target_room_id || p.child_room_id)
+        .filter(Boolean) as string[];
+      if (pinRoomIds.length > 0) {
+        fetchRoomsMembers(pinRoomIds).then((membersMap) => {
+          if (membersMap) {
+            setRoomsMembers((prev) => ({ ...prev, ...membersMap }));
+          }
+        });
+      }
+    } catch (err) {
+      console.error('Error loading shared rooms:', err);
+    }
+  }, [isPersonalRoot, userId, isOfflineDemo, currentRoomId, userRootRoomId, showToast, handleTriggerArrivalHighlight]);
+
+  fetchSharedRoomsRef.current = fetchSharedRooms;
+
+  useEffect(() => {
+    fetchSharedRooms();
+
+    if (!isPersonalRoot || !userId || isOfflineDemo) return;
+    const supabase = getSupabase();
+    if (!supabase) return;
+
+    // Subscribe to realtime room_access changes
+    const channel = supabase
+      .channel(`public:room_access:${userId}`)
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'room_access',
+          filter: `user_id=eq.${userId}`,
+        },
+        () => {
+          fetchSharedRoomsRef.current();
+        }
+      )
+      .subscribe();
+
+    return () => {
+      supabase.removeChannel(channel);
+    };
+  }, [isPersonalRoot, userId, isOfflineDemo, currentRoomId, fetchSharedRooms]);
+
+  // ----------------------------------------------------
+  // Live Realtime updates for Shared Pins Cards
+  // ----------------------------------------------------
+  const pinSourceCardIdsKey = useMemo(() => {
+    if (!isPersonalRoot) return '';
+    const ids = sharedPins
+      .map((p) => p.source_card_id)
+      .filter(Boolean) as string[];
+    const uniqueIds = Array.from(new Set(ids)).slice(0, 100).sort();
+    return uniqueIds.join(',');
+  }, [isPersonalRoot, sharedPins]);
+
+  useEffect(() => {
+    if (!isPersonalRoot || !userId || isOfflineDemo || !pinSourceCardIdsKey) {
+      return;
+    }
+
+    const supabase = getSupabase();
+    if (!supabase) return;
+
+    const channelName = `public:shared_cards:${userId}:${pinSourceCardIdsKey.slice(0, 30)}`;
+    const channel = supabase
+      .channel(channelName)
+      .on(
+        'postgres_changes',
+        {
+          event: 'UPDATE',
+          schema: 'public',
+          table: 'cards',
+          filter: `id=in.(${pinSourceCardIdsKey})`,
+        },
+        (payload: any) => {
+          const row = payload.new;
+          if (!row) return;
+
+          // If deleted_at is set or missing, re-fetch shared pins
+          if (row.deleted_at) {
+            fetchSharedRoomsRef.current();
+            return;
+          }
+
+          // Update pin in place, keeping pos_x / pos_y from room_access
+          setSharedPins((prev) =>
+            prev.map((pin) => {
+              if (pin.source_card_id === row.id) {
+                const parsed = parseCardContent(row.body || '');
+                return {
+                  ...pin,
+                  title: row.title !== undefined ? row.title : pin.title,
+                  body: parsed.cleanBody,
+                  width: row.width !== undefined ? row.width : pin.width,
+                  height: row.height !== undefined ? row.height : pin.height,
+                  auto_height: row.auto_height !== undefined ? (row.auto_height !== false) : pin.auto_height,
+                  type: row.type !== undefined ? row.type : pin.type,
+                  status: row.status !== undefined ? row.status : pin.status,
+                  checklist: row.checklist !== undefined ? row.checklist : pin.checklist,
+                  label_id: row.label_id !== undefined ? row.label_id : pin.label_id,
+                  assignee_id: row.assignee_id !== undefined ? row.assignee_id : pin.assignee_id,
+                  start_at: row.start_at !== undefined ? row.start_at : pin.start_at,
+                  due_at: row.due_at !== undefined ? row.due_at : pin.due_at,
+                  has_start_time: row.has_start_time !== undefined ? row.has_start_time : pin.has_start_time,
+                  has_due_time: row.has_due_time !== undefined ? row.has_due_time : pin.has_due_time,
+                  updated_at: row.updated_at || new Date().toISOString(),
+                };
+              }
+              return pin;
+            })
+          );
+        }
+      )
+      .on(
+        'postgres_changes',
+        {
+          event: 'DELETE',
+          schema: 'public',
+          table: 'cards',
+          filter: `id=in.(${pinSourceCardIdsKey})`,
+        },
+        () => {
+          fetchSharedRoomsRef.current();
+        }
+      )
+      .subscribe();
+
+    return () => {
+      supabase.removeChannel(channel);
+    };
+  }, [isPersonalRoot, userId, isOfflineDemo, pinSourceCardIdsKey]);
+
+  // Re-fetch shared pins when window recovers focus or tab becomes visible
+  useEffect(() => {
+    if (!isPersonalRoot || !userId || isOfflineDemo) return;
+
+    const handleFocus = () => {
+      fetchSharedRoomsRef.current();
+    };
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        fetchSharedRoomsRef.current();
+      }
+    };
+
+    window.addEventListener('focus', handleFocus);
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      window.removeEventListener('focus', handleFocus);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [isPersonalRoot, userId, isOfflineDemo]);
+
+  // ----------------------------------------------------
+  // Construct Breadcrumbs whenever currentRoomId or roomsCache changes
+  // ----------------------------------------------------
+  const buildBreadcrumbs = useCallback(
+    async (targetRoomId: string) => {
+      // If targetRoomId is personal root, always ensure exactly root breadcrumb with real root title
+      const isTargetPersonalRoot = Boolean(
+        (userRootRoomId && targetRoomId === userRootRoomId) ||
+        (userId && roomsCache[targetRoomId]?.owner_id === userId && !roomsCache[targetRoomId]?.parent_card_id)
+      );
+
+      if (isTargetPersonalRoot) {
+        const rootId = userRootRoomId || targetRoomId;
+        const rootTitle = displayRootTitle(roomsCache[rootId]?.title);
+        setBreadcrumbs([
+          {
+            roomId: rootId,
+            title: rootTitle,
+            parentCardId: null,
+          },
+        ]);
+        return;
+      }
+
+      // If breadcrumbs already accurately end with this targetRoomId and it's not root, keep optimistic trail
+      if (breadcrumbsRef.current.length > 0) {
+        const last = breadcrumbsRef.current[breadcrumbsRef.current.length - 1];
+        if (last.roomId === targetRoomId && !isTargetPersonalRoot) {
+          return;
+        }
+      }
+
+      const knownSharedIds = sharedPins
+        .map((p) => p.target_room_id || p.child_room_id)
+        .filter(Boolean) as string[];
+
+      const trail = await resolveRoomBreadcrumbs(
+        targetRoomId,
+        isOfflineDemo,
+        offlineRoomsRef.current,
+        offlineCardsRef.current,
+        roomsCache,
+        (newRoom) => setRoomsCache((prev) => ({ ...prev, [newRoom.id]: newRoom })),
+        userRootRoomId,
+        knownSharedIds
+      );
+
+      setBreadcrumbs(trail);
+    },
+    [isOfflineDemo, roomsCache, userRootRoomId, sharedPins]
+  );
+
+  const buildBreadcrumbsRef = useRef(buildBreadcrumbs);
+  buildBreadcrumbsRef.current = buildBreadcrumbs;
+
+  // ----------------------------------------------------
+  // Load Cards for Current Room
+  // ----------------------------------------------------
+  useEffect(() => {
+    if (!currentRoomId) return;
+
+    const targetRoomId = currentRoomId;
+    const loadSeq = ++roomLoadSeqRef.current;
+
+    // Rebuild breadcrumbs
+    buildBreadcrumbsRef.current(targetRoomId);
+
+    // Memory cache check:
+    const cached = getRoomMemoryCache(targetRoomId);
+    if (cached) {
+      setCards(cached.cards);
+      if (cached.previews) setRoomPreviews((prev) => ({ ...prev, ...cached.previews }));
+      if (cached.members) setRoomsMembers((prev) => ({ ...prev, ...cached.members }));
+      setIsRoomLoading(false);
+    } else {
+      // СРАЗУ убирай с экрана карточки и стикеры прежней комнаты — чужая комната не показывается ни на кадр
+      setCards([]);
+      setIsRoomLoading(true);
+    }
+
+    // If new room is NOT user's personal root, clear pins without creating a new array if already empty
+    const isTargetPersonalRoot = Boolean(
+      (userRootRoomIdRef.current && targetRoomId === userRootRoomIdRef.current) ||
+      (userId && roomsCacheRef.current[targetRoomId]?.owner_id === userId && !roomsCacheRef.current[targetRoomId]?.parent_card_id)
+    );
+    if (!isTargetPersonalRoot) {
+      setSharedPins((prev) => (prev.length ? [] : prev));
+    }
+
+    if (isOfflineDemo) {
+      const roomCards = offlineCardsRef.current.filter((c) => c.room_id === targetRoomId);
+      setCards(roomCards);
+      setRoomMemoryCache(targetRoomId, {
+        cards: roomCards,
+        previews: {},
+        members: {},
+        savedAt: Date.now(),
+      });
+      setIsRoomLoading(false);
+      setRoomMembers([
+        { id: userId || 'demo-user', email: userEmail || 'demo@simpleteam.io' },
+        { id: 'colleague-1', email: 'alex@simpleteam.io' },
+        { id: 'colleague-2', email: 'maria@simpleteam.io' },
+      ]);
+      if (pendingCardFocusRef.current) {
+        const target = pendingCardFocusRef.current;
+        pendingCardFocusRef.current = null;
+        setSelectedCardId(target.id);
+        setTimeout(() => {
+          handleFocusOnCard(target);
+        }, 80);
+      } else if (!loadSavedCamera(targetRoomId)) {
+        setTransform(calculateHomeView(roomCards));
+      }
+      return;
+    }
+
+    const supabase = getSupabase();
+    if (!supabase) return;
+
+    let isMounted = true;
+
+    const fetchCards = async () => {
+      try {
+        const { data, error } = await supabase
+          .from('cards')
+          .select('*, labels:label_id(name, color)')
+          .eq('room_id', targetRoomId)
+          .is('deleted_at', null)
+          .order('created_at', { ascending: true });
+
+        // Discard stale response if room navigated away or newer loadSeq initiated
+        if (!isMounted || currentRoomIdRef.current !== targetRoomId || roomLoadSeqRef.current !== loadSeq) {
+          return;
+        }
+
+        if (error) {
+          console.error('Error fetching cards for room:', error);
+          setIsRoomLoading(false);
+        } else if (data) {
+          setCards(data);
+          setIsRoomLoading(false);
+
+          // Update memory cache
+          const existingEntry = getRoomMemoryCache(targetRoomId) || {
+            cards: [],
+            previews: {},
+            members: {},
+            savedAt: Date.now(),
+          };
+          existingEntry.cards = data;
+          existingEntry.savedAt = Date.now();
+          setRoomMemoryCache(targetRoomId, existingEntry);
+
+          // Fetch child room previews and members for cards that have child rooms
+          const childRoomIds = (data || []).map((c: any) => c.child_room_id).filter(Boolean) as string[];
+          if (childRoomIds.length > 0) {
+            fetchRoomsPreview(childRoomIds, userId).then((previews) => {
+              if (isMounted && currentRoomIdRef.current === targetRoomId && roomLoadSeqRef.current === loadSeq && previews) {
+                setRoomPreviews((prev) => ({ ...prev, ...previews }));
+                existingEntry.previews = { ...(existingEntry.previews || {}), ...previews };
+                setRoomMemoryCache(targetRoomId, existingEntry);
+              }
+            });
+            fetchRoomsMembers(childRoomIds).then((membersMap) => {
+              if (isMounted && currentRoomIdRef.current === targetRoomId && roomLoadSeqRef.current === loadSeq && membersMap) {
+                setRoomsMembers((prev) => ({ ...prev, ...membersMap }));
+                existingEntry.members = { ...(existingEntry.members || {}), ...membersMap };
+                setRoomMemoryCache(targetRoomId, existingEntry);
+              }
+            });
+          }
+
+          if (pendingCardFocusRef.current) {
+            const target = pendingCardFocusRef.current;
+            pendingCardFocusRef.current = null;
+            setSelectedCardId(target.id);
+            setTimeout(() => {
+              handleFocusOnCard(target);
+            }, 80);
+          } else if (!loadSavedCamera(targetRoomId)) {
+            setTransform(calculateHomeView(data));
+          }
+        }
+      } catch (err) {
+        console.error('Unexpected error fetching cards:', err);
+        if (isMounted && currentRoomIdRef.current === targetRoomId && roomLoadSeqRef.current === loadSeq) {
+          setIsRoomLoading(false);
+        }
+      }
+    };
+
+    const fetchRoomRole = async () => {
+      if (isPersonalRoot) {
+        setCurrentRoomRole('owner');
+        return;
+      }
+      try {
+        const { data, error } = await supabase.rpc('get_my_room_role', {
+          target_room_id: targetRoomId,
+        });
+        if (!error && data && isMounted && currentRoomIdRef.current === targetRoomId && roomLoadSeqRef.current === loadSeq) {
+          setCurrentRoomRole(data as 'owner' | 'editor' | 'viewer');
+        } else if (isMounted && currentRoomIdRef.current === targetRoomId && roomLoadSeqRef.current === loadSeq) {
+          const isOwner = roomsCache[targetRoomId]?.owner_id === userId || isPersonalRoot;
+          setCurrentRoomRole(isOwner ? 'owner' : 'editor');
+        }
+      } catch (err) {
+        console.error('Error fetching room role:', err);
+        if (isMounted && currentRoomIdRef.current === targetRoomId && roomLoadSeqRef.current === loadSeq) {
+          setCurrentRoomRole('editor');
+        }
+      }
+    };
+
+    fetchCards();
+    fetchRoomRole();
+
+    // Subscribe to realtime changes for this room (cards and attachments)
+    const channel = supabase
+      .channel(`public:room:${targetRoomId}`)
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'cards',
+          filter: `room_id=eq.${currentRoomId}`,
+        },
+        (payload) => {
+          if (!isMounted) return;
+
+          if (payload.eventType === 'INSERT') {
+            const newCard = payload.new as Card;
+            if (!newCard.deleted_at && !isRecentlyDeleted(newCard.id)) {
+              setCards((prev) => {
+                if (prev.some((c) => c.id === newCard.id)) return prev;
+                return [...prev, newCard];
+              });
+            }
+          } else if (payload.eventType === 'UPDATE') {
+            const updated = payload.new as Card;
+            if (updated.deleted_at || (updated.room_id && updated.room_id !== currentRoomId) || isRecentlyDeleted(updated.id)) {
+              setCards((prev) => prev.filter((c) => c.id !== updated.id));
+              setSelectedCardIds((prev) => {
+                if (prev.has(updated.id)) {
+                  const next = new Set(prev);
+                  next.delete(updated.id);
+                  return next;
+                }
+                return prev;
+              });
+              setSelectedCardId((prev) => (prev === updated.id ? null : prev));
+            } else {
+              // Task 2b: Ignore Realtime UPDATE while card is in optimistic pending state
+              if (pendingCardsRef.current.has(updated.id)) {
+                return;
+              }
+              const isBeingDragged = draggingCardIdsRef.current.has(updated.id);
+              setCards((prev) => {
+                const exists = prev.some((c) => c.id === updated.id);
+                if (exists) {
+                  return prev.map((c) =>
+                    c.id === updated.id
+                      ? {
+                          ...c,
+                          ...updated,
+                          pos_x: isBeingDragged ? c.pos_x : updated.pos_x,
+                          pos_y: isBeingDragged ? c.pos_y : updated.pos_y,
+                          media: c.media,
+                          attachments: c.attachments,
+                        }
+                      : c
+                  );
+                } else if (
+                  updated.room_id === currentRoomId &&
+                  !updated.deleted_at &&
+                  !isRecentlyDeleted(updated.id)
+                ) {
+                  return [...prev, updated];
+                }
+                return prev;
+              });
+            }
+          } else if (payload.eventType === 'DELETE') {
+            const oldId = (payload.old as { id: string }).id;
+            setCards((prev) => prev.filter((c) => c.id !== oldId));
+            setSelectedCardIds((prev) => {
+              if (prev.has(oldId)) {
+                const next = new Set(prev);
+                next.delete(oldId);
+                return next;
+              }
+              return prev;
+            });
+            setSelectedCardId((prev) => (prev === oldId ? null : prev));
+          }
+        }
+      )
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'attachments',
+        },
+        (payload) => {
+          if (!isMounted) return;
+
+          if (payload.eventType === 'INSERT' || payload.eventType === 'UPDATE') {
+            const rawAtt = payload.new as any;
+            if (!rawAtt?.card_id) return;
+
+            const storagePath = rawAtt.storage_path || '';
+            let fileName = t("card.attachmentDefaultName");
+            if (storagePath) {
+              const parts = storagePath.split('/');
+              const lastPart = parts[parts.length - 1] || '';
+              fileName = lastPart.replace(/^\d+_/, '') || lastPart;
+            } else if (rawAtt.url) {
+              try {
+                const u = new URL(rawAtt.url);
+                const parts = u.pathname.split('/');
+                fileName = parts[parts.length - 1] || t("card.attachmentDefaultName");
+              } catch {
+                fileName = t("card.attachmentDefaultName");
+              }
+            }
+
+            const updatedAtt: CardAttachment = {
+              id: rawAtt.id,
+              card_id: rawAtt.card_id,
+              name: fileName,
+              url: rawAtt.url,
+              storagePath: rawAtt.storage_path,
+              type: rawAtt.content_type || 'application/octet-stream',
+              description: rawAtt.description || null,
+              is_processing: Boolean(rawAtt.is_processing),
+              createdAt: rawAtt.created_at || new Date().toISOString(),
+            };
+
+            setCards((prev) => {
+              const target = prev.find((c) => c.id === rawAtt.card_id);
+              if (!target) return prev;
+
+              const prevAtts = target.attachments || (target.media ? [target.media] : []);
+              let nextAtts: CardAttachment[];
+              if (rawAtt.deleted_at) {
+                nextAtts = prevAtts.filter((a) => a.id !== rawAtt.id);
+              } else {
+                const exists = prevAtts.some((a) => a.id === rawAtt.id);
+                if (exists) {
+                  nextAtts = prevAtts.map((a) => (a.id === rawAtt.id ? { ...a, ...updatedAtt } : a));
+                } else {
+                  nextAtts = [updatedAtt, ...prevAtts];
+                }
+              }
+
+              return prev.map((c) =>
+                c.id === rawAtt.card_id
+                  ? {
+                      ...c,
+                      media: nextAtts[0] || null,
+                      attachments: nextAtts,
+                    }
+                  : c
+              );
+            });
+          } else if (payload.eventType === 'DELETE') {
+            const oldAtt = payload.old as any;
+            if (!oldAtt?.id) return;
+
+            setCards((prev) => {
+              return prev.map((c) => {
+                const prevAtts = c.attachments || (c.media ? [c.media] : []);
+                if (!prevAtts.some((a) => a.id === oldAtt.id)) return c;
+                const nextAtts = prevAtts.filter((a) => a.id !== oldAtt.id);
+                return {
+                  ...c,
+                  media: nextAtts[0] || null,
+                  attachments: nextAtts,
+                };
+              });
+            });
+          }
+        }
+      )
+      .subscribe();
+
+    return () => {
+      isMounted = false;
+      supabase.removeChannel(channel);
+    };
+  }, [currentRoomId, isOfflineDemo]);
+
+  // Current room members list (fetched ONCE on entering room, re-fetched only on share/role change)
+  useEffect(() => {
+    if (!currentRoomId || isOfflineDemo) return;
+    let isMounted = true;
+    fetchSingleRoomMembers(currentRoomId).then((data) => {
+      if (isMounted && Array.isArray(data)) {
+        const membersList: Profile[] = data.map((m: any) => ({
+          id: m.id || m.user_id,
+          email: m.email || null,
+        }));
+        setRoomMembers(membersList);
+      }
+    });
+    return () => {
+      isMounted = false;
+    };
+  }, [currentRoomId, isOfflineDemo]);
+
+  // Sticker IDs that belong to the checklist of the current room's parent card
+  const [parentChecklistStickerIds, setParentChecklistStickerIds] = useState<Set<string>>(new Set());
+
+  const updateParentChecklistStickerIds = useCallback(async () => {
+    if (!currentRoomId) {
+      setParentChecklistStickerIds(new Set());
+      return;
+    }
+
+    if (isOfflineDemo) {
+      const room = offlineRoomsRef.current.find((r) => r.id === currentRoomId);
+      if (!room || !room.parent_card_id) {
+        setParentChecklistStickerIds(new Set());
+        return;
+      }
+      const parentCard = offlineCardsRef.current.find((c) => c.id === room.parent_card_id);
+      if (!parentCard) {
+        setParentChecklistStickerIds(new Set());
+        return;
+      }
+      const groups = normalizeChecklist(parentCard.checklist);
+      const sIds = new Set<string>();
+      groups.forEach((g) => {
+        if (g.sticker_id) sIds.add(g.sticker_id);
+      });
+      setParentChecklistStickerIds(sIds);
+      return;
+    }
+
+    const supabase = getSupabase();
+    if (!supabase) return;
+
+    try {
+      let parentCardId = roomsCache[currentRoomId]?.parent_card_id;
+      if (parentCardId === undefined) {
+        const { data: roomData } = await supabase
+          .from('rooms')
+          .select('parent_card_id')
+          .eq('id', currentRoomId)
+          .maybeSingle();
+        parentCardId = roomData?.parent_card_id || null;
+      }
+
+      if (!parentCardId) {
+        setParentChecklistStickerIds(new Set());
+        return;
+      }
+
+      const { data: parentCardData } = await supabase
+        .from('cards')
+        .select('checklist')
+        .eq('id', parentCardId)
+        .maybeSingle();
+
+      const groups = normalizeChecklist(parentCardData?.checklist);
+      const sIds = new Set<string>();
+      groups.forEach((g) => {
+        if (g.sticker_id) sIds.add(g.sticker_id);
+      });
+      setParentChecklistStickerIds(sIds);
+    } catch (err) {
+      console.warn('Failed to update parent checklist sticker IDs:', err);
+    }
+  }, [currentRoomId, isOfflineDemo, roomsCache]);
+
+  useEffect(() => {
+    updateParentChecklistStickerIds();
+  }, [updateParentChecklistStickerIds]);
+
+
+  // ----------------------------------------------------
+  // Fractal Navigation: Expand card into room with animation
+  // ----------------------------------------------------
+  const handleOpenRoom = async (card: Card, cardDomRect: DOMRect | null) => {
+    if (isTransitioningRef.current) return;
+    isTransitioningRef.current = true;
+    setNewlyCreatedCardId(null);
+
+    // 1. Instantly save current room camera position before leaving
+    saveCurrentCameraNow();
+
+    // Check system prefers-reduced-motion setting
+    const prefersReducedMotion =
+      typeof window !== 'undefined' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+    // Fast resolution of targetRoomId or creation of child room
+    const roomTitle = card.title?.trim() || t("canvas.defaultRoomPrefix");
+    let targetRoomId = card.child_room_id;
+
+    if (!targetRoomId) {
+      if (isOfflineDemo) {
+        const newRoomId = `room-${Date.now()}`;
+        const newRoom: Room = {
+          id: newRoomId,
+          parent_card_id: card.id,
+          title: roomTitle,
+          created_by: userId || null,
+          created_at: new Date().toISOString(),
+        };
+        offlineRoomsRef.current.push(newRoom);
+        const cardIndex = offlineCardsRef.current.findIndex((c) => c.id === card.id);
+        if (cardIndex !== -1) {
+          offlineCardsRef.current[cardIndex].child_room_id = newRoomId;
+        }
+        setCards((prev) =>
+          prev.map((c) => (c.id === card.id ? { ...c, child_room_id: newRoomId } : c))
+        );
+        targetRoomId = newRoomId;
+      } else {
+        const supabase = getSupabase();
+        if (supabase) {
+          const newRoomId =
+            typeof crypto !== 'undefined' && crypto.randomUUID
+              ? crypto.randomUUID()
+              : `room-${Date.now()}`;
+          targetRoomId = newRoomId;
+
+          const newRoom: Room = {
+            id: newRoomId,
+            parent_card_id: card.id,
+            title: roomTitle,
+            created_by: userId || null,
+            created_at: new Date().toISOString(),
+          };
+          setRoomsCache((prev) => ({ ...prev, [newRoomId]: newRoom }));
+          setCards((prev) =>
+            prev.map((c) => (c.id === card.id ? { ...c, child_room_id: newRoomId } : c))
+          );
+
+          // Asynchronous insert in background
+          (async () => {
+            try {
+              const { error: roomError } = await supabase.from('rooms').insert({
+                id: newRoomId,
+                parent_card_id: card.id,
+                title: roomTitle,
+                created_by: userId || null,
+              });
+              if (!roomError) {
+                await supabase
+                  .from('cards')
+                  .update({ child_room_id: newRoomId })
+                  .eq('id', card.id);
+              }
+            } catch (err) {
+              console.error('Failed to create child room in background:', err);
+            }
+          })();
+        }
+      }
+    }
+
+    if (!targetRoomId) {
+      isTransitioningRef.current = false;
+      return;
+    }
+
+    // Instantly update breadcrumbs with zero latency
+    setBreadcrumbs((prev) => [
+      ...prev,
+      {
+        roomId: targetRoomId!,
+        title: roomTitle,
+        parentCardId: card.id,
+      },
+    ]);
+
+    // Helper to perform room data and camera swap
+    const performRoomSwitch = (roomId: string) => {
+      switchToRoom(roomId, true);
+    };
+
+    // If reduced motion or no bounding rect, switch immediately without animation
+    if (prefersReducedMotion || !cardDomRect) {
+      performRoomSwitch(targetRoomId);
+      isTransitioningRef.current = false;
+      return;
+    }
+
+    // Step 1: Render the expansion overlay card directly matching clicked card's rect
+    setTransitionState({
+      active: true,
+      cardTitle: roomTitle,
+      targetRoomId,
+    });
+
+    // Wait for overlay DOM element to mount
+    await new Promise((resolve) => requestAnimationFrame(resolve));
+
+    const overlayEl = transitionOverlayRef.current;
+    const cardsEl = cardsContainerRef.current;
+
+    if (!overlayEl) {
+      performRoomSwitch(targetRoomId);
+      setTransitionState({ active: false, cardTitle: '', targetRoomId: null });
+      isTransitioningRef.current = false;
+      return;
+    }
+
+    // Position overlay at exact screen coordinates of the clicked card
+    overlayEl.style.left = `${cardDomRect.left}px`;
+    overlayEl.style.top = `${cardDomRect.top}px`;
+    overlayEl.style.width = `${cardDomRect.width}px`;
+    overlayEl.style.height = `${cardDomRect.height}px`;
+    overlayEl.style.transformOrigin = '0 0';
+
+    // Calculate scale and translation to expand to full viewport
+    const scaleX = window.innerWidth / cardDomRect.width;
+    const scaleY = window.innerHeight / cardDomRect.height;
+    const translateX = -cardDomRect.left;
+    const translateY = -cardDomRect.top;
+
+    // Fast, responsive native easing
+    const transitionEasing = 'cubic-bezier(0.16, 1, 0.3, 1)';
+    const transitionDuration = 240;
+
+    // Animate overlay card expanding to full screen under the header
+    const expandAnimation = overlayEl.animate(
+      [
+        { transform: 'translate(0px, 0px) scale(1)', opacity: 1 },
+        { transform: `translate(${translateX}px, ${translateY}px) scale(${scaleX}, ${scaleY})`, opacity: 1 },
+      ],
+      {
+        duration: transitionDuration,
+        easing: transitionEasing,
+        fill: 'forwards',
+      }
+    );
+
+    // Simultaneously fade out the rest of the current room cards
+    if (cardsEl) {
+      cardsEl.animate(
+        [
+          { opacity: 1 },
+          { opacity: 0 },
+        ],
+        {
+          duration: transitionDuration,
+          easing: transitionEasing,
+          fill: 'forwards',
+        }
+      );
+    }
+
+    // Wait for expand animation to finish
+    await expandAnimation.finished;
+
+    // Swap the room data & camera!
+    performRoomSwitch(targetRoomId);
+
+    // Fast cross-fade: overlay dissolves and new cards smoothly appear
+    const overlayFadeOut = overlayEl.animate(
+      [
+        { opacity: 1 },
+        { opacity: 0 },
+      ],
+      {
+        duration: 160,
+        easing: 'ease-out',
+        fill: 'forwards',
+      }
+    );
+
+    if (cardsEl) {
+      cardsEl.animate(
+        [
+          { opacity: 0 },
+          { opacity: 1 },
+        ],
+        {
+          duration: 180,
+          easing: 'ease-out',
+          fill: 'forwards',
+        }
+      );
+    }
+
+    await overlayFadeOut.finished;
+
+    // Clean up
+    setTransitionState({
+      active: false,
+      cardTitle: '',
+      targetRoomId: null,
+    });
+    isTransitioningRef.current = false;
+  };
+
+  // Instant navigation via breadcrumbs (no zoom animation)
+  const handleNavigateBreadcrumb = (roomId: string) => {
+    if (roomId === currentRoomId) return;
+    saveCurrentCameraNow();
+    setNewlyCreatedCardId(null);
+
+    if (currentRoomIdRef.current) {
+      setRoomHistory((prev) => [...prev, currentRoomIdRef.current!]);
+    }
+
+    if (userRootRoomId && roomId === userRootRoomId) {
+      const rootTitle = displayRootTitle(roomsCache[userRootRoomId]?.title);
+      setBreadcrumbs([
+        {
+          roomId: userRootRoomId,
+          title: rootTitle,
+          parentCardId: null,
+        },
+      ]);
+    } else {
+      const targetIdx = breadcrumbs.findIndex((b) => b.roomId === roomId);
+      if (targetIdx !== -1) {
+        setBreadcrumbs(breadcrumbs.slice(0, targetIdx + 1));
+      }
+    }
+
+    switchToRoom(roomId, false);
+  };
+
+  // Instant navigation via "Back" button (browser history stack semantics)
+  const handleGoBack = () => {
+    saveCurrentCameraNow();
+    setNewlyCreatedCardId(null);
+
+    if (roomHistory.length > 0) {
+      const previousRoomId = roomHistory[roomHistory.length - 1];
+      setRoomHistory((prev) => prev.slice(0, prev.length - 1));
+      if (userRootRoomId && previousRoomId === userRootRoomId) {
+        const rootTitle = displayRootTitle(roomsCache[userRootRoomId]?.title);
+        setBreadcrumbs([
+          {
+            roomId: userRootRoomId,
+            title: rootTitle,
+            parentCardId: null,
+          },
+        ]);
+      } else {
+        setBreadcrumbs((prev) => (prev.length > 1 ? prev.slice(0, -1) : prev));
+      }
+      switchToRoom(previousRoomId, false);
+    } else if (userRootRoomId && currentRoomId !== userRootRoomId) {
+      // If history is empty but we are in a shared room or outside personal root, return to user's root
+      const rootTitle = displayRootTitle(roomsCache[userRootRoomId]?.title);
+      setBreadcrumbs([
+        {
+          roomId: userRootRoomId,
+          title: rootTitle,
+          parentCardId: null,
+        },
+      ]);
+      switchToRoom(userRootRoomId, false);
+    }
+  };
+
+  // Shared Room Pin Move End
+  const handleSharedPinMoveEnd = async (id: string, pos_x: number, pos_y: number) => {
+    setSharedPins((prev) =>
+      prev.map((pin) => (pin.id === id || pin.room_access_id === id ? { ...pin, pos_x, pos_y } : pin))
+    );
+
+    if (isOfflineDemo) return;
+
+    const supabase = getSupabase();
+    if (!supabase) return;
+
+    try {
+      const pin = sharedPinsRef.current.find((p) => p.id === id || p.room_access_id === id);
+      const roomAccessId = pin?.room_access_id || id;
+      const { error } = await supabase.rpc('move_pins', {
+        moves: [{ room_access_id: roomAccessId, pos_x, pos_y }],
+      });
+
+      if (error) console.error('Error saving shared pin position via move_pins:', error);
+    } catch (err) {
+      console.error('Shared pin move error:', err);
+    }
+  };
+
+  // Unlink Shared Room Pin (Using ConfirmDialog instead of window.confirm)
+  const handleUnlinkSharedPin = (id: string, title: string) => {
+    setConfirmDialog({
+      isOpen: true,
+      title: t("canvas.unlinkRoomConfirmTitle"),
+      message: t("canvas.unlinkRoomConfirmMessage", { title }),
+      confirmLabel: t("canvas.unlink"),
+      cancelLabel: t("common.cancel"),
+      isDestructive: true,
+      onConfirm: async () => {
+        setConfirmDialog(null);
+        setSharedPins((prev) => prev.filter((p) => p.id !== id && p.room_access_id !== id));
+
+        if (isOfflineDemo) return;
+
+        const supabase = getSupabase();
+        if (!supabase) return;
+
+        try {
+          const { error } = await supabase.from('room_access').delete().eq('id', id);
+          if (error) {
+            console.error('Error unlinking shared room:', error);
+          }
+        } catch (err: any) {
+          console.error('Unexpected error unlinking shared room:', err);
+        }
+      },
+    });
+  };
+
+  // Leave Shared Room (Revoke room access on personal root)
+  const handleLeaveSharedRoom = (pin: SharedPinCard) => {
+    const pinTitle = pin.title || t('common.untitled', { defaultValue: 'Untitled' });
+    const accessId = pin.room_access_id || pin.id;
+    setConfirmDialog({
+      isOpen: true,
+      title: t('share.leaveRoomConfirmTitle', { title: pinTitle }),
+      message: t('share.leaveRoomConfirmMessage'),
+      confirmLabel: t('share.leaveRoom'),
+      cancelLabel: t('common.cancel'),
+      isDestructive: true,
+      onConfirm: async () => {
+        setConfirmDialog(null);
+        if (isOfflineDemo) {
+          setSharedPins((prev) => prev.filter((p) => p.id !== pin.id && p.room_access_id !== accessId));
+          setSelectedCardId(null);
+          setSelectedCardIds(new Set());
+          showToast(t('toasts.leftRoom', { title: pinTitle }));
+          return;
+        }
+
+        const supabase = getSupabase();
+        if (!supabase) return;
+
+        try {
+          const { error } = await supabase.rpc('revoke_room_access', { access_id: accessId });
+          if (error) {
+            console.error('Error leaving shared room:', error);
+            showToast(translateDbError(error.message || error));
+            return;
+          }
+          setSharedPins((prev) => prev.filter((p) => p.id !== pin.id && p.room_access_id !== accessId));
+          setSelectedCardId(null);
+          setSelectedCardIds(new Set());
+          showToast(t('toasts.leftRoom', { title: pinTitle }));
+        } catch (err: any) {
+          console.error('Unexpected error leaving shared room:', err);
+          showToast(translateDbError(err?.message || err));
+        }
+      },
+    });
+  };
+
+  // Open Shared Room directly via arrow click
+  const handleOpenSharedRoom = async (pin: SharedPinCard, cardDomRect: DOMRect | null) => {
+    const targetRoomId = pin.target_room_id || pin.child_room_id || (pin as any).room_id;
+    if (!targetRoomId) {
+      console.warn('Cannot open shared room: targetRoomId is missing');
+      return;
+    }
+    if (targetRoomId === currentRoomId) {
+      console.warn('Already in target room:', targetRoomId);
+      return;
+    }
+
+    const targetRoomTitle = pin.title || t("canvas.sharedRoom");
+
+    saveCurrentCameraNow();
+
+    const performRoomSwitch = (roomId: string) => {
+      switchToRoom(roomId, true);
+    };
+
+    if (cardDomRect && transitionOverlayRef.current) {
+      try {
+        const overlay = transitionOverlayRef.current;
+        setTransitionState({
+          active: true,
+          cardTitle: targetRoomTitle,
+          targetRoomId,
+        });
+
+        await new Promise((resolve) => requestAnimationFrame(resolve));
+
+        const startLeft = cardDomRect.left;
+        const startTop = cardDomRect.top;
+        const startWidth = cardDomRect.width;
+        const startHeight = cardDomRect.height;
+
+        overlay.style.left = `${startLeft}px`;
+        overlay.style.top = `${startTop}px`;
+        overlay.style.width = `${startWidth}px`;
+        overlay.style.height = `${startHeight}px`;
+        overlay.style.transformOrigin = '0 0';
+
+        const scaleX = window.innerWidth / startWidth;
+        const scaleY = window.innerHeight / startHeight;
+        const translateX = -startLeft;
+        const translateY = -startTop;
+
+        const expandAnimation = overlay.animate(
+          [
+            { transform: 'translate(0px, 0px) scale(1)', opacity: 1 },
+            { transform: `translate(${translateX}px, ${translateY}px) scale(${scaleX}, ${scaleY})`, opacity: 1 },
+          ],
+          {
+            duration: 240,
+            easing: 'cubic-bezier(0.16, 1, 0.3, 1)',
+            fill: 'forwards',
+          }
+        );
+
+        await expandAnimation.finished;
+        performRoomSwitch(targetRoomId);
+
+        const overlayFadeOut = overlay.animate(
+          [
+            { opacity: 1 },
+            { opacity: 0 },
+          ],
+          {
+            duration: 160,
+            easing: 'ease-out',
+            fill: 'forwards',
+          }
+        );
+
+        await overlayFadeOut.finished;
+      } catch (animErr) {
+        console.warn('Animation failed during room transition, switching directly:', animErr);
+        performRoomSwitch(targetRoomId);
+      } finally {
+        setTransitionState({ active: false, cardTitle: '', targetRoomId: null });
+      }
+    } else {
+      performRoomSwitch(targetRoomId);
+    }
+  };
+
+  // Refresh room members list (e.g. after sharing with a new user or role change)
+  const refreshCurrentRoomMembers = useCallback(async () => {
+    if (!currentRoomId || isOfflineDemo) return;
+    try {
+      const data = await fetchSingleRoomMembers(currentRoomId);
+      if (Array.isArray(data)) {
+        setRoomMembers(
+          data.map((m: any) => ({
+            id: m.id || m.user_id,
+            email: m.email || null,
+          }))
+        );
+      }
+
+      // Re-fetch members for child rooms and pins in the room
+      const allChildAndPinRoomIds = [
+        ...cardsRef.current.map((c) => c.child_room_id).filter(Boolean) as string[],
+        ...sharedPins.map((p) => p.target_room_id || p.child_room_id).filter(Boolean) as string[],
+      ];
+      if (allChildAndPinRoomIds.length > 0) {
+        const membersMap = await fetchRoomsMembers(allChildAndPinRoomIds);
+        if (membersMap) {
+          setRoomsMembers((prev) => ({ ...prev, ...membersMap }));
+        }
+      }
+    } catch (err) {
+      console.warn('Error refreshing room members:', err);
+    }
+  }, [currentRoomId, isOfflineDemo, sharedPins]);
+
+  // Open Share Room modal
+  const handleShareRoom = () => {
+    setShowShareModal(true);
+  };
+
+  // ----------------------------------------------------
+  // Action Log State (canUndo / canRedo) & Logging
+  // ----------------------------------------------------
+  const [canUndo, setCanUndo] = useState(false);
+  const [canRedo, setCanRedo] = useState(false);
+
+  const checkActionLogState = useCallback(async () => {
+    if (isOfflineDemo || !currentRoomId || !userId) {
+      setCanUndo(false);
+      setCanRedo(false);
+      return;
+    }
+    const supabase = getSupabase();
+    if (!supabase) return;
+
+    try {
+      const [undoRes, redoRes] = await Promise.all([
+        supabase
+          .from('action_log')
+          .select('id')
+          .eq('room_id', currentRoomId)
+          .eq('user_id', userId)
+          .eq('undone', false)
+          .limit(1),
+        supabase
+          .from('action_log')
+          .select('id')
+          .eq('room_id', currentRoomId)
+          .eq('user_id', userId)
+          .eq('undone', true)
+          .limit(1),
+      ]);
+
+      setCanUndo(Boolean(undoRes.data && undoRes.data.length > 0));
+      setCanRedo(Boolean(redoRes.data && redoRes.data.length > 0));
+    } catch (err) {
+      console.warn('Error checking action_log state:', err);
+    }
+  }, [currentRoomId, isOfflineDemo, userId]);
+
+  useEffect(() => {
+    checkActionLogState();
+  }, [currentRoomId, checkActionLogState]);
+
+  // Log user actions for Undo / Redo system
+  const logCardAction = useCallback(
+    async (
+      actionType: 'create' | 'move' | 'resize' | 'update' | 'delete' | 'attachment_delete' | 'cover_replace',
+      cardId: string,
+      stateBefore: any,
+      stateAfter: any
+    ) => {
+      if (isOfflineDemo || !currentRoomId) return;
+      const supabase = getSupabase();
+      if (!supabase) return;
+      try {
+        const { data, error } = await supabase.rpc('log_action', {
+          target_room_id: currentRoomId,
+          p_action_type: actionType,
+          target_card_id: cardId,
+          p_before_state: stateBefore ?? null,
+          p_after_state: stateAfter ?? null,
+          p_user_id: userId || null,
+        });
+        if (error) {
+          console.warn('log_action RPC error:', error);
+        }
+      } catch (err) {
+        console.warn('Failed to log action:', err);
+      } finally {
+        checkActionLogState();
+      }
+    },
+    [currentRoomId, isOfflineDemo, checkActionLogState]
+  );
+
+  // ----------------------------------------------------
+  // Double click on empty canvas to create a card in current room
+  // ----------------------------------------------------
+  const handleCanvasDoubleClick = async (e: React.MouseEvent) => {
+    if (!currentRoomId || !canEditRoom || activeTool !== 'select') return;
+
+    const target = e.target as HTMLElement;
+
+    // If target itself or any parent is a card item or pin, don't create a new card
+    if (
+      target.closest('[data-card-item]') ||
+      target.closest('[id^="card-"]') ||
+      target.closest('[data-room-pin]')
+    ) {
+      return;
+    }
+
+    // Check elements under cursor in case pointer-events: none was active or click passed through
+    const elementsUnderPoint = document.elementsFromPoint(e.clientX, e.clientY);
+    const cardElUnderPoint = elementsUnderPoint.find(
+      (el) =>
+        el.getAttribute('data-card-item') === 'true' ||
+        Boolean(el.closest('[data-card-item]'))
+    );
+
+    if (cardElUnderPoint) {
+      const cardItem = cardElUnderPoint.hasAttribute('data-card-item')
+        ? cardElUnderPoint
+        : cardElUnderPoint.closest('[data-card-item]');
+      const cardId = cardItem?.getAttribute('data-card-id');
+      if (cardId) {
+        const card = cardsRef.current.find((c) => c.id === cardId);
+        if (card) {
+          const rect = cardItem ? cardItem.getBoundingClientRect() : null;
+          handleOpenRoom(card, rect);
+          return;
+        }
+      }
+      return;
+    }
+
+    // Only create card if clicking the canvas background
+    if (target !== containerRef.current && !target.dataset.canvasBg) {
+      return;
+    }
+
+    const clickScreenX = e.clientX;
+    const clickScreenY = e.clientY;
+
+    // Convert screen coordinates to world coordinates
+    const worldX = Math.round((clickScreenX - transform.x) / transform.scale);
+    const worldY = Math.round((clickScreenY - transform.y) / transform.scale);
+
+    const tempId = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `card-${Date.now()}`;
+    const defaultTitle = await getNextAvailableCardTitle(currentRoomId, null, null, cards);
+
+    const newCard: Card = {
+      id: tempId,
+      room_id: currentRoomId,
+      child_room_id: null,
+      title: defaultTitle,
+      body: '',
+      pos_x: worldX,
+      pos_y: worldY,
+      width: 240,
+      height: 72,
+      type: 'note',
+      status: null,
+      assignee_id: null,
+      start_at: new Date().toISOString(),
+      due_at: null,
+      has_start_time: false,
+      has_due_time: false,
+      created_by: userId || null,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    };
+
+    // Optimistically add to state
+    setCards((prev) => [...prev, newCard]);
+    setSelectedCardId(tempId);
+    setNewlyCreatedCardId(tempId);
+
+    if (isOfflineDemo) {
+      offlineCardsRef.current.push(newCard);
+      return;
+    }
+
+    const supabase = getSupabase();
+    if (!supabase) return;
+
+    setSyncStatus('saving');
+    try {
+      const { data, error } = await supabase
+        .from('cards')
+        .insert({
+          room_id: currentRoomId,
+          title: defaultTitle,
+          body: '',
+          pos_x: worldX,
+          pos_y: worldY,
+          width: 240,
+          height: 72,
+          type: 'note',
+          created_by: userId || null,
+        })
+        .select()
+        .single();
+
+      if (error) {
+        console.error('Error inserting card:', error);
+      } else if (data) {
+        setCards((prev) => prev.map((c) => (c.id === tempId ? data : c)));
+        setNewlyCreatedCardId(data.id);
+        logCardAction('create', data.id, null, null);
+      }
+    } catch (err) {
+      console.error('Insert error:', err);
+    } finally {
+      setSyncStatus('synced');
+    }
+  };
+
+  // Create Sticker (empty bounding box or around selected normal cards)
+  const handleCreateSticker = async (opts: {
+    cardIds?: string[];
+    x?: number;
+    y?: number;
+    width?: number;
+    height?: number;
+    title?: string;
+  }) => {
+    if (!currentRoomId || !canEditRoom) return;
+
+    const cardIds = opts.cardIds || [];
+    const title = opts.title || t("sticker.defaultTitle");
+
+    if (isOfflineDemo) {
+      const newStickerId =
+        typeof crypto !== 'undefined' && crypto.randomUUID
+          ? crypto.randomUUID()
+          : `sticker-${Date.now()}`;
+      const newSticker: Card = {
+        id: newStickerId,
+        room_id: currentRoomId,
+        title,
+        body: '',
+        pos_x: opts.x ?? 0,
+        pos_y: opts.y ?? 0,
+        width: opts.width ?? 480,
+        height: opts.height ?? 320,
+        type: 'sticker',
+        sticker_id: null,
+        sticker_color: '#6366f1',
+        sticker_opacity: 0.2,
+        created_by: userId || null,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      };
+
+      if (cardIds.length > 0) {
+        const memberCards = offlineCardsRef.current.filter((c) => cardIds.includes(c.id));
+        if (memberCards.length > 0) {
+          const minX = Math.min(...memberCards.map((c) => c.pos_x));
+          const maxX = Math.max(...memberCards.map((c) => c.pos_x + (c.width || 240)));
+          const minY = Math.min(...memberCards.map((c) => c.pos_y));
+          const maxY = Math.max(...memberCards.map((c) => c.pos_y + (c.height || 72)));
+          newSticker.pos_x = minX - 32;
+          newSticker.pos_y = minY - 72; // 32 margin + 40 header
+          newSticker.width = maxX - minX + 64;
+          newSticker.height = maxY - minY + 104;
+          memberCards.forEach((c) => {
+            c.sticker_id = newStickerId;
+          });
+        }
+      }
+
+      offlineCardsRef.current.push(newSticker);
+      setCards((prev) => [
+        ...prev.map((c) => (cardIds.includes(c.id) ? { ...c, sticker_id: newStickerId } : c)),
+        newSticker,
+      ]);
+      setSelectedCardIds(new Set([newStickerId]));
+      setSelectedCardId(newStickerId);
+      showToast(t("toasts.stickerCreated"));
+      return;
+    }
+
+    const supabase = getSupabase();
+    if (!supabase) return;
+
+    setSyncStatus('saving');
+    try {
+      const { data, error } = await supabase.rpc('create_sticker', {
+        target_room_id: currentRoomId,
+        requesting_user_id: userId,
+        card_ids: cardIds,
+        p_x: opts.x ?? 0,
+        p_y: opts.y ?? 0,
+        p_width: opts.width ?? 480,
+        p_height: opts.height ?? 320,
+        p_title: title,
+      });
+
+      if (error) {
+        console.error('create_sticker RPC error:', error);
+        showToast(translateDbError(error) || t("toasts.stickerCreateError"));
+        return;
+      }
+
+      const resObj = (data || {}) as any;
+      const newStickerId =
+        resObj.sticker_id || resObj.id || (typeof data === 'string' ? data : null);
+
+      await reloadCurrentRoomCards();
+
+      if (newStickerId) {
+        setSelectedCardIds(new Set([newStickerId]));
+        setSelectedCardId(newStickerId);
+      }
+      showToast(t("toasts.stickerCreated"));
+    } catch (err: any) {
+      console.error('Create sticker error:', err);
+      showToast(t("toasts.stickerCreateError"));
+    } finally {
+      setSyncStatus('synced');
+      checkActionLogState();
+    }
+  };
+
+  // Card Resize End
+  const handleResizeEnd = async (
+    id: string,
+    width: number,
+    height: number,
+    beforeSize?: { width: number; height: number; auto_height?: boolean },
+    extraFields?: { auto_height?: boolean }
+  ) => {
+    const autoHeightValue = extraFields?.auto_height !== undefined ? extraFields.auto_height : false;
+    setCards((prev) =>
+      prev.map((c) =>
+        c.id === id
+          ? {
+              ...c,
+              width,
+              height,
+              auto_height: autoHeightValue,
+              updated_at: new Date().toISOString(),
+            }
+          : c
+      )
+    );
+
+    if (isOfflineDemo) {
+      const card = offlineCardsRef.current.find((c) => c.id === id);
+      if (card) {
+        card.width = width;
+        card.height = height;
+        card.auto_height = autoHeightValue;
+      }
+      return;
+    }
+
+    const supabase = getSupabase();
+    if (!supabase) return;
+
+    setSyncStatus('saving');
+    try {
+      const { error } = await supabase
+        .from('cards')
+        .update({
+          width,
+          height,
+          auto_height: autoHeightValue,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', id);
+
+      if (error) {
+        console.error('Error updating size:', error);
+      } else if (
+        beforeSize &&
+        (beforeSize.width !== width ||
+          beforeSize.height !== height ||
+          beforeSize.auto_height !== autoHeightValue)
+      ) {
+        logCardAction(
+          'resize',
+          id,
+          {
+            width: beforeSize.width,
+            height: beforeSize.height,
+            auto_height: beforeSize.auto_height,
+          },
+          { width, height, auto_height: autoHeightValue }
+        );
+      }
+
+      // Check if resized card belongs to a sticker and if the sticker needs to expand to fit it
+      const resizedCard = cardsRef.current.find((c) => c.id === id);
+      if (resizedCard && resizedCard.sticker_id) {
+        const parentSticker = cardsRef.current.find((s) => s.id === resizedCard.sticker_id);
+        if (parentSticker) {
+          const tempPosMap = new Map<string, { pos_x: number; pos_y: number; width?: number; height?: number }>();
+          tempPosMap.set(id, { pos_x: resizedCard.pos_x, pos_y: resizedCard.pos_y, width, height });
+          const bounds = computeExpandedStickerBounds(parentSticker, cardsRef.current, tempPosMap);
+          if (bounds.changed) {
+            setCards((prev) =>
+              prev.map((c) =>
+                c.id === parentSticker.id
+                  ? { ...c, pos_x: bounds.pos_x, pos_y: bounds.pos_y, width: bounds.width, height: bounds.height }
+                  : c
+              )
+            );
+            if (!isOfflineDemo) {
+              const { error: moveErr } = await supabase.rpc('move_cards', {
+                moves: [{ id: parentSticker.id, pos_x: bounds.pos_x, pos_y: bounds.pos_y, width: bounds.width, height: bounds.height }],
+                requesting_user_id: userId,
+              });
+              if (moveErr) {
+                console.error('move_cards RPC error in handleResizeCardEnd parentSticker expansion:', moveErr);
+              } else {
+                checkActionLogState();
+              }
+            }
+          }
+        }
+      }
+    } catch (err) {
+      console.error('Resize error:', err);
+    } finally {
+      setSyncStatus('synced');
+    }
+  };
+
+  // Card Content Change (on blur)
+  const handleContentChange = async (
+    id: string,
+    title: string,
+    body: string,
+    beforeContent?: { title: string; body: string }
+  ) => {
+    const existingCard = cards.find((c) => c.id === id);
+    const bodyChanged = beforeContent !== undefined
+      ? beforeContent.body !== body
+      : (existingCard ? existingCard.body !== body : false);
+
+    // If target is a shared pin, delegate to handleUpdateCardFields
+    const targetPin = sharedPinsRef.current.find(
+      (p) => p.source_card_id === id || p.id === id || p.room_access_id === id
+    );
+    if (targetPin) {
+      handleUpdateCardFields(
+        targetPin.source_card_id || id,
+        { title, body },
+        beforeContent ? { title: beforeContent.title, body: beforeContent.body } : undefined
+      );
+      return;
+    }
+
+    setCards((prev) =>
+      prev.map((c) => {
+        if (c.id !== id) return c;
+        return {
+          ...c,
+          title,
+          body,
+          ...(bodyChanged ? { body_is_auto: false } : {}),
+          updated_at: new Date().toISOString(),
+        };
+      })
+    );
+
+    if (isOfflineDemo) {
+      const card = offlineCardsRef.current.find((c) => c.id === id);
+      if (card) {
+        card.title = title;
+        card.body = body;
+        if (bodyChanged) {
+          card.body_is_auto = false;
+        }
+      }
+      return;
+    }
+
+    const supabase = getSupabase();
+    if (!supabase) return;
+
+    setSyncStatus('saving');
+    try {
+      const updatePayload: Record<string, any> = {
+        title,
+        body,
+        updated_at: new Date().toISOString(),
+      };
+      if (bodyChanged) {
+        updatePayload.body_is_auto = false;
+      }
+
+      const { error } = await supabase
+        .from('cards')
+        .update(updatePayload)
+        .eq('id', id);
+
+      if (error) {
+        console.error('Error updating content:', error);
+      } else if (
+        beforeContent &&
+        (beforeContent.title !== title || beforeContent.body !== body)
+      ) {
+        logCardAction(
+          'update',
+          id,
+          { title: beforeContent.title, body: beforeContent.body },
+          { title, body }
+        );
+      }
+    } catch (err) {
+      console.error('Content error:', err);
+    } finally {
+      setSyncStatus('synced');
+    }
+
+    // Trigger embedding recalculation via server handler (non-blocking)
+    const fullText = [title, body].filter(Boolean).join('\n').trim();
+    if (fullText && !isOfflineDemo) {
+      (async () => {
+        try {
+          const supabase = getSupabase();
+          if (!supabase) return;
+          const { data: { session } } = await supabase.auth.getSession();
+          if (!session?.access_token) return;
+
+          fetch('/api/agent', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${session.access_token}`,
+            },
+            body: JSON.stringify({
+              action: 'embed',
+              cardId: id,
+              text: fullText,
+              roomId: currentRoomId,
+            }),
+          }).catch((err) => {
+            console.error('Failed to calculate card embedding:', err);
+          });
+        } catch (err) {
+          console.error('Failed to get session for embed:', err);
+        }
+      })();
+    }
+  };
+
+  // Card Task / Metadata Fields Change (type, status, assignee_id, due_date)
+  const handleUpdateCardFields = useCallback(
+    async (
+      id: string,
+      fields: Partial<Card>,
+      beforeFields?: Partial<Card>
+    ) => {
+      // Check if target is a shared pin
+      const targetPin = sharedPinsRef.current.find(
+        (p) => p.source_card_id === id || p.id === id || p.room_access_id === id
+      );
+
+      if (targetPin) {
+        const sourceCardId = targetPin.source_card_id || id;
+        const previousPinState = { ...targetPin };
+
+        // 1. Optimistically update sharedPins state
+        setSharedPins((prev) =>
+          prev.map((p) =>
+            (p.source_card_id === id || p.id === id || p.room_access_id === id)
+              ? { ...p, ...fields, updated_at: new Date().toISOString() }
+              : p
+          )
+        );
+
+        if (isOfflineDemo) return;
+
+        const supabase = getSupabase();
+        if (!supabase) return;
+
+        // DB columns allowed for shared card: only content and size fields
+        const ALLOWED_SHARED_COLUMNS = new Set([
+          'title',
+          'body',
+          'checklist',
+          'status',
+          'assignee_id',
+          'start_at',
+          'due_at',
+          'has_start_time',
+          'has_due_time',
+          'label_id',
+          'type',
+          'width',
+          'height',
+          'auto_height',
+        ]);
+
+        const dbPayload: Record<string, any> = {
+          updated_at: new Date().toISOString(),
+        };
+
+        let hasPayloadColumns = false;
+        for (const [key, value] of Object.entries(fields)) {
+          if (ALLOWED_SHARED_COLUMNS.has(key)) {
+            dbPayload[key] = value;
+            hasPayloadColumns = true;
+          }
+        }
+
+        if (!hasPayloadColumns) return;
+
+        setSyncStatus('saving');
+        try {
+          const { error } = await supabase
+            .from('cards')
+            .update(dbPayload)
+            .eq('id', sourceCardId);
+
+          if (error) {
+            console.error('Error updating shared pin fields:', error);
+            // Rollback optimistic update on error
+            setSharedPins((prev) =>
+              prev.map((p) =>
+                (p.source_card_id === id || p.id === id || p.room_access_id === id)
+                  ? previousPinState
+                  : p
+              )
+            );
+            showToast(translateDbError(error) || t("toasts.sharedCardSaveError"));
+            setSyncStatus('error');
+          } else {
+            setSyncStatus('synced');
+            if (beforeFields && Object.keys(beforeFields).length > 0) {
+              logCardAction('update', sourceCardId, beforeFields, fields);
+            }
+          }
+        } catch (err: any) {
+          console.error('Update shared card fields error:', err);
+          setSharedPins((prev) =>
+            prev.map((p) =>
+              (p.source_card_id === id || p.id === id || p.room_access_id === id)
+                ? previousPinState
+                : p
+            )
+          );
+          showToast(translateDbError(err) || t("toasts.sharedCardSaveError"));
+          setSyncStatus('error');
+        }
+        return;
+      }
+
+      // 1. Always update local state with all fields (including client-side attachments/cover)
+      setCards((prev) =>
+        prev.map((c) => (c.id === id ? { ...c, ...fields, updated_at: new Date().toISOString() } : c))
+      );
+
+      if (isOfflineDemo) {
+        const card = offlineCardsRef.current.find((c) => c.id === id);
+        if (card) {
+          Object.assign(card, fields, { updated_at: new Date().toISOString() });
+        }
+        return;
+      }
+
+      const supabase = getSupabase();
+      if (!supabase) return;
+
+      // 2. Filter to only existing SQL columns in Supabase 'cards' table to prevent PGRST204 errors
+      // Client-side fields like 'attachments', 'coverDisabled' are persisted inside 'body' via metadata
+      const DB_COLUMNS = new Set([
+        'title',
+        'body',
+        'body_is_auto',
+        'pos_x',
+        'pos_y',
+        'width',
+        'height',
+        'auto_height',
+        'label_id',
+        'type',
+        'status',
+        'assignee_id',
+        'start_at',
+        'due_at',
+        'has_start_time',
+        'has_due_time',
+        'room_id',
+        'child_room_id',
+        'checklist',
+        'sticker_id',
+        'sticker_color',
+        'sticker_opacity',
+      ]);
+
+      const dbPayload: Record<string, any> = {
+        updated_at: new Date().toISOString(),
+      };
+
+      let hasDbColumns = false;
+      for (const [key, value] of Object.entries(fields)) {
+        if (DB_COLUMNS.has(key)) {
+          dbPayload[key] = value;
+          hasDbColumns = true;
+        }
+      }
+
+      // If only client-side transient fields were passed, no DB query needed
+      if (!hasDbColumns) {
+        return;
+      }
+
+      setSyncStatus('saving');
+      try {
+        const { error } = await supabase
+          .from('cards')
+          .update(dbPayload)
+          .eq('id', id);
+
+        if (error) {
+          console.error('Error updating card fields:', error);
+          setSyncStatus('error');
+        } else {
+          setSyncStatus('synced');
+          if (beforeFields && Object.keys(beforeFields).length > 0) {
+            logCardAction('update', id, beforeFields, fields);
+          }
+        }
+      } catch (err) {
+        console.error('Update card fields error:', err);
+        setSyncStatus('error');
+      }
+    },
+    [isOfflineDemo, logCardAction, showToast]
+  );
+
+  // Shared Room Pin Resize End
+  const handleSharedPinResizeEnd = (
+    id: string,
+    width: number,
+    height: number,
+    beforeSize?: { width: number; height: number; auto_height?: boolean },
+    extraFields?: { auto_height?: boolean }
+  ) => {
+    const pin = sharedPinsRef.current.find((p) => p.id === id || p.room_access_id === id);
+    if (!pin) return;
+    if (pin.access_role === 'editor') {
+      const targetId = pin.source_card_id || id;
+      handleUpdateCardFields(
+        targetId,
+        { width, height, ...(extraFields?.auto_height !== undefined ? { auto_height: extraFields.auto_height } : {}) },
+        beforeSize ? { width: beforeSize.width, height: beforeSize.height, auto_height: beforeSize.auto_height } : undefined
+      );
+    } else {
+      setSharedPins((prev) =>
+        prev.map((p) => (p.id === id || p.room_access_id === id ? { ...p, width, height } : p))
+      );
+    }
+  };
+
+  // ----------------------------------------------------
+  // Zoom & Pan Handlers
+  // ----------------------------------------------------
+  const handleWheel = useCallback((e: WheelEvent) => {
+    // If scrolling inside agent chat panel or other overlay panels, do NOT zoom the canvas
+    const target = e.target as HTMLElement | null;
+    if (
+      target &&
+      (target.closest('#agent-chat-panel') ||
+        target.closest('[data-no-canvas-zoom="true"]') ||
+        target.closest('#my-tasks-screen') ||
+        target.closest('#my-tasks-modal') ||
+        target.closest('#ai-usage-dashboard-screen'))
+    ) {
+      return;
+    }
+
+    cameraController.cancel();
+    e.preventDefault();
+
+    const zoomSpeed = 0.0015;
+    const delta = -e.deltaY * zoomSpeed;
+    const factor = Math.exp(delta);
+
+    const rect = containerRef.current?.getBoundingClientRect();
+    const pointerX = rect ? e.clientX - rect.left : e.clientX;
+    const pointerY = rect ? e.clientY - rect.top : e.clientY;
+
+    scheduleTransform((prev) => {
+      const newScale = Math.min(Math.max(prev.scale * factor, 0.2), 2.5);
+      const newX = pointerX - (pointerX - prev.x) * (newScale / prev.scale);
+      const newY = pointerY - (pointerY - prev.y) * (newScale / prev.scale);
+
+      return { x: Math.round(newX * 10) / 10, y: Math.round(newY * 10) / 10, scale: newScale };
+    });
+  }, [scheduleTransform]);
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+
+    el.addEventListener('wheel', handleWheel, { passive: false });
+    return () => {
+      el.removeEventListener('wheel', handleWheel);
+    };
+  }, [handleWheel]);
+
+  const handlePointerDown = (e: React.PointerEvent) => {
+    const target = e.target as HTMLElement;
+    if (target !== containerRef.current && !target.dataset.canvasBg) {
+      return;
+    }
+
+    // Cancel in-flight programmatic camera animation if user begins manual pan
+    cameraController.cancel();
+    if (cameraAnimRef.current) {
+      cancelAnimationFrame(cameraAnimRef.current);
+      cameraAnimRef.current = null;
+    }
+
+    // Active Sticker Tool: drag frame or simple click creates sticker
+    if (activeTool === 'sticker') {
+      const startClientX = e.clientX;
+      const startClientY = e.clientY;
+
+      setStickerDrawBox({
+        startX: startClientX,
+        startY: startClientY,
+        currentX: startClientX,
+        currentY: startClientY,
+      });
+
+      const handleStickerBoxMove = (moveEv: PointerEvent) => {
+        setStickerDrawBox((prev) => {
+          if (!prev) return null;
+          return {
+            ...prev,
+            currentX: moveEv.clientX,
+            currentY: moveEv.clientY,
+          };
+        });
+      };
+
+      const handleStickerBoxUp = (upEv: PointerEvent) => {
+        setStickerDrawBox(null);
+        setActiveTool('select');
+        window.removeEventListener('pointermove', handleStickerBoxMove);
+        window.removeEventListener('pointerup', handleStickerBoxUp);
+        window.removeEventListener('pointercancel', handleStickerBoxUp);
+
+        const curScale = transformRef.current.scale;
+        const curX = transformRef.current.x;
+        const curY = transformRef.current.y;
+
+        const distance = Math.hypot(upEv.clientX - startClientX, upEv.clientY - startClientY);
+
+        if (distance >= 10) {
+          // Dragged box
+          const left = Math.min(startClientX, upEv.clientX);
+          const right = Math.max(startClientX, upEv.clientX);
+          const top = Math.min(startClientY, upEv.clientY);
+          const bottom = Math.max(startClientY, upEv.clientY);
+
+          const canvasX = Math.round((left - curX) / curScale);
+          const canvasY = Math.round((top - curY) / curScale);
+          const canvasW = Math.max(240, Math.round((right - left) / curScale));
+          const canvasH = Math.max(120, Math.round((bottom - top) / curScale));
+
+          handleCreateSticker({ x: canvasX, y: canvasY, width: canvasW, height: canvasH, cardIds: [] });
+        } else {
+          // Simple click: 480x320 centered at click point
+          const clickCanvasX = Math.round((startClientX - curX) / curScale);
+          const clickCanvasY = Math.round((startClientY - curY) / curScale);
+          const canvasW = 480;
+          const canvasH = 320;
+          const canvasX = Math.round(clickCanvasX - canvasW / 2);
+          const canvasY = Math.round(clickCanvasY - canvasH / 2);
+
+          handleCreateSticker({ x: canvasX, y: canvasY, width: canvasW, height: canvasH, cardIds: [] });
+        }
+      };
+
+      window.addEventListener('pointermove', handleStickerBoxMove);
+      window.addEventListener('pointerup', handleStickerBoxUp);
+      window.addEventListener('pointercancel', handleStickerBoxUp);
+      return;
+    }
+
+    // Cmd / Ctrl + Drag on canvas background initiates box selection
+    if (e.metaKey || e.ctrlKey) {
+      const startClientX = e.clientX;
+      const startClientY = e.clientY;
+
+      setSelectionBox({
+        startX: startClientX,
+        startY: startClientY,
+        currentX: startClientX,
+        currentY: startClientY,
+      });
+
+      const handleBoxMove = (moveEv: PointerEvent) => {
+        setSelectionBox((prev) => {
+          if (!prev) return null;
+          return {
+            ...prev,
+            currentX: moveEv.clientX,
+            currentY: moveEv.clientY,
+          };
+        });
+
+        const curScale = transformRef.current.scale;
+        const curX = transformRef.current.x;
+        const curY = transformRef.current.y;
+
+        const left = Math.min(startClientX, moveEv.clientX);
+        const right = Math.max(startClientX, moveEv.clientX);
+        const top = Math.min(startClientY, moveEv.clientY);
+        const bottom = Math.max(startClientY, moveEv.clientY);
+
+        const canvasLeft = (left - curX) / curScale;
+        const canvasRight = (right - curX) / curScale;
+        const canvasTop = (top - curY) / curScale;
+        const canvasBottom = (bottom - curY) / curScale;
+
+        const intersectingIds = new Set<string>();
+        cardsRef.current.forEach((card) => {
+          const cardW = card.width || 240;
+          const cardH = card.height || 72;
+          const cardLeft = card.pos_x;
+          const cardRight = card.pos_x + cardW;
+          const cardTop = card.pos_y;
+          const cardBottom = card.pos_y + cardH;
+
+          const overlaps =
+            canvasLeft <= cardRight &&
+            canvasRight >= cardLeft &&
+            canvasTop <= cardBottom &&
+            canvasBottom >= cardTop;
+
+          if (overlaps) {
+            intersectingIds.add(card.id);
+          }
+        });
+
+        sharedPinsRef.current.forEach((pin) => {
+          const pinW = pin.width || 240;
+          const pinH = pin.height || 180;
+          const pinLeft = pin.pos_x;
+          const pinRight = pin.pos_x + pinW;
+          const pinTop = pin.pos_y;
+          const pinBottom = pin.pos_y + pinH;
+
+          const overlaps =
+            canvasLeft <= pinRight &&
+            canvasRight >= pinLeft &&
+            canvasTop <= pinBottom &&
+            canvasBottom >= pinTop;
+
+          if (overlaps) {
+            intersectingIds.add(pin.id);
+          }
+        });
+
+        setSelectedCardIds(intersectingIds);
+        setSelectedCardId(intersectingIds.size === 1 ? Array.from(intersectingIds)[0] : null);
+      };
+
+      const handleBoxUp = () => {
+        setSelectionBox(null);
+        window.removeEventListener('pointermove', handleBoxMove);
+        window.removeEventListener('pointerup', handleBoxUp);
+        window.removeEventListener('pointercancel', handleBoxUp);
+      };
+
+      window.addEventListener('pointermove', handleBoxMove);
+      window.addEventListener('pointerup', handleBoxUp);
+      window.addEventListener('pointercancel', handleBoxUp);
+      return;
+    }
+
+    // Default drag: Pan canvas (clear multi-selection)
+    setSelectedCardId(null);
+    setSelectedCardIds(new Set());
+    setIsPanning(true);
+    panStartRef.current = {
+      clientX: e.clientX,
+      clientY: e.clientY,
+      startX: transformRef.current.x,
+      startY: transformRef.current.y,
+    };
+
+    const handlePointerMove = (moveEv: PointerEvent) => {
+      const pan = panStartRef.current;
+      if (!pan) return;
+      const dx = moveEv.clientX - pan.clientX;
+      const dy = moveEv.clientY - pan.clientY;
+      const nextX = Math.round(pan.startX + dx);
+      const nextY = Math.round(pan.startY + dy);
+
+      scheduleTransform((prev) => {
+        // Defensive check: if pan state was reset before state update flushed
+        if (!panStartRef.current) return prev;
+        return {
+          ...prev,
+          x: nextX,
+          y: nextY,
+        };
+      });
+    };
+
+    const handlePointerUp = () => {
+      setIsPanning(false);
+      panStartRef.current = null;
+      if (pendingTransformRef.current) {
+        setTransform(pendingTransformRef.current);
+        pendingTransformRef.current = null;
+      }
+      if (transformRafRef.current !== null) {
+        cancelAnimationFrame(transformRafRef.current);
+        transformRafRef.current = null;
+      }
+      window.removeEventListener('pointermove', handlePointerMove);
+      window.removeEventListener('pointerup', handlePointerUp);
+      window.removeEventListener('pointercancel', handlePointerUp);
+    };
+
+    window.addEventListener('pointermove', handlePointerMove);
+    window.addEventListener('pointerup', handlePointerUp);
+    window.addEventListener('pointercancel', handlePointerUp);
+  };
+
+  const handleTouchStart = (e: React.TouchEvent) => {
+    cameraController.cancel();
+    for (let i = 0; i < e.changedTouches.length; i++) {
+      const t = e.changedTouches[i];
+      touchPointersRef.current.set(t.identifier, { x: t.clientX, y: t.clientY });
+    }
+
+    if (touchPointersRef.current.size === 2) {
+      const touches = Array.from(touchPointersRef.current.values()) as Array<{ x: number; y: number }>;
+      const dist = Math.hypot(touches[0].x - touches[1].x, touches[0].y - touches[1].y);
+      initialPinchDistRef.current = dist;
+      initialPinchScaleRef.current = transform.scale;
+      initialPinchCenterRef.current = {
+        x: (touches[0].x + touches[1].x) / 2,
+        y: (touches[0].y + touches[1].y) / 2,
+      };
+    }
+  };
+
+  const handleTouchMove = (e: React.TouchEvent) => {
+    for (let i = 0; i < e.changedTouches.length; i++) {
+      const t = e.changedTouches[i];
+      touchPointersRef.current.set(t.identifier, { x: t.clientX, y: t.clientY });
+    }
+
+    if (touchPointersRef.current.size === 2 && initialPinchDistRef.current && initialPinchCenterRef.current) {
+      e.preventDefault();
+      const touches = Array.from(touchPointersRef.current.values()) as Array<{ x: number; y: number }>;
+      const currentDist = Math.hypot(touches[0].x - touches[1].x, touches[0].y - touches[1].y);
+      const ratio = currentDist / initialPinchDistRef.current;
+      const targetScale = Math.min(Math.max(initialPinchScaleRef.current * ratio, 0.2), 2.5);
+
+      const centerX = initialPinchCenterRef.current.x;
+      const centerY = initialPinchCenterRef.current.y;
+
+      scheduleTransform((prev) => {
+        const newX = centerX - (centerX - prev.x) * (targetScale / prev.scale);
+        const newY = centerY - (centerY - prev.y) * (targetScale / prev.scale);
+        return { x: newX, y: newY, scale: targetScale };
+      });
+    }
+  };
+
+  const handleTouchEnd = (e: React.TouchEvent) => {
+    for (let i = 0; i < e.changedTouches.length; i++) {
+      touchPointersRef.current.delete(e.changedTouches[i].identifier);
+    }
+    if (touchPointersRef.current.size < 2) {
+      initialPinchDistRef.current = null;
+      initialPinchCenterRef.current = null;
+      if (pendingTransformRef.current) {
+        setTransform(pendingTransformRef.current);
+        pendingTransformRef.current = null;
+      }
+      if (transformRafRef.current !== null) {
+        cancelAnimationFrame(transformRafRef.current);
+        transformRafRef.current = null;
+      }
+    }
+  };
+
+  // Smooth camera animation using the same cubic-bezier easing curve
+  const animateCameraTo = useCallback(
+    (target: CanvasTransform, duration = 400) => {
+      // 1. Cancel running camera RAF animation
+      if (cameraAnimRef.current) {
+        cancelAnimationFrame(cameraAnimRef.current);
+        cameraAnimRef.current = null;
+      }
+
+      // 2. Programmatic camera animation completely decouples from manual drag state
+      panStartRef.current = null;
+      setIsPanning(false);
+      initialPinchDistRef.current = null;
+      initialPinchCenterRef.current = null;
+
+      const prefersReducedMotion =
+        typeof window !== 'undefined' &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+      if (prefersReducedMotion) {
+        setTransform(target);
+        return;
+      }
+
+      const start = { ...transformRef.current };
+      const startTime = performance.now();
+
+      // Cubic-bezier(0.32, 0.72, 0, 1) approximation function
+      const easeCubicBezier = (t: number) => {
+        // Soft Apple-like ease-out curve
+        const p1 = 0.72;
+        // Simple cubic bezier evaluation for (0.32, 0.72, 0, 1)
+        // At t=0 -> 0, at t=1 -> 1, fast gentle decelerating curve:
+        return 1 - Math.pow(1 - t, 3.2);
+      };
+
+      const step = (now: number) => {
+        const elapsed = now - startTime;
+        const progress = Math.min(Math.max(elapsed / duration, 0), 1);
+        const eased = easeCubicBezier(progress);
+
+        const currentX = start.x + (target.x - start.x) * eased;
+        const currentY = start.y + (target.y - start.y) * eased;
+        const currentScale = start.scale + (target.scale - start.scale) * eased;
+
+        setTransform({
+          x: Math.round(currentX * 10) / 10,
+          y: Math.round(currentY * 10) / 10,
+          scale: currentScale,
+        });
+
+        if (progress < 1) {
+          cameraAnimRef.current = requestAnimationFrame(step);
+        } else {
+          cameraAnimRef.current = null;
+        }
+      };
+
+      cameraAnimRef.current = requestAnimationFrame(step);
+    },
+    []
+  );
+
+  // Key H - "Show All" (Fit all cards in current room with ~10% margin)
+  const handleShowAllCards = useCallback(() => {
+    if (cards.length === 0) return;
+    const homeCam = calculateHomeView(cards);
+    animateCameraTo(homeCam);
+  }, [cards, animateCameraTo]);
+
+  // Minimap Navigation: smoothly center camera on clicked world coordinate without changing zoom
+  const handleMinimapNavigate = useCallback(
+    (worldX: number, worldY: number) => {
+      const viewportW = typeof window !== 'undefined' ? window.innerWidth : 1200;
+      const viewportH = typeof window !== 'undefined' ? window.innerHeight : 800;
+      const currentScale = transformRef.current.scale;
+
+      const targetX = viewportW / 2 - worldX * currentScale;
+      const targetY = viewportH / 2 - worldY * currentScale;
+
+      animateCameraTo(
+        {
+          x: Math.round(targetX * 10) / 10,
+          y: Math.round(targetY * 10) / 10,
+          scale: currentScale,
+        },
+        350
+      );
+    },
+    [animateCameraTo]
+  );
+
+  // Key F - "Focus on Card" (Center and comfortably zoom on selected card)
+  const handleFocusOnCard = useCallback(
+    (specificCard?: Card) => {
+      const target =
+        specificCard ||
+        (selectedCardId ? cards.find((c) => c.id === selectedCardId) : undefined);
+      if (!target) return;
+
+      const cardWidth = target.width || 240;
+      const cardHeight = target.height || 160;
+      const cardCenterX = target.pos_x + cardWidth / 2;
+      const cardCenterY = target.pos_y + cardHeight / 2;
+
+      // Comfortable reading zoom: 1.15x
+      const targetScale = 1.15;
+      const viewportW = window.innerWidth;
+      const viewportH = window.innerHeight;
+
+      const targetX = viewportW / 2 - cardCenterX * targetScale;
+      const targetY = viewportH / 2 - cardCenterY * targetScale;
+
+      animateCameraTo({
+        x: targetX,
+        y: targetY,
+        scale: targetScale,
+      });
+    },
+    [selectedCardId, cards, animateCameraTo]
+  );
+
+  // Focus on a card by ID when clicked in Agent Chat sources
+  const handleFocusCardById = useCallback(
+    (cardId: string) => {
+      const targetCard = cards.find((c) => c.id === cardId);
+      if (targetCard) {
+        setSelectedCardId(targetCard.id);
+        handleFocusOnCard(targetCard);
+      }
+    },
+    [cards, handleFocusOnCard]
+  );
+
+  // Effective selected card IDs in current room (excluding shared pins and stickers)
+  const effectiveSelectedCardIds = useMemo(() => {
+    const ids = new Set<string>();
+    selectedCardIds.forEach((id) => ids.add(id));
+    if (selectedCardId) ids.add(selectedCardId);
+    return Array.from(ids).filter((id) => cards.some((c) => c.id === id && c.type !== 'sticker'));
+  }, [selectedCardIds, selectedCardId, cards]);
+
+  // Apply agent client actions (select_cards, focus etc.)
+  const handleApplyClientActions = useCallback(
+    (actions: Array<{ type: string; room_id: string; card_ids: string[]; mode?: 'replace' | 'add' }>) => {
+      for (const act of actions) {
+        if (act.type === 'focus') {
+          if (act.room_id !== currentRoomIdRef.current) {
+            continue;
+          }
+          const rawCardIds = Array.isArray(act.card_ids) ? act.card_ids : [];
+          if (rawCardIds.length > 0) {
+            triggerCardPositionAnimation(rawCardIds);
+            cameraController.flyToCards(rawCardIds, { force: false });
+          }
+        } else if (act.type === 'select') {
+          // If user has already navigated to a different room, do nothing
+          if (act.room_id !== currentRoomIdRef.current) {
+            continue;
+          }
+
+          const rawCardIds = Array.isArray(act.card_ids) ? act.card_ids : [];
+          const currentRoomCards = cardsRef.current;
+          const validCardIds = rawCardIds.filter((id) => currentRoomCards.some((c) => c.id === id));
+
+          if (rawCardIds.length === 0) {
+            // Clearing selection
+            if (act.mode !== 'add') {
+              setSelectedCardIds(new Set());
+              setSelectedCardId(null);
+            }
+            continue;
+          }
+
+          let nextSet: Set<string>;
+          if (act.mode === 'add') {
+            nextSet = new Set([...Array.from(selectedCardIdsRef.current), ...validCardIds]);
+          } else {
+            nextSet = new Set(validCardIds);
+          }
+
+          setSelectedCardIds(nextSet);
+          setSelectedCardId(nextSet.size === 1 ? Array.from(nextSet)[0] : null);
+
+          // Camera adjustment:
+          // Smoothly adjust camera so all selected cards are in frame;
+          // if 1 card — center it without zooming in closer than current scale
+          const targetCards = currentRoomCards.filter((c) => nextSet.has(c.id));
+          if (targetCards.length === 1) {
+            const target = targetCards[0];
+            const cardWidth = target.width || 240;
+            const cardHeight = target.height || 160;
+            const cardCenterX = target.pos_x + cardWidth / 2;
+            const cardCenterY = target.pos_y + cardHeight / 2;
+            const currentScale = transformRef.current.scale;
+            const targetScale = Math.min(currentScale, 1.15);
+            const viewportW = typeof window !== 'undefined' ? window.innerWidth : 1200;
+            const viewportH = typeof window !== 'undefined' ? window.innerHeight : 800;
+            const targetX = viewportW / 2 - cardCenterX * targetScale;
+            const targetY = viewportH / 2 - cardCenterY * targetScale;
+            animateCameraTo({
+              x: targetX,
+              y: targetY,
+              scale: targetScale,
+            });
+          } else if (targetCards.length > 1) {
+            const homeCam = calculateHomeView(targetCards);
+            animateCameraTo(homeCam);
+          }
+        }
+      }
+    },
+    [animateCameraTo, triggerCardPositionAnimation]
+  );
+
+  // Navigate from "My Tasks" screen directly to a card's room and focus on the card (and optionally checklist item)
+  const handleNavigateFromTaskToCard = useCallback(
+    async (targetCard: Card, subtaskTarget?: { listId?: string | null; itemId?: string | null }) => {
+      // 1. Resolve room breadcrumbs using the shared hierarchy resolver
+      const trail = await resolveRoomBreadcrumbs(
+        targetCard.room_id,
+        isOfflineDemo,
+        offlineRoomsRef.current,
+        offlineCardsRef.current,
+        roomsCache,
+        (room) => setRoomsCache((prev) => ({ ...prev, [room.id]: room }))
+      );
+
+      // 2. Close My Tasks screen
+      setShowMyTasks(false);
+
+      // 3. Set breadcrumbs and back-history stack to match this path
+      setBreadcrumbs(trail);
+      const historyStack = trail.slice(0, -1).map((item) => item.roomId);
+      setRoomHistory(historyStack);
+
+      // 4. Select and focus on the target card
+      setSelectedCardId(targetCard.id);
+
+      const triggerSubtaskHighlight = (delay = 150) => {
+        if (!subtaskTarget?.itemId) return;
+        setTimeout(() => {
+          if (subtaskTarget.listId) {
+            window.dispatchEvent(
+              new CustomEvent('expand-checklist-group', {
+                detail: { cardId: targetCard.id, listId: subtaskTarget.listId, itemId: subtaskTarget.itemId },
+              })
+            );
+          }
+          window.dispatchEvent(
+            new CustomEvent('highlight-checklist-item', {
+              detail: { cardId: targetCard.id, itemId: subtaskTarget.itemId },
+            })
+          );
+        }, delay);
+      };
+
+      if (currentRoomIdRef.current === targetCard.room_id) {
+        handleFocusOnCard(targetCard);
+        triggerSubtaskHighlight(120);
+      } else {
+        pendingCardFocusRef.current = targetCard;
+        saveCurrentCameraNow();
+        switchToRoom(targetCard.room_id, false);
+        triggerSubtaskHighlight(350);
+      }
+    },
+    [isOfflineDemo, roomsCache, handleFocusOnCard, switchToRoom, saveCurrentCameraNow]
+  );
+
+  // Focus initial card / room target if specified from external screens (e.g. Memory Map)
+  useEffect(() => {
+    if (!initialFocusTarget) return;
+    const { cardId, roomId } = initialFocusTarget;
+
+    if (roomId && roomId !== currentRoomId) {
+      switchToRoom(roomId, false);
+    }
+
+    if (isOfflineDemo) {
+      const card = offlineCardsRef.current.find((c) => c.id === cardId);
+      if (card) {
+        pendingCardFocusRef.current = card;
+        if (currentRoomId === roomId) {
+          setSelectedCardId(card.id);
+          setTimeout(() => handleFocusOnCard(card), 100);
+        }
+      }
+    } else {
+      const supabase = getSupabase();
+      if (supabase) {
+        supabase
+          .from('cards')
+          .select('*')
+          .eq('id', cardId)
+          .maybeSingle()
+          .then(({ data }) => {
+            if (data) {
+              pendingCardFocusRef.current = data;
+              if (currentRoomId === roomId) {
+                setSelectedCardId(data.id);
+                setTimeout(() => handleFocusOnCard(data), 100);
+              }
+            }
+          });
+      }
+    }
+    onClearInitialFocusTarget?.();
+  }, [initialFocusTarget, currentRoomId, isOfflineDemo, handleFocusOnCard, applyRoomCamera, onClearInitialFocusTarget]);
+
+  // Reload cards for current room (e.g. after AI agent creates a card) and focus camera on newly created card
+  const reloadCurrentRoomCards = useCallback(
+    async (newCardId?: string | null) => {
+      if (!currentRoomId) return;
+
+      const seq = ++reloadSeqRef.current;
+
+      if (isOfflineDemo) {
+        const roomCards = offlineCardsRef.current.filter(
+          (c) => c.room_id === currentRoomId && !c.deleted_at && !isRecentlyDeleted(c.id)
+        );
+        setCards(roomCards);
+        if (newCardId) {
+          const target = roomCards.find((c) => c.id === newCardId);
+          if (target) {
+            setSelectedCardId(target.id);
+            handleFocusOnCard(target);
+          }
+        }
+        return;
+      }
+
+      const supabase = getSupabase();
+      if (!supabase) return;
+
+      try {
+        const { data, error } = await supabase
+          .from('cards')
+          .select('*')
+          .eq('room_id', currentRoomId)
+          .is('deleted_at', null)
+          .order('created_at', { ascending: true });
+
+        // Task 3b: Discard stale race responses
+        if (seq !== reloadSeqRef.current) {
+          return;
+        }
+
+        if (error) {
+          console.error('Error reloading cards for room:', error);
+        } else if (data) {
+          // Task 2a: Filter out tombstones
+          const filteredData = data.filter((c: any) => !isRecentlyDeleted(c.id));
+
+          // Task 3a: Preserve media and attachments from previous state for cards with same id
+          setCards((prev) => {
+            const prevMap = new Map(prev.map((c) => [c.id, c]));
+            return filteredData.map((c: any) => {
+              const existing = prevMap.get(c.id);
+              if (existing) {
+                return {
+                  ...existing,
+                  ...c,
+                  media: existing.media,
+                  attachments: existing.attachments,
+                  coverDisabled: existing.coverDisabled,
+                };
+              }
+              return c;
+            });
+          });
+
+          // Task 3c: Return previous Set if nothing removed
+          const validIds = new Set(filteredData.map((c: any) => c.id));
+          setSelectedCardIds((prev) => {
+            let hasRemoved = false;
+            for (const id of prev) {
+              if (!validIds.has(id)) {
+                hasRemoved = true;
+                break;
+              }
+            }
+            if (!hasRemoved) {
+              return prev;
+            }
+            return new Set([...prev].filter((id) => validIds.has(id)));
+          });
+          setSelectedCardId((prev) => (prev && validIds.has(prev) ? prev : (newCardId || null)));
+
+          const childRoomIds = (filteredData || []).map((c: any) => c.child_room_id).filter(Boolean) as string[];
+          if (childRoomIds.length > 0) {
+            fetchRoomsPreview(childRoomIds, userId).then((previews) => {
+              setRoomPreviews((prev) => ({ ...prev, ...previews }));
+            });
+          }
+
+          if (newCardId) {
+            const target = filteredData.find((c: Card) => c.id === newCardId);
+            if (target) {
+              setSelectedCardId(target.id);
+              handleFocusOnCard(target);
+            }
+          }
+
+          const existingEntry = getRoomMemoryCache(currentRoomId) || {
+            cards: [],
+            previews: {},
+            members: {},
+            savedAt: Date.now(),
+          };
+          existingEntry.cards = filteredData;
+          existingEntry.savedAt = Date.now();
+          setRoomMemoryCache(currentRoomId, existingEntry);
+        }
+      } catch (err) {
+        console.error('Unexpected error reloading cards:', err);
+      } finally {
+        updateParentChecklistStickerIds();
+        checkActionLogState();
+      }
+    },
+    [currentRoomId, isOfflineDemo, handleFocusOnCard, checkActionLogState, isRecentlyDeleted, userId, updateParentChecklistStickerIds]
+  );
+
+  // ----------------------------------------------------
+  // Undo / Redo Actions
+  // ----------------------------------------------------
+  const handleUndo = useCallback(async () => {
+    if (isOfflineDemo || !currentRoomId) return;
+    const supabase = getSupabase();
+    if (!supabase) return;
+
+    const prevCardIds = new Set(cardsRef.current.map((c) => c.id));
+
+    try {
+      const { data, error } = await supabase.rpc('undo_last_action', {
+        target_room_id: currentRoomId,
+        p_user_id: userId,
+      });
+      if (error) {
+        console.warn('undo_last_action error:', error);
+        showToast(t("toasts.undoError"));
+      } else if (!data || (typeof data === 'object' && (data as any).success === false)) {
+        showToast(t("toasts.nothingToUndo"));
+      } else {
+        const actionType = typeof data === 'object' ? (data as any).action_type : null;
+        const targetCard = typeof data === 'object' ? ((data as any).target_card || (data as any).card) : null;
+        const cardType = (data as any)?.card_type || (data as any)?.type || targetCard?.type;
+
+        // If duplicate was undone: immediately remove duplicated cards from local state and selection
+        if (actionType === 'duplicate') {
+          const duplicateIds = new Set<string>();
+          const addId = (id: any) => {
+            if (typeof id === 'string' && id) duplicateIds.add(id);
+          };
+          if (Array.isArray((data as any).card_ids)) (data as any).card_ids.forEach(addId);
+          if (Array.isArray((data as any).deleted_card_ids)) (data as any).deleted_card_ids.forEach(addId);
+          if (Array.isArray((data as any).new_card_ids)) (data as any).new_card_ids.forEach(addId);
+          if (typeof (data as any).card_id === 'string') addId((data as any).card_id);
+          if (targetCard?.id) addId(targetCard.id);
+          if (Array.isArray((data as any).pairs)) {
+            (data as any).pairs.forEach((p: any) => {
+              if (p?.new_id) addId(p.new_id);
+            });
+          }
+          if ((data as any).after_state) {
+            const st = (data as any).after_state;
+            if (Array.isArray(st.card_ids)) st.card_ids.forEach(addId);
+            if (Array.isArray(st.new_card_ids)) st.new_card_ids.forEach(addId);
+            if (Array.isArray(st.pairs)) {
+              st.pairs.forEach((p: any) => {
+                if (p?.new_id) addId(p.new_id);
+              });
+            }
+          }
+          if (duplicateIds.size === 0 && selectedCardIds.size > 0) {
+            selectedCardIds.forEach(addId);
+          }
+          if (duplicateIds.size > 0) {
+            setCards((prev) => prev.filter((c) => !duplicateIds.has(c.id)));
+            setSelectedCardIds((prev) => {
+              const next = new Set(prev);
+              duplicateIds.forEach((id) => next.delete(id));
+              return next;
+            });
+            setSelectedCardId((prev) => (prev && duplicateIds.has(prev) ? null : prev));
+          } else {
+            setSelectedCardIds(new Set());
+            setSelectedCardId(null);
+          }
+        }
+
+        recentlyDeletedRef.current.clear();
+        triggerCardPositionAnimation(cardsRef.current.map((c) => c.id));
+        await reloadCurrentRoomCards();
+        if (isPersonalRoot) {
+          fetchSharedRoomsRef.current();
+        }
+        const restoredCount = cardsRef.current.filter((c) => !prevCardIds.has(c.id)).length;
+        let msg = t('toasts.actionUndone');
+
+        if (actionType) {
+          switch (actionType) {
+            case 'create':
+              msg = cardType === 'sticker' ? t('toasts.createStickerUndone') : t('toasts.createCardUndone');
+              break;
+            case 'batch_create':
+              msg = t('toasts.createCardsUndone');
+              break;
+            case 'delete':
+              msg = cardType === 'sticker' ? t('toasts.deleteStickerUndone') : t('toasts.deleteCardUndone');
+              break;
+            case 'batch_delete':
+              msg = t('toasts.deleteUndone');
+              break;
+            case 'update':
+              msg = t('toasts.changeCardUndone');
+              break;
+            case 'move':
+              msg = t('toasts.moveCardUndone');
+              break;
+            case 'batch_update':
+              msg = restoredCount > 0 ? t('toasts.deleteUndone') : t('toasts.changeCardsUndone');
+              break;
+            case 'resize':
+              msg = t('toasts.resizeCardUndone');
+              break;
+            case 'merge':
+              msg = t('toasts.mergeCardsUndone');
+              break;
+            case 'group':
+              msg = t('toasts.groupCardsUndone');
+              break;
+            case 'duplicate':
+              msg = t('toasts.duplicateCardsUndone');
+              break;
+            case 'attachment_delete':
+              msg = t('toasts.deleteAttachmentUndone');
+              break;
+            case 'cover_replace':
+              msg = t('toasts.replaceCoverUndone');
+              break;
+            case 'cover_recrop':
+              msg = t('toasts.cropUndone');
+              break;
+            case 'item_extract':
+              msg = t('toasts.extractItemUndone');
+              break;
+            case 'item_absorb':
+              msg = t('toasts.convertCardsToItemsUndone');
+              break;
+            case 'item_move':
+            case 'checklist_move':
+            case 'move_checklist_item':
+              msg = t('toasts.moveItemUndone');
+              break;
+            case 'delete_checklist_list':
+            case 'delete_list':
+            case 'checklist_list_delete':
+            case 'checklist_delete':
+              msg = t('toasts.deleteUndone');
+              break;
+            case 'add_checklist_list':
+            case 'add_list':
+            case 'checklist_list_add':
+              msg = t('toasts.createListUndone');
+              break;
+            default:
+              msg = t('toasts.actionUndoneNamed', { type: actionType });
+          }
+        } else if (typeof data === 'object' && (data as any).message) {
+          msg = (data as any).message;
+        } else if (typeof data === 'string' && data.trim()) {
+          msg = data;
+        }
+        showToast(msg);
+      }
+    } catch (err) {
+      console.error('Failed to undo:', err);
+      showToast(t("toasts.undoError"));
+    } finally {
+      checkActionLogState();
+    }
+  }, [currentRoomId, isOfflineDemo, userId, reloadCurrentRoomCards, showToast, checkActionLogState, selectedCardIds]);
+
+  const handleRedo = useCallback(async () => {
+    if (isOfflineDemo || !currentRoomId) return;
+    const supabase = getSupabase();
+    if (!supabase) return;
+
+    const prevCardIds = new Set(cardsRef.current.map((c) => c.id));
+
+    try {
+      const { data, error } = await supabase.rpc('redo_last_action', {
+        target_room_id: currentRoomId,
+        p_user_id: userId,
+      });
+      if (error) {
+        console.warn('redo_last_action error:', error);
+        showToast(t("toasts.redoError"));
+      } else if (!data || (typeof data === 'object' && (data as any).success === false)) {
+        showToast(t("toasts.nothingToRedo"));
+      } else {
+        recentlyDeletedRef.current.clear();
+        triggerCardPositionAnimation(cardsRef.current.map((c) => c.id));
+        await reloadCurrentRoomCards();
+        if (isPersonalRoot) {
+          fetchSharedRoomsRef.current();
+        }
+        const currentCardIds = new Set(cardsRef.current.map((c) => c.id));
+        const restoredIds = cardsRef.current.filter((c) => !prevCardIds.has(c.id)).map((c) => c.id);
+        const removedCount = Array.from(prevCardIds).filter((id) => !currentCardIds.has(id)).length;
+        let msg = t('toasts.actionRedone');
+        const actionType = typeof data === 'object' ? (data as any).action_type : null;
+        const targetCard = typeof data === 'object' ? ((data as any).target_card || (data as any).card) : null;
+        const cardType = (data as any)?.card_type || (data as any)?.type || targetCard?.type;
+
+        if (actionType) {
+          switch (actionType) {
+            case 'create':
+              msg = cardType === 'sticker' ? t('toasts.createStickerRedone') : t('toasts.createCardRedone');
+              break;
+            case 'batch_create':
+              msg = t('toasts.createCardsRedone');
+              break;
+            case 'delete':
+              msg = cardType === 'sticker' ? t('toasts.deleteStickerRedone') : t('toasts.deleteCardRedone');
+              break;
+            case 'batch_delete':
+              msg = t('toasts.deleteRedone');
+              break;
+            case 'update':
+              msg = t('toasts.changeCardRedone');
+              break;
+            case 'move':
+              msg = t('toasts.moveCardRedone');
+              break;
+            case 'batch_update':
+              msg = removedCount > 0 ? t('toasts.deleteRedone') : t('toasts.changeCardsRedone');
+              break;
+            case 'resize':
+              msg = t('toasts.resizeCardRedone');
+              break;
+            case 'merge':
+              msg = t('toasts.mergeCardsRedone');
+              break;
+            case 'group':
+              msg = t('toasts.groupCardsRedone');
+              break;
+            case 'duplicate':
+              msg = t('toasts.duplicateCardsRedone');
+              if (restoredIds.length > 0) {
+                setSelectedCardIds(new Set(restoredIds));
+                setSelectedCardId(restoredIds[0] || null);
+              }
+              break;
+            case 'attachment_delete':
+              msg = t('toasts.deleteAttachmentRedone');
+              break;
+            case 'cover_replace':
+              msg = t('toasts.replaceCoverRedone');
+              break;
+            case 'cover_recrop':
+              msg = t('toasts.cropRedone');
+              break;
+            case 'item_extract':
+              msg = t('toasts.extractItemRedone');
+              break;
+            case 'item_absorb':
+              msg = t('toasts.convertCardsToItemsRedone');
+              break;
+            case 'item_move':
+            case 'checklist_move':
+            case 'move_checklist_item':
+              msg = t('toasts.moveItemRedone');
+              break;
+            case 'delete_checklist_list':
+            case 'delete_list':
+            case 'checklist_list_delete':
+            case 'checklist_delete':
+              msg = t('toasts.deleteRedone');
+              break;
+            case 'add_checklist_list':
+            case 'add_list':
+            case 'checklist_list_add':
+              msg = t('toasts.createListRedone');
+              break;
+            default:
+              msg = t('toasts.actionRedoneNamed', { type: actionType });
+          }
+        } else if (typeof data === 'object' && (data as any).message) {
+          msg = (data as any).message;
+        } else if (typeof data === 'string' && data.trim()) {
+          msg = data;
+        }
+        showToast(msg);
+      }
+    } catch (err) {
+      console.error('Failed to redo:', err);
+      showToast(t("toasts.redoError"));
+    } finally {
+      checkActionLogState();
+    }
+  }, [currentRoomId, isOfflineDemo, userId, reloadCurrentRoomCards, showToast, checkActionLogState]);
+
+  // Unified card & sticker deletion via single RPC delete_cards
+  const executeDeleteCards = useCallback(
+    async (cardIdsToDelete: string[]) => {
+      const realCardIds = cardIdsToDelete.filter(
+        (id) => !sharedPinsRef.current.some((p) => p.id === id || p.room_access_id === id)
+      );
+      if (realCardIds.length === 0 || !canEditRoom) return;
+      cardIdsToDelete = realCardIds;
+
+      const count = cardIdsToDelete.length;
+      const deletedSet = new Set(cardIdsToDelete);
+      const now = Date.now();
+
+      // 1. Enter into recentlyDeletedRef for 10 seconds (Task 2a)
+      cardIdsToDelete.forEach((id) => recentlyDeletedRef.current.set(id, now));
+
+      // 2. Optimistic removal from cards state and selection
+      setCards((prev) => prev.filter((c) => !deletedSet.has(c.id)));
+      setSelectedCardIds((prev) => {
+        let hasRemoved = false;
+        for (const id of prev) {
+          if (deletedSet.has(id)) {
+            hasRemoved = true;
+            break;
+          }
+        }
+        if (!hasRemoved) return prev;
+        return new Set([...prev].filter((id) => !deletedSet.has(id)));
+      });
+      setSelectedCardId((prev) => (prev && deletedSet.has(prev) ? null : prev));
+
+      // 3. Offline demo mode
+      if (isOfflineDemo) {
+        offlineCardsRef.current = offlineCardsRef.current.filter((c) => !deletedSet.has(c.id));
+        showToast(t("toasts.deletedCountUndo", { count }), handleUndo);
+        return;
+      }
+
+      const supabase = getSupabase();
+      if (!supabase || !currentRoomId) return;
+
+      setSyncStatus('saving');
+      try {
+        const { error } = await supabase.rpc('delete_cards', {
+          card_ids: cardIdsToDelete,
+          requesting_user_id: userId,
+        });
+
+        if (error) {
+          console.error('delete_cards RPC error:', error);
+          showToast(t("toasts.deleteError", { message: translateDbError(error) }));
+        } else {
+          showToast(t("toasts.deletedCountUndo", { count }), handleUndo);
+        }
+      } catch (err: any) {
+        console.error('Delete error:', err);
+        showToast(t("toasts.deleteError", { message: translateDbError(err) }));
+      } finally {
+        setSyncStatus('synced');
+        checkActionLogState();
+      }
+    },
+    [canEditRoom, isOfflineDemo, currentRoomId, userId, showToast, handleUndo, checkActionLogState]
+  );
+
+  const requestDeleteCards = useCallback(
+    (ids: string[]) => {
+      if (ids.length === 0 || !canEditRoom) return;
+      if (ids.length === 1) {
+        // 1 card: WITHOUT confirmation dialog (Task 1в)
+        executeDeleteCards(ids);
+      } else {
+        // 2 or more cards: ConfirmDialog «Удалить N карточек?» (Task 1в)
+        setConfirmDialog({
+          isOpen: true,
+          title: t("canvas.deleteCardsConfirmTitle", { count: ids.length }),
+          message: t("canvas.deleteCardsConfirmMessage"),
+          confirmLabel: t("common.delete"),
+          cancelLabel: t("common.cancel"),
+          isDestructive: true,
+          onConfirm: () => {
+            setConfirmDialog(null);
+            executeDeleteCards(ids);
+          },
+        });
+      }
+    },
+    [canEditRoom, executeDeleteCards]
+  );
+
+  const handleDeleteCard = useCallback(
+    (id: string) => {
+      executeDeleteCards([id]);
+    },
+    [executeDeleteCards]
+  );
+
+  useEffect(() => {
+    if (!activeChecklistDrag) return;
+
+    let panAnimFrame: number | null = null;
+    let hoverTimer: number | null = null;
+    let pendingCandidateKey: string | null = null;
+    let pendingCandidate: any = null;
+    let lastClientX = activeChecklistDrag.currentX;
+    let lastClientY = activeChecklistDrag.currentY;
+
+    const resolveDropTarget = (clientX: number, clientY: number) => {
+      const elements = document.elementsFromPoint(clientX, clientY);
+
+      // Check forbidden targets first: sticker header, shared pin, foreign room
+      const isForbidden = elements.some((el) => {
+        if (el.getAttribute('data-sticker-header') === 'true') return true;
+        if (el.closest('[data-sticker-header="true"]')) return true;
+        if (el.getAttribute('data-card-shared') === 'true') return true;
+        if (el.closest('[data-card-shared="true"]')) return true;
+        if (el.getAttribute('data-room-pin') === 'true') return true;
+        if (el.closest('[data-room-pin="true"]')) return true;
+        return false;
+      });
+
+      if (isForbidden) {
+        return { type: 'forbidden' as const };
+      }
+
+      // Check checklist item
+      const itemEl = elements
+        .map((el) => (el.hasAttribute('data-checklist-item-id') ? el : el.closest('[data-checklist-item-id]')))
+        .find(Boolean) as HTMLElement | undefined;
+
+      if (itemEl) {
+        const targetCardId = itemEl.getAttribute('data-card-id') || itemEl.closest('[data-card-item]')?.getAttribute('data-card-id');
+        const targetListId = itemEl.getAttribute('data-group-id');
+        const itemIdx = parseInt(itemEl.getAttribute('data-item-index') || '0', 10);
+        const rect = itemEl.getBoundingClientRect();
+        const isTopHalf = clientY - rect.top < rect.height / 2;
+        const position = isTopHalf ? itemIdx : itemIdx + 1;
+        return {
+          type: 'item_slot' as const,
+          targetCardId: targetCardId || undefined,
+          targetListId: targetListId || null,
+          position,
+        };
+      }
+
+      // Check checklist group header
+      const headerEl = elements
+        .map((el) => (el.hasAttribute('data-checklist-group-header') ? el : el.closest('[data-checklist-group-header]')))
+        .find(Boolean) as HTMLElement | undefined;
+
+      if (headerEl) {
+        const targetCardId = headerEl.getAttribute('data-card-id') || headerEl.closest('[data-card-item]')?.getAttribute('data-card-id');
+        const targetListId = headerEl.getAttribute('data-checklist-group-header');
+        return {
+          type: 'group_header' as const,
+          targetCardId: targetCardId || undefined,
+          targetListId: targetListId || null,
+          position: null,
+        };
+      }
+
+      // Task 4: Check entire checklist container block
+      const blockEl = elements
+        .map((el) => (el.hasAttribute('data-checklist-block') ? el : el.closest('[data-checklist-block]')))
+        .find(Boolean) as HTMLElement | undefined;
+
+      if (blockEl) {
+        const targetCardId = blockEl.getAttribute('data-card-id') || blockEl.closest('[data-card-item]')?.getAttribute('data-card-id');
+        const groupContainers = Array.from(blockEl.querySelectorAll<HTMLElement>('[data-checklist-group-container]'));
+
+        let targetGroupEl: HTMLElement | null = null;
+        let minGroupDist = Infinity;
+        for (const gEl of groupContainers) {
+          const gRect = gEl.getBoundingClientRect();
+          if (clientY >= gRect.top && clientY <= gRect.bottom) {
+            targetGroupEl = gEl;
+            break;
+          }
+          const dist = clientY < gRect.top ? gRect.top - clientY : clientY - gRect.bottom;
+          if (dist < minGroupDist) {
+            minGroupDist = dist;
+            targetGroupEl = gEl;
+          }
+        }
+
+        const targetListId = targetGroupEl?.getAttribute('data-checklist-group-container') || null;
+        const itemEls = targetGroupEl
+          ? Array.from(targetGroupEl.querySelectorAll<HTMLElement>('[data-checklist-item-id]'))
+          : [];
+
+        let position = 0;
+        if (itemEls.length > 0) {
+          let nearestItemEl = itemEls[0];
+          let minItemDist = Infinity;
+          for (const itEl of itemEls) {
+            const itRect = itEl.getBoundingClientRect();
+            const itCenterY = itRect.top + itRect.height / 2;
+            const dist = Math.abs(clientY - itCenterY);
+            if (dist < minItemDist) {
+              minItemDist = dist;
+              nearestItemEl = itEl;
+            }
+          }
+          const itRect = nearestItemEl.getBoundingClientRect();
+          const itIdx = parseInt(nearestItemEl.getAttribute('data-item-index') || '0', 10);
+          const itCenterY = itRect.top + itRect.height / 2;
+          position = clientY < itCenterY ? itIdx : itIdx + 1;
+        }
+
+        return {
+          type: 'item_slot' as const,
+          targetCardId: targetCardId || undefined,
+          targetListId,
+          position,
+        };
+      }
+
+      // Check card (drop inside) - ONLY if cursor is outside checklist block
+      const cardEl = elements
+        .map((el) => (el.hasAttribute('data-card-item') ? el : el.closest('[data-card-item]')))
+        .find(Boolean) as HTMLElement | undefined;
+
+      if (cardEl) {
+        const targetCardId = cardEl.getAttribute('data-card-id') || cardEl.id.replace('card-', '');
+        return {
+          type: 'card' as const,
+          targetCardId,
+          targetListId: null,
+          position: null,
+        };
+      }
+
+      // Empty canvas or sticker body
+      const cRect = containerRef.current?.getBoundingClientRect() || { left: 0, top: 0 };
+      const curCam = transformRef.current;
+      const canvasX = (clientX - cRect.left - curCam.x) / curCam.scale;
+      const canvasY = (clientY - cRect.top - curCam.y) / curCam.scale;
+      const stickerId = findStickerAtCanvasCoords(canvasX, canvasY);
+
+      return {
+        type: 'canvas' as const,
+        canvasX,
+        canvasY,
+        stickerId,
+      };
+    };
+
+    // Auto-pan loop near edges
+    const panLoop = () => {
+      const margin = 50;
+      const speed = 7;
+      let dx = 0;
+      let dy = 0;
+
+      if (lastClientX < margin) dx = speed;
+      else if (lastClientX > window.innerWidth - margin) dx = -speed;
+
+      if (lastClientY < margin) dy = speed;
+      else if (lastClientY > window.innerHeight - margin) dy = -speed;
+
+      if (dx !== 0 || dy !== 0) {
+        setTransform((prev) => ({
+          ...prev,
+          x: prev.x + dx,
+          y: prev.y + dy,
+        }));
+        panAnimFrame = requestAnimationFrame(panLoop);
+      } else {
+        panAnimFrame = null;
+      }
+    };
+
+    const handlePointerMove = (e: PointerEvent) => {
+      lastClientX = e.clientX;
+      lastClientY = e.clientY;
+
+      const currentDrag = checklistDragRef.current;
+      if (!currentDrag) return;
+
+      const dist = Math.hypot(e.clientX - currentDrag.startX, e.clientY - currentDrag.startY);
+      const isDragging = currentDrag.isDragging || dist > 3;
+
+      // 1. Direct DOM update for ghost position without causing React re-renders
+      if (checklistDragGhostRef.current) {
+        const isCentered = currentDrag.target?.type === 'forbidden' || currentDrag.target?.type === 'canvas';
+        const offsetX = isCentered ? 0 : 12;
+        const offsetY = isCentered ? 0 : 12;
+        checklistDragGhostRef.current.style.transform = `translate3d(${e.clientX + offsetX}px, ${e.clientY + offsetY}px, 0)`;
+      }
+
+      // 2. Start/stop auto-pan loop only when near viewport edges
+      const margin = 50;
+      const isInEdge =
+        e.clientX < margin ||
+        e.clientX > window.innerWidth - margin ||
+        e.clientY < margin ||
+        e.clientY > window.innerHeight - margin;
+
+      if (isDragging && isInEdge) {
+        if (!panAnimFrame) {
+          panAnimFrame = requestAnimationFrame(panLoop);
+        }
+      } else {
+        if (panAnimFrame) {
+          cancelAnimationFrame(panAnimFrame);
+          panAnimFrame = null;
+        }
+      }
+
+      // 3. Resolve drop target
+      const rawTarget = isDragging ? resolveDropTarget(e.clientX, e.clientY) : null;
+
+      // 4. Update coordinates in ref
+      currentDrag.currentX = e.clientX;
+      currentDrag.currentY = e.clientY;
+      currentDrag.isDragging = isDragging;
+
+      // 5. Handle 400ms delay for 'card' target, and 0 delay for other targets (Task 2)
+      if (rawTarget?.type === 'card') {
+        const candidateKey = `card:${rawTarget.targetCardId}`;
+        if (candidateKey !== pendingCandidateKey) {
+          if (hoverTimer) {
+            window.clearTimeout(hoverTimer);
+            hoverTimer = null;
+          }
+          pendingCandidateKey = candidateKey;
+          pendingCandidate = rawTarget;
+          if (currentDrag.target) {
+            currentDrag.target = null;
+            setActiveChecklistDrag({ ...currentDrag, isDragging, target: null });
+          }
+          hoverTimer = window.setTimeout(() => {
+            if (pendingCandidate && checklistDragRef.current) {
+              const updated = {
+                ...checklistDragRef.current,
+                target: { ...pendingCandidate },
+              };
+              checklistDragRef.current = updated;
+              setActiveChecklistDrag(updated);
+            }
+            hoverTimer = null;
+          }, 400);
+        } else if (pendingCandidate) {
+          pendingCandidate = rawTarget;
+        }
+      } else {
+        if (hoverTimer) {
+          window.clearTimeout(hoverTimer);
+          hoverTimer = null;
+        }
+        pendingCandidateKey = null;
+        pendingCandidate = null;
+
+        const prevTarget = currentDrag.target;
+        const isTargetEqual =
+          (prevTarget === null && rawTarget === null) ||
+          (prevTarget !== null &&
+            rawTarget !== null &&
+            prevTarget.type === rawTarget.type &&
+            prevTarget.targetCardId === rawTarget.targetCardId &&
+            prevTarget.targetListId === rawTarget.targetListId &&
+            prevTarget.position === rawTarget.position &&
+            prevTarget.stickerId === rawTarget.stickerId);
+
+        if (!isTargetEqual || isDragging !== currentDrag.isDragging) {
+          const updated = {
+            ...currentDrag,
+            isDragging,
+            target: rawTarget,
+          };
+          checklistDragRef.current = updated;
+          setActiveChecklistDrag(updated);
+        }
+      }
+    };
+
+    const handlePointerUp = async (e: PointerEvent) => {
+      if (panAnimFrame) {
+        cancelAnimationFrame(panAnimFrame);
+        panAnimFrame = null;
+      }
+      if (hoverTimer) {
+        window.clearTimeout(hoverTimer);
+        hoverTimer = null;
+      }
+
+      const drag = checklistDragRef.current;
+      checklistDragRef.current = null;
+      setActiveChecklistDrag(null);
+
+      if (!drag || !drag.isDragging || !drag.target) return;
+      if (drag.target.type === 'forbidden') return;
+
+      if (
+        drag.target.type === 'item_slot' ||
+        drag.target.type === 'group_header'
+      ) {
+        const targetCardId = drag.target.targetCardId;
+        if (!targetCardId) return;
+
+        const targetListId = drag.target.targetListId ?? null;
+        const visiblePos = drag.target.position !== undefined ? drag.target.position : null;
+
+        const srcCard = cardsRef.current.find((c) => c.id === drag.srcCardId);
+        const targetCard = cardsRef.current.find((c) => c.id === targetCardId);
+        const isSameCard = targetCardId === drag.srcCardId;
+        const isSameList = targetListId === drag.groupId;
+
+        let tGroups = (isSameCard && srcCard)
+          ? normalizeChecklist(srcCard.checklist)
+          : normalizeChecklist(targetCard?.checklist);
+        if (tGroups.length === 0) {
+          const defaultGroupId = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `group-${Date.now()}`;
+          tGroups = [{ id: defaultGroupId, title: t("checklist.checklist"), items: [] }];
+        }
+
+        let tGroupIdx = tGroups.findIndex((g) => g.id === targetListId);
+        if (tGroupIdx === -1) tGroupIdx = 0;
+        const targetGroup = tGroups[tGroupIdx];
+
+        let rawPosition: number | null = null;
+        if (visiblePos !== null && targetGroup) {
+          rawPosition = visibleToRawPosition(targetGroup, visiblePos);
+
+          // Position adjustment for downward move in the same list calculated by raw indices
+          if (isSameCard && isSameList) {
+            const rawSrcIdx = (targetGroup.items || []).findIndex((it) => it.id === drag.item.id);
+            if (rawSrcIdx !== -1) {
+              if (rawPosition > rawSrcIdx) {
+                rawPosition = rawPosition - 1;
+              }
+              if (rawPosition === rawSrcIdx) {
+                return;
+              }
+            }
+          }
+        }
+
+        // Optimistic state update for checklist item move
+        if (srcCard && targetCard) {
+          let srcGroups = normalizeChecklist(srcCard.checklist);
+          const itemToMove = drag.item;
+
+          // 1. Remove item from srcCard
+          srcGroups = srcGroups.map((g) => {
+            if (g.id !== drag.groupId) return g;
+            return {
+              ...g,
+              items: g.items.filter((it) => it.id !== itemToMove.id),
+            };
+          });
+
+          // 2. Insert item into targetCard
+          let targetGroups = isSameCard ? srcGroups : normalizeChecklist(targetCard.checklist);
+          if (targetGroups.length === 0) {
+            const defaultGroupId = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `group-${Date.now()}`;
+            targetGroups = [{ id: defaultGroupId, title: t("checklist.checklist"), items: [] }];
+          }
+
+          let tIdx = targetGroups.findIndex((g) => g.id === targetListId);
+          if (tIdx === -1) tIdx = 0;
+
+          const group = targetGroups[tIdx];
+          const existingItems = group.items || [];
+          const pos = (rawPosition !== null && rawPosition !== undefined)
+            ? Math.min(Math.max(0, rawPosition), existingItems.length)
+            : existingItems.length;
+
+          const updatedItems = [
+            ...existingItems.slice(0, pos),
+            itemToMove,
+            ...existingItems.slice(pos),
+          ];
+
+          targetGroups = targetGroups.map((g, idx) =>
+            idx === tIdx ? { ...g, items: updatedItems } : g
+          );
+
+          setCards((prev) =>
+            prev.map((c) => {
+              if (c.id === drag.srcCardId && c.id === targetCardId) {
+                return { ...c, checklist: targetGroups };
+              }
+              if (c.id === drag.srcCardId) {
+                return { ...c, checklist: srcGroups };
+              }
+              if (c.id === targetCardId) {
+                return { ...c, checklist: targetGroups };
+              }
+              return c;
+            })
+          );
+        }
+
+        pendingCardsRef.current.add(drag.srcCardId);
+        pendingCardsRef.current.add(targetCardId);
+        try {
+          const res = await moveChecklistItem({
+            srcCardId: drag.srcCardId,
+            itemId: drag.item.id,
+            targetCardId,
+            targetListId,
+            position: rawPosition,
+            userId,
+            logRoomId: currentRoomId,
+          });
+
+          if (res.stripped) {
+            showToast(t("card.subtaskBecameItem"));
+          }
+          if (res.clamped) {
+            showToast(t("card.itemDueClampedToCard"));
+          }
+
+          await refetchSpecificCards([drag.srcCardId, targetCardId]);
+          checkActionLogState();
+        } catch (err: any) {
+          console.error('Failed to drop checklist item:', err);
+          await refetchSpecificCards([drag.srcCardId, targetCardId]);
+          showToast(translateDbError(err));
+        } finally {
+          pendingCardsRef.current.delete(drag.srcCardId);
+          pendingCardsRef.current.delete(targetCardId);
+        }
+      } else if (drag.target.type === 'card') {
+        const targetCardId = drag.target.targetCardId;
+        if (!targetCardId) return;
+
+        const isOwnCard = targetCardId === drag.srcCardId;
+        const targetCard = cardsRef.current.find((c) => c.id === targetCardId);
+        const targetTitle = targetCard?.title || t("card.cardFallback");
+
+        if (isOwnCard) {
+          // Case A: Drag checklist item onto OWN card body -> extract inside card room (checklist_item_to_card mode: 'inside')
+          const srcCard = cardsRef.current.find((c) => c.id === drag.srcCardId);
+          if (srcCard) {
+            const updatedGroups = normalizeChecklist(srcCard.checklist).map((g) => ({
+              ...g,
+              items: g.items.filter((it) => it.id !== drag.item.id),
+            }));
+            setCards((prev) => prev.map((c) => (c.id === drag.srcCardId ? { ...c, checklist: updatedGroups } : c)));
+          }
+
+          pendingCardsRef.current.add(drag.srcCardId);
+          try {
+            const res = await checklistItemToCard({
+              srcCardId: drag.srcCardId,
+              itemId: drag.item.id,
+              mode: 'inside',
+              userId,
+              logRoomId: currentRoomId,
+            });
+
+            const childRoomId = res.room_id || targetCard?.child_room_id;
+            if (childRoomId) {
+              fetchRoomsPreview([childRoomId], userId).then((previews) => {
+                setRoomPreviews((prev) => ({ ...prev, ...previews }));
+              });
+            }
+
+            await refetchSpecificCards([drag.srcCardId]);
+            handleTriggerArrivalHighlight([targetCardId]);
+            showToast(t("toasts.itemExtractedTo", { title: targetTitle }));
+            checkActionLogState();
+          } catch (err: any) {
+            console.error('Failed to extract checklist item inside card:', err);
+            await refetchSpecificCards([drag.srcCardId]);
+            showToast(translateDbError(err));
+          } finally {
+            pendingCardsRef.current.delete(drag.srcCardId);
+          }
+        } else {
+          // Case B: Drag checklist item onto ANOTHER card body -> move to end of checklist in target card
+          const srcCard = cardsRef.current.find((c) => c.id === drag.srcCardId);
+          if (srcCard && targetCard) {
+            const srcGroups = normalizeChecklist(srcCard.checklist).map((g) => ({
+              ...g,
+              items: g.items.filter((it) => it.id !== drag.item.id),
+            }));
+
+            let targetGroups = normalizeChecklist(targetCard.checklist);
+            if (targetGroups.length === 0) {
+              const defaultGroupId = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `group-${Date.now()}`;
+              targetGroups = [{ id: defaultGroupId, title: t("checklist.checklist"), items: [] }];
+            }
+
+            const targetGroup = targetGroups[0];
+            const updatedItems = [...(targetGroup.items || []), drag.item];
+            targetGroups = targetGroups.map((g, idx) => (idx === 0 ? { ...g, items: updatedItems } : g));
+
+            setCards((prev) =>
+              prev.map((c) => {
+                if (c.id === drag.srcCardId) return { ...c, checklist: srcGroups };
+                if (c.id === targetCardId) return { ...c, checklist: targetGroups };
+                return c;
+              })
+            );
+          }
+
+          pendingCardsRef.current.add(drag.srcCardId);
+          pendingCardsRef.current.add(targetCardId);
+          try {
+            const res = await moveChecklistItem({
+              srcCardId: drag.srcCardId,
+              itemId: drag.item.id,
+              targetCardId,
+              targetListId: null,
+              position: null,
+              userId,
+              logRoomId: currentRoomId,
+            });
+
+            if (res.stripped) {
+              showToast(t("card.subtaskBecameItem"));
+            }
+            if (res.clamped) {
+              showToast(t("card.itemDueClampedToCard"));
+            }
+
+            await refetchSpecificCards([drag.srcCardId, targetCardId]);
+            handleTriggerArrivalHighlight([targetCardId]);
+            showToast(t("toasts.itemMovedTo", { title: targetTitle }));
+            checkActionLogState();
+          } catch (err: any) {
+            console.error('Failed to move checklist item to target card:', err);
+            await refetchSpecificCards([drag.srcCardId, targetCardId]);
+            showToast(translateDbError(err));
+          } finally {
+            pendingCardsRef.current.delete(drag.srcCardId);
+            pendingCardsRef.current.delete(targetCardId);
+          }
+        }
+      } else if (drag.target.type === 'canvas') {
+        const rect = containerRef.current?.getBoundingClientRect() || { left: 0, top: 0 };
+        const curTransform = transformRef.current;
+        const canvasX = (e.clientX - rect.left - curTransform.x) / curTransform.scale;
+        const canvasY = (e.clientY - rect.top - curTransform.y) / curTransform.scale;
+        const posX = Math.round(canvasX - 120);
+        const posY = Math.round(canvasY - 20);
+        const targetStickerId = findStickerAtCanvasCoords(canvasX, canvasY);
+
+        if (!Number.isFinite(posX) || !Number.isFinite(posY)) {
+          showToast(t("toasts.couldNotDeterminePlace"));
+          return;
+        }
+
+        // Optimistically remove item from source card's checklist
+        const srcCard = cardsRef.current.find((c) => c.id === drag.srcCardId);
+        if (srcCard) {
+          const updatedGroups = normalizeChecklist(srcCard.checklist).map((g) => ({
+            ...g,
+            items: g.items.filter((it) => it.id !== drag.item.id),
+          }));
+          setCards((prev) => prev.map((c) => (c.id === drag.srcCardId ? { ...c, checklist: updatedGroups } : c)));
+        }
+
+        pendingCardsRef.current.add(drag.srcCardId);
+        try {
+          const res = await checklistItemToCard({
+            srcCardId: drag.srcCardId,
+            itemId: drag.item.id,
+            mode: 'canvas',
+            posX,
+            posY,
+            stickerId: targetStickerId || null,
+            userId,
+            logRoomId: currentRoomId,
+          });
+
+          if (res?.new_card_id) {
+            await refetchSpecificCards([drag.srcCardId, res.new_card_id]);
+          } else {
+            await refetchSpecificCards([drag.srcCardId]);
+          }
+          checkActionLogState();
+        } catch (err: any) {
+          console.error('Failed to extract checklist item on drop:', err);
+          await refetchSpecificCards([drag.srcCardId]);
+          showToast(translateDbError(err));
+        } finally {
+          pendingCardsRef.current.delete(drag.srcCardId);
+        }
+      }
+    };
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (panAnimFrame) {
+          cancelAnimationFrame(panAnimFrame);
+          panAnimFrame = null;
+        }
+        if (hoverTimer) {
+          window.clearTimeout(hoverTimer);
+          hoverTimer = null;
+        }
+        checklistDragRef.current = null;
+        setActiveChecklistDrag(null);
+      }
+    };
+
+    window.addEventListener('pointermove', handlePointerMove, { passive: true });
+    window.addEventListener('pointerup', handlePointerUp);
+    window.addEventListener('keydown', handleKeyDown);
+
+    return () => {
+      if (panAnimFrame) {
+        cancelAnimationFrame(panAnimFrame);
+      }
+      if (hoverTimer) {
+        window.clearTimeout(hoverTimer);
+      }
+      window.removeEventListener('pointermove', handlePointerMove);
+      window.removeEventListener('pointerup', handlePointerUp);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [
+    activeChecklistDrag ? true : false,
+    findStickerAtCanvasCoords,
+    userId,
+    showToast,
+    reloadCurrentRoomCards,
+    checkActionLogState,
+  ]);
+
+  // ----------------------------------------------------
+  // Multi-selection Handlers & Bulk Actions
+  // ----------------------------------------------------
+  // ----------------------------------------------------
+  // Card Dragging & Selection Handler (Figma-like unified flow)
+  // ----------------------------------------------------
+  const handleCardPointerDown = useCallback(
+    (e: React.PointerEvent, cardId: string) => {
+      // Only primary mouse/pointer button
+      if (e.button !== 0) return;
+
+      // Check if clicked inside an interactive element that handles its own events
+      const target = e.target as HTMLElement;
+      if (
+        target.tagName === 'INPUT' ||
+        target.tagName === 'TEXTAREA' ||
+        target.isContentEditable ||
+        target.closest('[data-drag-ignore]') ||
+        target.closest('button') ||
+        target.closest('a')
+      ) {
+        return;
+      }
+
+      e.stopPropagation();
+
+      // In read-only viewer mode: only allow selection, no dragging
+      if (!canEditRoom) {
+        const isModifier = e.shiftKey || e.metaKey || e.ctrlKey;
+        if (isModifier) {
+          setSelectedCardIds((prev) => {
+            const next = new Set(prev);
+            if (next.has(cardId)) {
+              next.delete(cardId);
+              setSelectedCardId(next.size > 0 ? Array.from(next)[next.size - 1] : null);
+            } else {
+              next.add(cardId);
+              setSelectedCardId(cardId);
+            }
+            return next;
+          });
+        } else {
+          setSelectedCardIds(new Set([cardId]));
+          setSelectedCardId(cardId);
+        }
+        return;
+      }
+
+      // в) Shift/Cmd/Ctrl + клик — переключает карточку в выделении, драга нет.
+      const isModifier = e.shiftKey || e.metaKey || e.ctrlKey;
+      if (isModifier) {
+        setSelectedCardIds((prev) => {
+          const next = new Set(prev);
+          if (next.has(cardId)) {
+            next.delete(cardId);
+            setSelectedCardId(next.size > 0 ? Array.from(next)[next.size - 1] : null);
+          } else {
+            next.add(cardId);
+            setSelectedCardId(cardId);
+          }
+          return next;
+        });
+        return; // Драга нет
+      }
+
+      // Без модификаторов:
+      const isAlreadySelected = selectedCardIdsRef.current.has(cardId);
+      const wasMultiSelected = selectedCardIdsRef.current.size > 1;
+
+      let activeCardIds: Set<string>;
+      let shouldNarrowOnPointerUp = false;
+
+      if (isAlreadySelected) {
+        // а) pointerdown на карточке, которая УЖЕ в выделении (без модификаторов) —
+        // выделение НЕ меняется, тащится вся выделенная группа.
+        activeCardIds = new Set(selectedCardIdsRef.current);
+        shouldNarrowOnPointerUp = wasMultiSelected;
+      } else {
+        // б) pointerdown на карточке ВНЕ выделения (без модификаторов) —
+        // выделение становится только этой карточкой, тащится она.
+        activeCardIds = new Set([cardId]);
+        setSelectedCardIds(activeCardIds);
+        setSelectedCardId(cardId);
+        shouldNarrowOnPointerUp = false;
+      }
+
+      // If any sticker is in activeCardIds, dragging moves the sticker AND all its alive members
+      const movingCardIds = new Set(activeCardIds);
+      for (const id of activeCardIds) {
+        const c = cardsRef.current.find((card) => card.id === id);
+        if (c && c.type === 'sticker') {
+          const members = cardsRef.current.filter(
+            (m) => m.sticker_id === c.id && m.type !== 'sticker' && !m.deleted_at
+          );
+          members.forEach((m) => movingCardIds.add(m.id));
+        }
+      }
+
+      const startClientX = e.clientX;
+      const startClientY = e.clientY;
+
+      const startPositions = new Map<string, { pos_x: number; pos_y: number }>();
+      for (const c of cardsRef.current) {
+        if (movingCardIds.has(c.id)) {
+          startPositions.set(c.id, { pos_x: c.pos_x, pos_y: c.pos_y });
+        }
+      }
+      for (const pin of sharedPinsRef.current) {
+        if (movingCardIds.has(pin.id)) {
+          startPositions.set(pin.id, { pos_x: pin.pos_x, pos_y: pin.pos_y });
+        }
+      }
+
+      let hasMoved = false;
+
+      const draggedNormalCards = cardsRef.current.filter(
+        (c) => movingCardIds.has(c.id) && c.type !== 'sticker'
+      );
+      const hasStickersOrPins =
+        movingCardIds.size !== draggedNormalCards.length ||
+        Array.from(movingCardIds).some((id) => sharedPinsRef.current.some((p) => p.id === id));
+
+      const allDraggedAreSimple =
+        !hasStickersOrPins &&
+        draggedNormalCards.length > 0 &&
+        draggedNormalCards.every((c) => isCardSimple(c, roomPreviews[c.child_room_id || '']));
+
+      let hoverTimer: number | null = null;
+      let pendingCandidateKey: string | null = null;
+      let pendingCandidate: {
+        type: 'checklist_slot' | 'checklist_header' | 'card_drop_inside';
+        targetCardId: string;
+        targetListId?: string | null;
+        position?: number | null;
+        allSimple: boolean;
+        clientX: number;
+        clientY: number;
+      } | null = null;
+
+      const findStickerUnderPoint = (
+        cx: number,
+        cy: number,
+        tempMovedPositions: Map<string, { pos_x: number; pos_y: number }>
+      ): string | null => findStickerAtCanvasCoords(cx, cy, tempMovedPositions);
+
+      const handlePointerMove = (moveEv: PointerEvent) => {
+        const screenDx = moveEv.clientX - startClientX;
+        const screenDy = moveEv.clientY - startClientY;
+
+        // г) Порог 6px: если между pointerdown и pointerup мышь сдвинулась меньше чем на 6px — это клик, а не драг.
+        if (!hasMoved) {
+          if (Math.hypot(screenDx, screenDy) >= 6) {
+            hasMoved = true;
+            draggingCardIdsRef.current = new Set(movingCardIds);
+            setDraggingCardIds(new Set(movingCardIds));
+          }
+        }
+
+        if (hasMoved) {
+          const currentScale = transformRef.current.scale;
+          const canvasDx = Math.round(screenDx / currentScale);
+          const canvasDy = Math.round(screenDy / currentScale);
+
+          const tempMoved = new Map<string, { pos_x: number; pos_y: number }>();
+          startPositions.forEach((start, cId) => {
+            tempMoved.set(cId, { pos_x: start.pos_x + canvasDx, pos_y: start.pos_y + canvasDy });
+          });
+
+          // Delayed target detection for card absorption into checklist or moving into card
+          if (!canEditRoom || hasStickersOrPins || moveEv.altKey) {
+            if (hoverTimer) {
+              window.clearTimeout(hoverTimer);
+              hoverTimer = null;
+            }
+            pendingCandidateKey = null;
+            pendingCandidate = null;
+            if (activeCardDragHoverTargetRef.current) {
+              activeCardDragHoverTargetRef.current = null;
+              setActiveCardDragHoverTarget(null);
+            }
+          } else {
+            const elements = document.elementsFromPoint(moveEv.clientX, moveEv.clientY);
+            const isForbidden = elements.some((el) => {
+              if (el.getAttribute('data-sticker-header') === 'true' || el.closest('[data-sticker-header="true"]')) return true;
+              if (el.getAttribute('data-card-shared') === 'true' || el.closest('[data-card-shared="true"]')) return true;
+              if (el.getAttribute('data-room-pin') === 'true' || el.closest('[data-room-pin="true"]')) return true;
+              return false;
+            });
+
+            let candidate: {
+              type: 'checklist_slot' | 'checklist_header' | 'card_drop_inside';
+              targetCardId: string;
+              targetListId?: string | null;
+              position?: number | null;
+              allSimple: boolean;
+              clientX: number;
+              clientY: number;
+            } | null = null;
+
+            if (!isForbidden) {
+              // Priority 1: Check checklist item slot
+              for (const el of elements) {
+                const itemEl = el.hasAttribute('data-checklist-item-id')
+                  ? (el as HTMLElement)
+                  : (el.closest('[data-checklist-item-id]') as HTMLElement | null);
+                if (itemEl) {
+                  const targetCardId = itemEl.getAttribute('data-card-id') || itemEl.closest('[data-card-item]')?.getAttribute('data-card-id');
+                  if (targetCardId && !movingCardIds.has(targetCardId)) {
+                    const targetCard = cardsRef.current.find((c) => c.id === targetCardId);
+                    if (targetCard && targetCard.type !== 'sticker') {
+                      const targetListId = itemEl.getAttribute('data-group-id');
+                      const itemIdx = parseInt(itemEl.getAttribute('data-item-index') || '0', 10);
+                      const rect = itemEl.getBoundingClientRect();
+                      const isTopHalf = moveEv.clientY - rect.top < rect.height / 2;
+                      const position = isTopHalf ? itemIdx : itemIdx + 1;
+                      candidate = {
+                        type: 'checklist_slot',
+                        targetCardId,
+                        targetListId: targetListId || null,
+                        position,
+                        allSimple: allDraggedAreSimple,
+                        clientX: moveEv.clientX,
+                        clientY: moveEv.clientY,
+                      };
+                      break;
+                    }
+                  }
+                }
+              }
+
+              // Priority 2: Check checklist group header
+              if (!candidate) {
+                for (const el of elements) {
+                  const headerEl = el.hasAttribute('data-checklist-group-header')
+                    ? (el as HTMLElement)
+                    : (el.closest('[data-checklist-group-header]') as HTMLElement | null);
+                  if (headerEl) {
+                    const targetCardId = headerEl.getAttribute('data-card-id') || headerEl.closest('[data-card-item]')?.getAttribute('data-card-id');
+                    if (targetCardId && !movingCardIds.has(targetCardId)) {
+                      const targetCard = cardsRef.current.find((c) => c.id === targetCardId);
+                      if (targetCard && targetCard.type !== 'sticker') {
+                        const targetListId = headerEl.getAttribute('data-checklist-group-header');
+                        candidate = {
+                          type: 'checklist_header',
+                          targetCardId,
+                          targetListId: targetListId || null,
+                          position: null,
+                          allSimple: allDraggedAreSimple,
+                          clientX: moveEv.clientX,
+                          clientY: moveEv.clientY,
+                        };
+                        break;
+                      }
+                    }
+                  }
+                }
+              }
+
+              // Priority 3: Check entire checklist container block (Task 4)
+              if (!candidate) {
+                for (const el of elements) {
+                  const blockEl = el.hasAttribute('data-checklist-block')
+                    ? (el as HTMLElement)
+                    : (el.closest('[data-checklist-block]') as HTMLElement | null);
+                  if (blockEl) {
+                    const targetCardId = blockEl.getAttribute('data-card-id') || blockEl.closest('[data-card-item]')?.getAttribute('data-card-id');
+                    if (targetCardId && !movingCardIds.has(targetCardId)) {
+                      const targetCard = cardsRef.current.find((c) => c.id === targetCardId);
+                      if (targetCard && targetCard.type !== 'sticker') {
+                        const groupContainers = Array.from(blockEl.querySelectorAll<HTMLElement>('[data-checklist-group-container]'));
+                        let targetGroupEl: HTMLElement | null = null;
+                        let minGroupDist = Infinity;
+                        for (const gEl of groupContainers) {
+                          const gRect = gEl.getBoundingClientRect();
+                          if (moveEv.clientY >= gRect.top && moveEv.clientY <= gRect.bottom) {
+                            targetGroupEl = gEl;
+                            break;
+                          }
+                          const dist = moveEv.clientY < gRect.top ? gRect.top - moveEv.clientY : moveEv.clientY - gRect.bottom;
+                          if (dist < minGroupDist) {
+                            minGroupDist = dist;
+                            targetGroupEl = gEl;
+                          }
+                        }
+
+                        const targetListId = targetGroupEl?.getAttribute('data-checklist-group-container') || null;
+                        const itemEls = targetGroupEl
+                          ? Array.from(targetGroupEl.querySelectorAll<HTMLElement>('[data-checklist-item-id]'))
+                          : [];
+
+                        let position = 0;
+                        if (itemEls.length > 0) {
+                          let nearestItemEl = itemEls[0];
+                          let minItemDist = Infinity;
+                          for (const itEl of itemEls) {
+                            const itRect = itEl.getBoundingClientRect();
+                            const itCenterY = itRect.top + itRect.height / 2;
+                            const dist = Math.abs(moveEv.clientY - itCenterY);
+                            if (dist < minItemDist) {
+                              minItemDist = dist;
+                              nearestItemEl = itEl;
+                            }
+                          }
+                          const itRect = nearestItemEl.getBoundingClientRect();
+                          const itIdx = parseInt(nearestItemEl.getAttribute('data-item-index') || '0', 10);
+                          const itCenterY = itRect.top + itRect.height / 2;
+                          position = moveEv.clientY < itCenterY ? itIdx : itIdx + 1;
+                        }
+
+                        candidate = {
+                          type: 'checklist_slot',
+                          targetCardId,
+                          targetListId,
+                          position,
+                          allSimple: allDraggedAreSimple,
+                          clientX: moveEv.clientX,
+                          clientY: moveEv.clientY,
+                        };
+                        break;
+                      }
+                    }
+                  }
+                }
+              }
+
+              // Priority 4: Check normal card (drop inside) - ONLY if cursor is outside checklist block
+              if (!candidate) {
+                const isOverAnyChecklistBlock = elements.some(
+                  (el) => el.hasAttribute('data-checklist-block') || el.closest('[data-checklist-block]')
+                );
+                if (!isOverAnyChecklistBlock) {
+                  for (const el of elements) {
+                    const cardEl = el.hasAttribute('data-card-item')
+                      ? (el as HTMLElement)
+                      : (el.closest('[data-card-item]') as HTMLElement | null);
+                    if (cardEl) {
+                      const targetCardId = cardEl.getAttribute('data-card-id') || cardEl.id.replace('card-', '');
+                      if (targetCardId && !movingCardIds.has(targetCardId)) {
+                        const targetCard = cardsRef.current.find((c) => c.id === targetCardId);
+                        if (
+                          targetCard &&
+                          targetCard.type !== 'sticker' &&
+                          !cardEl.closest('[data-card-shared="true"]') &&
+                          !cardEl.closest('[data-room-pin="true"]')
+                        ) {
+                          candidate = {
+                            type: 'card_drop_inside',
+                            targetCardId,
+                            allSimple: allDraggedAreSimple,
+                            clientX: moveEv.clientX,
+                            clientY: moveEv.clientY,
+                          };
+                          break;
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+
+            const candidateKey = candidate
+              ? `${candidate.type}:${candidate.targetCardId}:${candidate.targetListId || ''}`
+              : null;
+
+            if (candidateKey !== pendingCandidateKey) {
+              if (hoverTimer) {
+                window.clearTimeout(hoverTimer);
+                hoverTimer = null;
+              }
+              pendingCandidateKey = candidateKey;
+              pendingCandidate = candidate;
+              if (activeCardDragHoverTargetRef.current) {
+                activeCardDragHoverTargetRef.current = null;
+                setActiveCardDragHoverTarget(null);
+              }
+              if (candidate) {
+                hoverTimer = window.setTimeout(() => {
+                  if (pendingCandidate) {
+                    activeCardDragHoverTargetRef.current = { ...pendingCandidate };
+                    setActiveCardDragHoverTarget({ ...pendingCandidate });
+                  }
+                  hoverTimer = null;
+                }, 400);
+              }
+            } else if (candidate) {
+              pendingCandidate = candidate;
+              if (activeCardDragHoverTargetRef.current) {
+                const updated = { ...candidate };
+                activeCardDragHoverTargetRef.current = updated;
+                setActiveCardDragHoverTarget(updated);
+              }
+            }
+          }
+
+          // Highlight target sticker during card drag
+          if (draggedNormalCards.length > 0) {
+            const primaryCard = draggedNormalCards.find((c) => c.id === cardId) || draggedNormalCards[0];
+            const pStart = startPositions.get(primaryCard.id);
+            if (pStart) {
+              const curX = pStart.pos_x + canvasDx;
+              const curY = pStart.pos_y + canvasDy;
+              const curCenterX = curX + (primaryCard.width || 240) / 2;
+              const curCenterY = curY + (primaryCard.height || 72) / 2;
+              const candidateId = findStickerUnderPoint(curCenterX, curCenterY, tempMoved);
+              setHighlightedStickerId(candidateId);
+            }
+          } else {
+            setHighlightedStickerId(null);
+          }
+
+          setCards((prev) =>
+            prev.map((c) => {
+              const start = startPositions.get(c.id);
+              if (!start) return c;
+              return {
+                ...c,
+                pos_x: start.pos_x + canvasDx,
+                pos_y: start.pos_y + canvasDy,
+              };
+            })
+          );
+
+          setSharedPins((prev) =>
+            prev.map((pin) => {
+              const start = startPositions.get(pin.id);
+              if (!start) return pin;
+              return {
+                ...pin,
+                pos_x: start.pos_x + canvasDx,
+                pos_y: start.pos_y + canvasDy,
+              };
+            })
+          );
+        }
+      };
+
+      const handlePointerUp = async (upEv: PointerEvent) => {
+        window.removeEventListener('pointermove', handlePointerMove);
+        window.removeEventListener('pointerup', handlePointerUp);
+        draggingCardIdsRef.current.clear();
+        setDraggingCardIds(new Set());
+        setHighlightedStickerId(null);
+
+        if (hoverTimer) {
+          window.clearTimeout(hoverTimer);
+          hoverTimer = null;
+        }
+        const dropHoverTarget = activeCardDragHoverTargetRef.current;
+        activeCardDragHoverTargetRef.current = null;
+        setActiveCardDragHoverTarget(null);
+
+        if (!hasMoved) {
+          // г) Клик без модификаторов по карточке внутри группы на pointerup сужает выделение до неё одной (как в Figma).
+          if (shouldNarrowOnPointerUp) {
+            setSelectedCardIds(new Set([cardId]));
+            setSelectedCardId(cardId);
+          }
+          return;
+        }
+
+        // Handle drop on active target (absorb to checklist or move into card)
+        if (dropHoverTarget) {
+          if (dropHoverTarget.type === 'checklist_slot' || dropHoverTarget.type === 'checklist_header') {
+            const executeAbsorbToTarget = async (force: boolean) => {
+              const movingCards = cardsRef.current.filter((c) => movingCardIds.has(c.id));
+              const targetCard = cardsRef.current.find((c) => c.id === dropHoverTarget.targetCardId);
+              const targetTitle = targetCard?.title || t("card.cardFallback");
+              let rawPosition: number | null = null;
+
+              // 1. Instantly update local React state BEFORE waiting for network RPC!
+              if (targetCard) {
+                const newItems: ChecklistItem[] = movingCards.map((c) => ({
+                  id: c.id,
+                  text: c.title || t("card.cardFallback"),
+                  done: false,
+                  is_task: c.type === 'task',
+                  status: c.type === 'task' ? (c.status || 'todo') : null,
+                  assignee_id: c.assignee_id || null,
+                  start_at: c.start_at || null,
+                  due_at: c.due_at || null,
+                  has_start_time: c.has_start_time || false,
+                  has_due_time: c.has_due_time || false,
+                }));
+
+                let currentGroups = normalizeChecklist(targetCard.checklist);
+                if (currentGroups.length === 0) {
+                  const defaultGroupId = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `group-${Date.now()}`;
+                  currentGroups = [{ id: defaultGroupId, title: t("checklist.checklist"), items: [] }];
+                }
+
+                let targetGroupIdx = currentGroups.findIndex((g) => g.id === dropHoverTarget.targetListId);
+                if (targetGroupIdx === -1) {
+                  targetGroupIdx = 0;
+                }
+
+                const group = currentGroups[targetGroupIdx];
+                const existingItems = group.items || [];
+                if (dropHoverTarget.position !== undefined && dropHoverTarget.position !== null && group) {
+                  rawPosition = visibleToRawPosition(group, dropHoverTarget.position);
+                } else if (group) {
+                  const visCount = existingItems.filter((it: any) => !it.hidden).length;
+                  rawPosition = visibleToRawPosition(group, visCount);
+                }
+
+                const pos = (rawPosition !== null && rawPosition !== undefined)
+                  ? Math.min(Math.max(0, rawPosition), existingItems.length)
+                  : existingItems.length;
+
+                const updatedItems = [
+                  ...existingItems.slice(0, pos),
+                  ...newItems,
+                  ...existingItems.slice(pos),
+                ];
+
+                const updatedGroups = currentGroups.map((g, idx) =>
+                  idx === targetGroupIdx ? { ...g, items: updatedItems } : g
+                );
+
+                setCards((prev) =>
+                  prev
+                    .filter((c) => !movingCardIds.has(c.id))
+                    .map((c) => (c.id === dropHoverTarget.targetCardId ? { ...c, checklist: updatedGroups } : c))
+                );
+                setSelectedCardIds((prev) => {
+                  const next = new Set(prev);
+                  movingCardIds.forEach((id) => next.delete(id));
+                  return next;
+                });
+                setSelectedCardId((prev) => (prev && movingCardIds.has(prev) ? null : prev));
+                draggingCardIdsRef.current.clear();
+                setDraggingCardIds(new Set());
+              }
+
+              pendingCardsRef.current.add(dropHoverTarget.targetCardId);
+              movingCardIds.forEach((id) => pendingCardsRef.current.add(id));
+              try {
+                await cardsToChecklistItems({
+                  cardIds: Array.from(movingCardIds),
+                  targetCardId: dropHoverTarget.targetCardId,
+                  userId,
+                  targetListId: dropHoverTarget.targetListId ?? null,
+                  position: rawPosition,
+                  force: true,
+                  logRoomId: currentRoomId,
+                });
+
+                await refetchSpecificCards([dropHoverTarget.targetCardId]);
+                handleTriggerArrivalHighlight([dropHoverTarget.targetCardId]);
+                showToast(t("toasts.addedAsItemsTo", { title: targetTitle }));
+                checkActionLogState();
+              } catch (err: any) {
+                console.error('Failed to absorb cards to checklist:', err);
+                await reloadCurrentRoomCards();
+                showToast(translateDbError(err));
+              } finally {
+                pendingCardsRef.current.delete(dropHoverTarget.targetCardId);
+                movingCardIds.forEach((id) => pendingCardsRef.current.delete(id));
+              }
+            };
+
+            await executeAbsorbToTarget(true);
+            return;
+          } else if (dropHoverTarget.type === 'card_drop_inside') {
+            pendingCardsRef.current.add(dropHoverTarget.targetCardId);
+            movingCardIds.forEach((id) => pendingCardsRef.current.add(id));
+            try {
+              const res = await moveCardsIntoCard({
+                cardIds: Array.from(movingCardIds),
+                targetCardId: dropHoverTarget.targetCardId,
+                userId,
+              });
+
+              // Immediately remove moved cards from local state and selection
+              setCards((prev) => prev.filter((c) => !movingCardIds.has(c.id)));
+              setSelectedCardIds((prev) => {
+                const next = new Set(prev);
+                movingCardIds.forEach((id) => next.delete(id));
+                return next;
+              });
+              setSelectedCardId((prev) => (prev && movingCardIds.has(prev) ? null : prev));
+              draggingCardIdsRef.current.clear();
+              setDraggingCardIds(new Set());
+
+              const targetCard = cardsRef.current.find((c) => c.id === dropHoverTarget.targetCardId);
+              const targetTitle = targetCard?.title || t("card.cardFallback");
+              const childRoomId = res.child_room_id || targetCard?.child_room_id;
+              if (childRoomId) {
+                fetchRoomsPreview([childRoomId], userId).then((previews) => {
+                  setRoomPreviews((prev) => ({ ...prev, ...previews }));
+                });
+              }
+              await refetchSpecificCards([dropHoverTarget.targetCardId]);
+              handleTriggerArrivalHighlight([dropHoverTarget.targetCardId]);
+              showToast(t("toasts.putInsideTarget", { title: targetTitle }));
+              checkActionLogState();
+              return;
+            } catch (err: any) {
+              console.error('Failed to move cards inside card:', err);
+              setCards((prev) =>
+                prev.map((c) => {
+                  const s = startPositions.get(c.id);
+                  return s ? { ...c, pos_x: s.pos_x, pos_y: s.pos_y } : c;
+                })
+              );
+              showToast(translateDbError(err));
+              return;
+            } finally {
+              pendingCardsRef.current.delete(dropHoverTarget.targetCardId);
+              movingCardIds.forEach((id) => pendingCardsRef.current.delete(id));
+            }
+          }
+        }
+
+        // г) Если был драг — выделение не меняется никогда.
+        const currentScale = transformRef.current.scale;
+        const screenDx = upEv.clientX - startClientX;
+        const screenDy = upEv.clientY - startClientY;
+        const canvasDx = Math.round(screenDx / currentScale);
+        const canvasDy = Math.round(screenDy / currentScale);
+
+        if (canvasDx === 0 && canvasDy === 0) return;
+
+        const normalMoves: { id: string; pos_x: number; pos_y: number; width?: number; height?: number; sticker_id?: string | null }[] = [];
+        const pinMoves: { room_access_id: string; pos_x: number; pos_y: number }[] = [];
+
+        const finalPositions = new Map<string, { pos_x: number; pos_y: number }>();
+        startPositions.forEach((start, cId) => {
+          finalPositions.set(cId, { pos_x: start.pos_x + canvasDx, pos_y: start.pos_y + canvasDy });
+        });
+
+        startPositions.forEach((start, cId) => {
+          const newX = start.pos_x + canvasDx;
+          const newY = start.pos_y + canvasDy;
+          const pin = sharedPinsRef.current.find((p) => p.id === cId || p.room_access_id === cId);
+          if (pin) {
+            pinMoves.push({
+              room_access_id: pin.room_access_id || pin.id,
+              pos_x: newX,
+              pos_y: newY,
+            });
+          } else {
+            const cardObj = cardsRef.current.find((c) => c.id === cId);
+            if (cardObj && cardObj.type === 'sticker') {
+              // Sticker into sticker is not nested: sticker_id is always null
+              normalMoves.push({
+                id: cId,
+                pos_x: newX,
+                pos_y: newY,
+              });
+            } else if (cardObj) {
+              // Determine sticker by card center
+              const cardW = cardObj.width || 240;
+              const cardH = cardObj.height || 72;
+              const centerX = newX + cardW / 2;
+              const centerY = newY + cardH / 2;
+              const targetStickerId = findStickerUnderPoint(centerX, centerY, finalPositions);
+
+              normalMoves.push({
+                id: cId,
+                pos_x: newX,
+                pos_y: newY,
+                sticker_id: targetStickerId,
+              });
+            }
+          }
+        });
+
+        // Check if any target stickers need to expand to accommodate landing/moved cards
+        const targetStickerIds = new Set<string>();
+        normalMoves.forEach((m) => {
+          if (m.sticker_id) targetStickerIds.add(m.sticker_id);
+        });
+
+        const expandedStickersMap = new Map<string, { pos_x: number; pos_y: number; width: number; height: number }>();
+        targetStickerIds.forEach((stkId) => {
+          const sticker = cardsRef.current.find((c) => c.id === stkId);
+          if (sticker) {
+            const landingIds = normalMoves.filter((m) => m.sticker_id === stkId).map((m) => m.id);
+            const bounds = computeExpandedStickerBounds(sticker, cardsRef.current, finalPositions, landingIds);
+            if (bounds.changed) {
+              expandedStickersMap.set(stkId, {
+                pos_x: bounds.pos_x,
+                pos_y: bounds.pos_y,
+                width: bounds.width,
+                height: bounds.height,
+              });
+              // Include sticker expansion in the SAME normalMoves array passed to move_cards
+              const existingIdx = normalMoves.findIndex((m) => m.id === stkId);
+              if (existingIdx !== -1) {
+                normalMoves[existingIdx] = {
+                  ...normalMoves[existingIdx],
+                  pos_x: bounds.pos_x,
+                  pos_y: bounds.pos_y,
+                  width: bounds.width,
+                  height: bounds.height,
+                };
+              } else {
+                normalMoves.push({
+                  id: stkId,
+                  pos_x: bounds.pos_x,
+                  pos_y: bounds.pos_y,
+                  width: bounds.width,
+                  height: bounds.height,
+                });
+              }
+            }
+          }
+        });
+
+        if (normalMoves.length === 0 && pinMoves.length === 0) return;
+
+        // Локальный стейт обновляется сразу (оптимистично)
+        if (normalMoves.length > 0) {
+          setCards((prev) =>
+            prev.map((c) => {
+              const exp = expandedStickersMap.get(c.id);
+              if (exp) {
+                return { ...c, ...exp };
+              }
+              const m = normalMoves.find((item) => item.id === c.id);
+              if (!m) return c;
+              return {
+                ...c,
+                pos_x: m.pos_x,
+                pos_y: m.pos_y,
+                ...(m.width !== undefined ? { width: m.width } : {}),
+                ...(m.height !== undefined ? { height: m.height } : {}),
+                ...(m.sticker_id !== undefined ? { sticker_id: m.sticker_id } : {}),
+              };
+            })
+          );
+        }
+        if (pinMoves.length > 0) {
+          setSharedPins((prev) =>
+            prev.map((pin) => {
+              const m = pinMoves.find((item) => item.room_access_id === (pin.room_access_id || pin.id));
+              return m ? { ...pin, pos_x: m.pos_x, pos_y: m.pos_y } : pin;
+            })
+          );
+        }
+
+        if (isOfflineDemo) {
+          normalMoves.forEach((m) => {
+            const card = offlineCardsRef.current.find((c) => c.id === m.id);
+            if (card) {
+              card.pos_x = m.pos_x;
+              card.pos_y = m.pos_y;
+              if (m.sticker_id !== undefined) {
+                card.sticker_id = m.sticker_id;
+              }
+            }
+          });
+          return;
+        }
+
+        const supabase = getSupabase();
+        if (!supabase) return;
+
+        try {
+          const promises: PromiseLike<any>[] = [];
+          if (normalMoves.length > 0) {
+            promises.push(
+              supabase.rpc('move_cards', {
+                moves: normalMoves,
+                requesting_user_id: userId,
+              })
+            );
+          }
+          if (pinMoves.length > 0) {
+            promises.push(
+              supabase.rpc('move_pins', {
+                moves: pinMoves,
+              })
+            );
+          }
+
+          const results = await Promise.all(promises);
+          const failed = results.find((r) => r && r.error);
+
+          if (failed?.error) {
+            console.error('move_cards / move_pins RPC error:', failed.error);
+            // При ошибке RPC верни карточки и пины на исходные позиции
+            setCards((prev) =>
+              prev.map((c) => {
+                const start = startPositions.get(c.id);
+                return start ? { ...c, pos_x: start.pos_x, pos_y: start.pos_y } : c;
+              })
+            );
+            setSharedPins((prev) =>
+              prev.map((pin) => {
+                const start = startPositions.get(pin.id);
+                return start ? { ...pin, pos_x: start.pos_x, pos_y: start.pos_y } : pin;
+              })
+            );
+            showToast(translateDbError(failed.error.message) || t('toasts.moveError', { message: failed.error.message }));
+          } else {
+            checkActionLogState();
+          }
+        } catch (err: any) {
+          console.error('Failed to move cards / pins:', err);
+          setCards((prev) =>
+            prev.map((c) => {
+              const start = startPositions.get(c.id);
+              return start ? { ...c, pos_x: start.pos_x, pos_y: start.pos_y } : c;
+            })
+          );
+          setSharedPins((prev) =>
+            prev.map((pin) => {
+              const start = startPositions.get(pin.id);
+              return start ? { ...pin, pos_x: start.pos_x, pos_y: start.pos_y } : pin;
+            })
+          );
+          showToast(translateDbError(err?.message) || t('toasts.moveError', { message: err?.message || t('common.unknownError', { defaultValue: 'unknown error' }) }));
+        }
+      };
+
+      window.addEventListener('pointermove', handlePointerMove);
+      window.addEventListener('pointerup', handlePointerUp);
+    },
+    [isOfflineDemo, userId, showToast, checkActionLogState]
+  );
+
+  const handleBulkSetLabel = useCallback(
+    async (labelId: string | null) => {
+      const selected = cards.filter((c) => selectedCardIds.has(c.id) && c.type !== 'sticker');
+      if (selected.length === 0) return;
+
+      const targetLabel = labelId ? labels.find((l) => l.id === labelId) : null;
+
+      setCards((prev) =>
+        prev.map((c) => (selectedCardIds.has(c.id) && c.type !== 'sticker' ? { ...c, label_id: labelId } : c))
+      );
+
+      if (isOfflineDemo) {
+        showToast(t('toasts.labelUpdatedForCount', { count: selected.length }));
+        return;
+      }
+
+      const supabase = getSupabase();
+      if (!supabase) return;
+
+      try {
+        const { data, error } = await supabase.rpc('bulk_update_cards_logged', {
+          card_ids: selected.map((c) => c.id),
+          requesting_user_id: userId,
+          new_status: null,
+          new_assignee_email: null,
+          new_label_name: targetLabel ? targetLabel.name : null,
+          clear_label: labelId === null,
+          new_start_at: null,
+          new_due_at: null,
+          new_has_start_time: null,
+          new_has_due_time: null,
+          new_type: null,
+        });
+
+        if (error) {
+          console.error('Bulk label RPC error:', error);
+          showToast(t('toasts.labelApplyError'));
+          return;
+        }
+
+        await reloadCurrentRoomCards();
+        const count = data?.updated ?? selected.length;
+        checkActionLogState();
+        showToast(t('toasts.labelUpdatedForCount', { count }));
+      } catch (err) {
+        console.error('Bulk label error:', err);
+        showToast(t('toasts.labelApplyError'));
+      }
+    },
+    [cards, selectedCardIds, labels, isOfflineDemo, userId, reloadCurrentRoomCards, showToast, checkActionLogState]
+  );
+
+  const handleBulkGroupIntoRoom = useCallback(async () => {
+    const selected = cards.filter((c) => selectedCardIds.has(c.id) && c.type !== 'sticker');
+    if (selected.length === 0 || !currentRoomId) return;
+
+    if (isOfflineDemo) {
+      const minX = Math.min(...selected.map((c) => c.pos_x));
+      const minY = Math.min(...selected.map((c) => c.pos_y));
+
+      const newCardId = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `card-${Date.now()}`;
+      const newRoomId = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `room-${Date.now()}`;
+      const roomTitle = `Group (${selected.length})`;
+
+      const newRoom: Room = {
+        id: newRoomId,
+        parent_card_id: newCardId,
+        title: roomTitle,
+        created_by: userId || null,
+        created_at: new Date().toISOString(),
+      };
+      offlineRoomsRef.current.push(newRoom);
+
+      const newCard: Card = {
+        id: newCardId,
+        room_id: currentRoomId,
+        child_room_id: newRoomId,
+        title: roomTitle,
+        body: '',
+        pos_x: minX,
+        pos_y: minY,
+        width: 280,
+        height: 140,
+        type: 'note',
+        created_by: userId || null,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      };
+
+      offlineCardsRef.current.push(newCard);
+
+      selected.forEach((c) => {
+        const offCard = offlineCardsRef.current.find((oc) => oc.id === c.id);
+        if (offCard) {
+          offCard.room_id = newRoomId;
+          offCard.pos_x = c.pos_x - minX + 40;
+          offCard.pos_y = c.pos_y - minY + 40;
+        }
+      });
+
+      setCards((prev) => [
+        ...prev.filter((c) => !selected.some((sc) => sc.id === c.id)),
+        newCard,
+      ]);
+      setSelectedCardIds(new Set([newCardId]));
+      setSelectedCardId(newCardId);
+      showToast(t('toasts.cardsGroupedInRoom'));
+      return;
+    }
+
+    const supabase = getSupabase();
+    if (!supabase) return;
+
+    const cardIdsArray = selected.map((c) => c.id);
+
+    setSyncStatus('saving');
+    try {
+      const { data, error } = await supabase.rpc('group_cards_into_room', {
+        card_ids: cardIdsArray,
+        requesting_user_id: userId,
+        new_card_title: null,
+      });
+
+      if (error) throw error;
+
+      const { data: updatedCards, error: fetchErr } = await supabase
+        .from('cards')
+        .select('*, labels:label_id(name, color)')
+        .eq('room_id', currentRoomId)
+        .is('deleted_at', null)
+        .order('created_at', { ascending: true });
+
+      if (!fetchErr && updatedCards) {
+        setCards(updatedCards);
+      }
+
+      const newCardId = (data as any)?.new_card_id;
+      if (newCardId) {
+        setSelectedCardIds(new Set([newCardId]));
+        setSelectedCardId(newCardId);
+      } else {
+        setSelectedCardIds(new Set());
+        setSelectedCardId(null);
+      }
+
+      checkActionLogState();
+      showToast(t('toasts.cardsGroupedInRoom'));
+    } catch (err) {
+      console.error('Group into room error:', err);
+      showToast(t('toasts.groupRoomError'));
+    } finally {
+      setSyncStatus('synced');
+    }
+  }, [cards, selectedCardIds, currentRoomId, isOfflineDemo, userId, showToast, checkActionLogState]);
+
+  const handleMergeCards = useCallback(async () => {
+    const selected = cards.filter((c) => selectedCardIds.has(c.id) && c.type !== 'sticker');
+    const cardIds = selected.map((c) => c.id);
+    if (selected.length < 2 || !currentRoomId) {
+      return;
+    }
+
+    if (isOfflineDemo) {
+      showToast(t('toasts.mergeOnlyOnline'));
+      return;
+    }
+
+    const supabase = getSupabase();
+    if (!supabase) return;
+
+    setSyncStatus('saving');
+    try {
+      const { data: mergeRes, error: mergeErr } = await supabase.rpc('merge_cards_into_one', {
+        card_ids: cardIds,
+        requesting_user_id: userId,
+        new_title: null,
+      });
+
+      if (mergeErr) {
+        console.error('merge_cards_into_one RPC error:', mergeErr);
+        showToast(translateDbError(mergeErr.message) || t('toasts.mergeError', { message: mergeErr.message }));
+        return;
+      }
+
+      const resObj = (mergeRes || {}) as any;
+      const newCardId = resObj.new_card_id;
+      const mergedTitle = resObj.title || t('common.room', { defaultValue: 'Room' });
+      const keptInside = Number(resObj.kept_inside || 0);
+      const assigneeDropped = Boolean(resObj.assignee_dropped);
+
+      const needsSummary = Boolean(resObj.needs_summary);
+      if (newCardId && needsSummary) {
+        (async () => {
+          try {
+            const {
+              data: { session },
+            } = await supabase.auth.getSession();
+            if (session?.access_token) {
+              fetch('/api/cards/summarize-merge', {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Authorization: `Bearer ${session.access_token}`,
+                },
+                body: JSON.stringify({ cardId: newCardId, roomId: currentRoomId }),
+              }).catch((err) => console.warn('summarize-merge call warning:', err));
+            }
+          } catch (sumErr) {
+            console.warn('Failed to dispatch summarize-merge request:', sumErr);
+          }
+        })();
+      }
+
+      // После ответа: перезагрузи комнату, сними выделение, покажи уведомление
+      await reloadCurrentRoomCards();
+      setSelectedCardIds(new Set());
+      setSelectedCardId(null);
+
+      let toastMsg = t('toasts.cardsMerged', { title: mergedTitle });
+      const details: string[] = [];
+      if (keptInside > 0) {
+        details.push(t('toasts.keptInside', { count: keptInside }));
+      }
+      if (assigneeDropped) {
+        details.push(t('toasts.assigneesWereDifferent'));
+      }
+      if (details.length > 0) {
+        toastMsg += ` (${details.join(', ')})`;
+      }
+      checkActionLogState();
+      showToast(toastMsg);
+    } catch (err: any) {
+      console.error('Merge cards error:', err);
+      showToast(t('toasts.mergeErrorGeneric'));
+    } finally {
+      setSyncStatus('synced');
+    }
+  }, [cards, selectedCardIds, currentRoomId, isOfflineDemo, userId, reloadCurrentRoomCards, showToast, checkActionLogState]);
+
+  const applyCardArrangement = useCallback(
+    async (mode: ArrangeMode) => {
+      const selected = cards.filter((c) => selectedCardIds.has(c.id) || c.id === selectedCardId);
+      if (selected.length === 0) return;
+
+      const scale = transformRef.current.scale || 1;
+      const units = buildArrangeUnits(selected, cardsRef.current, (card) => {
+        const el = document.querySelector(`[data-card-item][data-card-id="${card.id}"]`);
+        if (el) {
+          const rect = el.getBoundingClientRect();
+          if (rect.width > 0 && rect.height > 0) {
+            return { width: rect.width / scale, height: rect.height / scale };
+          }
+        }
+        return {
+          width: card.width && card.width > 0 ? card.width : (card.type === 'sticker' ? 480 : 240),
+          height: card.height && card.height > 0 ? card.height : (card.type === 'sticker' ? 320 : 160),
+        };
+      });
+
+      if (units.length <= 1) return;
+
+      const startPositions = new Map<string, { pos_x: number; pos_y: number; width?: number; height?: number }>();
+      cardsRef.current.forEach((c) => {
+        startPositions.set(c.id, { pos_x: c.pos_x, pos_y: c.pos_y, width: c.width || 240, height: c.height || 160 });
+      });
+
+      const newPositions = computeArrangedPositions(units, mode);
+      const moves: { id: string; pos_x: number; pos_y: number; width?: number; height?: number }[] = [];
+      const finalPositionsMap = new Map<string, { pos_x: number; pos_y: number; width?: number; height?: number }>();
+
+      const selectedStickerIds = new Set(selected.filter((c) => c.type === 'sticker').map((s) => s.id));
+
+      units.forEach((unit) => {
+        const newPos = newPositions.get(unit.id);
+        if (!newPos) return;
+
+        const dx = newPos.pos_x - unit.pos_x;
+        const dy = newPos.pos_y - unit.pos_y;
+
+        if (unit.isSticker) {
+          const stickerCard = cardsRef.current.find((c) => c.id === unit.id);
+          if (stickerCard) {
+            const newStickerX = Math.round(stickerCard.pos_x + dx);
+            const newStickerY = Math.round(stickerCard.pos_y + dy);
+            moves.push({ id: stickerCard.id, pos_x: newStickerX, pos_y: newStickerY });
+            finalPositionsMap.set(stickerCard.id, {
+              pos_x: newStickerX,
+              pos_y: newStickerY,
+              width: stickerCard.width || 480,
+              height: stickerCard.height || 320,
+            });
+          }
+
+          unit.memberCardIds.forEach((mId) => {
+            const memberCard = cardsRef.current.find((c) => c.id === mId);
+            if (memberCard) {
+              const newMemberX = Math.round(memberCard.pos_x + dx);
+              const newMemberY = Math.round(memberCard.pos_y + dy);
+              moves.push({ id: memberCard.id, pos_x: newMemberX, pos_y: newMemberY });
+              finalPositionsMap.set(memberCard.id, {
+                pos_x: newMemberX,
+                pos_y: newMemberY,
+                width: memberCard.width || 240,
+                height: memberCard.height || 160,
+              });
+            }
+          });
+        } else {
+          const normalCard = cardsRef.current.find((c) => c.id === unit.id);
+          if (normalCard) {
+            const newCardX = Math.round(newPos.pos_x);
+            const newCardY = Math.round(newPos.pos_y);
+            moves.push({ id: normalCard.id, pos_x: newCardX, pos_y: newCardY });
+            finalPositionsMap.set(normalCard.id, {
+              pos_x: newCardX,
+              pos_y: newCardY,
+              width: unit.width || 240,
+              height: unit.height || 160,
+            });
+          }
+        }
+      });
+
+      // Expand unselected parent stickers if member cards moved outside
+      const unselectedParentStickerIds = new Set<string>();
+      selected.forEach((c) => {
+        if (c.type !== 'sticker' && c.sticker_id && !selectedStickerIds.has(c.sticker_id)) {
+          unselectedParentStickerIds.add(c.sticker_id);
+        }
+      });
+
+      const expandedStickersMap = new Map<string, { pos_x: number; pos_y: number; width: number; height: number }>();
+      unselectedParentStickerIds.forEach((stkId) => {
+        const sticker = cardsRef.current.find((c) => c.id === stkId && c.type === 'sticker');
+        if (sticker) {
+          const bounds = computeExpandedStickerBounds(sticker, cardsRef.current, finalPositionsMap);
+          if (bounds.changed) {
+            expandedStickersMap.set(stkId, {
+              pos_x: bounds.pos_x,
+              pos_y: bounds.pos_y,
+              width: bounds.width,
+              height: bounds.height,
+            });
+            moves.push({
+              id: stkId,
+              pos_x: bounds.pos_x,
+              pos_y: bounds.pos_y,
+              width: bounds.width,
+              height: bounds.height,
+            });
+          }
+        }
+      });
+
+      const affectedIds = moves.map((m) => m.id);
+      triggerCardPositionAnimation(affectedIds);
+
+      const movesMap = new Map<string, { pos_x: number; pos_y: number; width?: number; height?: number }>();
+      moves.forEach((m) => movesMap.set(m.id, m));
+
+      setCards((prev) =>
+        prev.map((c) => {
+          const m = movesMap.get(c.id);
+          if (m) {
+            return {
+              ...c,
+              pos_x: m.pos_x,
+              pos_y: m.pos_y,
+              ...(m.width !== undefined ? { width: m.width } : {}),
+              ...(m.height !== undefined ? { height: m.height } : {}),
+            };
+          }
+          return c;
+        })
+      );
+
+      const modeLabels: Record<ArrangeMode, string> = {
+        grid: t('toasts.aligned_grid'),
+        align_left: t('toasts.aligned_left'),
+        align_top: t('toasts.aligned_top'),
+        distribute_h: t('toasts.distributed_h'),
+        distribute_v: t('toasts.distributed_v'),
+      };
+      const toastText = modeLabels[mode] || t('toasts.itemsArranged');
+
+      cameraController.flyToCards(affectedIds, { force: false });
+
+      if (isOfflineDemo) {
+        showToast(toastText);
+        return;
+      }
+
+      const supabase = getSupabase();
+      if (!supabase) return;
+
+      try {
+        const { error } = await supabase.rpc('move_cards', {
+          moves,
+          requesting_user_id: userId,
+        });
+        if (error) {
+          console.error('move_cards error during arrange:', error);
+          setCards((prev) =>
+            prev.map((c) => {
+              const start = startPositions.get(c.id);
+              return start ? { ...c, pos_x: start.pos_x, pos_y: start.pos_y, width: start.width, height: start.height } : c;
+            })
+          );
+          showToast(translateDbError(error.message) || t('toasts.alignError', { message: error.message }));
+        } else {
+          showToast(toastText);
+          checkActionLogState();
+        }
+      } catch (err: any) {
+        console.error('Arrange error:', err);
+        setCards((prev) =>
+          prev.map((c) => {
+            const start = startPositions.get(c.id);
+            return start ? { ...c, pos_x: start.pos_x, pos_y: start.pos_y, width: start.width, height: start.height } : c;
+          })
+        );
+        showToast(translateDbError(err?.message || err) || t('toasts.alignError', { message: err?.message || err }));
+      }
+    },
+    [cards, selectedCardIds, selectedCardId, isOfflineDemo, userId, showToast, triggerCardPositionAnimation, checkActionLogState]
+  );
+
+  const handleBulkAlignLeft = useCallback(() => applyCardArrangement('align_left'), [applyCardArrangement]);
+  const handleBulkAlignTop = useCallback(() => applyCardArrangement('align_top'), [applyCardArrangement]);
+  const handleBulkAlignGrid = useCallback(() => applyCardArrangement('grid'), [applyCardArrangement]);
+
+  const handleBulkDuplicate = useCallback(async () => {
+    const selected = cards.filter((c) => (selectedCardIds.has(c.id) || c.id === selectedCardId) && c.type !== 'sticker');
+    if (selected.length === 0 || !currentRoomId) return;
+
+    if (isOfflineDemo) {
+      showToast(t('toasts.duplicateOnlyOnline', { defaultValue: 'Duplication is only available online' }));
+      return;
+    }
+
+    const supabase = getSupabase();
+    if (!supabase) return;
+
+    const cardIds = selected.map((c) => c.id);
+    setSyncStatus('saving');
+
+    try {
+      const { data, error } = await supabase.rpc('duplicate_cards', {
+        card_ids: cardIds,
+        requesting_user_id: userId,
+      });
+
+      if (error) {
+        console.error('duplicate_cards RPC error:', error);
+        showToast(translateDbError(error.message) || t('toasts.duplicateError', { message: error.message }));
+        return;
+      }
+
+      const resObj = (data || {}) as any;
+      const newCardIds: string[] = Array.isArray(resObj.new_card_ids)
+        ? resObj.new_card_ids
+        : (Array.isArray(resObj.pairs) ? resObj.pairs.map((p: any) => p.new_id).filter(Boolean) : []);
+
+      await reloadCurrentRoomCards();
+
+      if (newCardIds.length > 0) {
+        setSelectedCardIds(new Set(newCardIds));
+        setSelectedCardId(newCardIds[0] || null);
+      } else {
+        setSelectedCardIds(new Set());
+        setSelectedCardId(null);
+      }
+
+      checkActionLogState();
+      showToast(newCardIds.length === 1 ? t('toasts.cardDuplicated') : t('toasts.cardsDuplicated', { count: newCardIds.length }), handleUndo);
+    } catch (err: any) {
+      console.error('Duplicate error:', err);
+      showToast(translateDbError(err?.message) || t('toasts.duplicateError', { message: err?.message || t('common.unknownError', { defaultValue: 'Unknown error' }) }));
+    } finally {
+      setSyncStatus('synced');
+    }
+  }, [cards, selectedCardIds, selectedCardId, currentRoomId, isOfflineDemo, userId, reloadCurrentRoomCards, showToast, checkActionLogState, handleUndo]);
+
+  const handleBulkDelete = useCallback(() => {
+    const selected = cards.filter((c) => selectedCardIds.has(c.id) || c.id === selectedCardId);
+    if (selected.length === 0) return;
+    if (selected.length === 1) {
+      handleDeleteCard(selected[0].id);
+    } else {
+      requestDeleteCards(selected.map((c) => c.id));
+    }
+  }, [cards, selectedCardIds, selectedCardId, handleDeleteCard, requestDeleteCards]);
+
+  const handleBulkUpdateStatus = useCallback(
+    async (status: TaskStatus) => {
+      const selected = cards.filter((c) => selectedCardIds.has(c.id) && c.type !== 'sticker');
+      if (selected.length === 0) return;
+
+      const startStates = new Map<string, { type: Card['type']; status: TaskStatus | null }>();
+      selected.forEach((c) => {
+        startStates.set(c.id, { type: c.type, status: c.status });
+      });
+
+      const rollback = () => {
+        setCards((prev) =>
+          prev.map((c) => {
+            const start = startStates.get(c.id);
+            return start ? { ...c, type: start.type, status: start.status } : c;
+          })
+        );
+      };
+
+      // Оптимистичное обновление ко ВСЕМ выделенным обычным карточкам
+      setCards((prev) =>
+        prev.map((c) => {
+          if (!selectedCardIds.has(c.id) || c.type === 'sticker') return c;
+          return {
+            ...c,
+            type: 'task',
+            status,
+          };
+        })
+      );
+
+      if (isOfflineDemo) {
+        const converted = selected.filter((c) => c.type === 'note').length;
+        const convertedMsg = converted > 0 ? t('toasts.notesBecameTasks', { count: converted }) : '';
+        showToast(t('toasts.statusUpdatedForCount', { count: selected.length, converted: convertedMsg }));
+        return;
+      }
+
+      const supabase = getSupabase();
+      if (!supabase) return;
+
+      try {
+        const { data, error } = await supabase.rpc('bulk_update_cards_logged', {
+          card_ids: selected.map((c) => c.id),
+          requesting_user_id: userId,
+          new_status: status,
+          new_assignee_email: null,
+          new_label_name: null,
+          clear_label: false,
+          new_start_at: null,
+          new_due_at: null,
+          new_has_start_time: null,
+          new_has_due_time: null,
+          new_type: null,
+        });
+
+        if (error) {
+          console.error('Bulk status RPC error:', error);
+          rollback();
+          showToast(t('toasts.statusUpdateError'));
+          return;
+        }
+
+        await reloadCurrentRoomCards();
+        const updatedCount = data?.updated ?? selected.length;
+        const convertedCount = data?.converted ?? 0;
+        const convertedMsg = convertedCount > 0 ? t('toasts.notesBecameTasks', { count: convertedCount }) : '';
+        checkActionLogState();
+        showToast(t('toasts.statusUpdatedForCount', { count: updatedCount, converted: convertedMsg }));
+      } catch (err) {
+        console.error('Bulk status error:', err);
+        rollback();
+        showToast(t('toasts.statusUpdateError'));
+      }
+    },
+    [cards, selectedCardIds, isOfflineDemo, userId, reloadCurrentRoomCards, showToast, checkActionLogState]
+  );
+
+  const handleBulkUpdateAssignee = useCallback(
+    async (assigneeId: string | null) => {
+      const selected = cards.filter((c) => selectedCardIds.has(c.id) && c.type !== 'sticker');
+      if (selected.length === 0) return;
+
+      const taskCards = selected.filter((c) => c.type === 'task');
+      const noteCards = selected.filter((c) => c.type === 'note');
+
+      if (assigneeId === null) {
+        // Ветка СНЯТИЯ исполнителя: работает только с задачами
+        if (taskCards.length === 0) {
+          showToast(t('toasts.noTasksInSelection'));
+          return;
+        }
+
+        const skippedMsg = noteCards.length > 0 ? t('toasts.notesSkipped', { count: noteCards.length }) : '';
+        const startAssignees = new Map<string, string | null>();
+        taskCards.forEach((c) => startAssignees.set(c.id, c.assignee_id));
+
+        const rollbackRemoval = () => {
+          setCards((prev) =>
+            prev.map((c) => (startAssignees.has(c.id) ? { ...c, assignee_id: startAssignees.get(c.id) ?? null } : c))
+          );
+        };
+
+        setCards((prev) =>
+          prev.map((c) => (selectedCardIds.has(c.id) && c.type === 'task' ? { ...c, assignee_id: null } : c))
+        );
+
+        if (isOfflineDemo) {
+          showToast(t('toasts.assigneeClearedForCount', { count: taskCards.length, skipped: skippedMsg }));
+          return;
+        }
+
+        const supabase = getSupabase();
+        if (!supabase) return;
+
+        try {
+          const res = await supabase.rpc('update_cards_fields', {
+            card_ids: taskCards.map((c) => c.id),
+            patch: { assignee_id: null },
+            requesting_user_id: userId,
+          });
+          if (res.error) {
+            console.error('update_cards_fields error:', res.error);
+            rollbackRemoval();
+            showToast(t('toasts.assigneeClearError'));
+            return;
+          }
+          await reloadCurrentRoomCards();
+          const count = res.data?.changed ?? taskCards.length;
+          checkActionLogState();
+          showToast(t('toasts.assigneeClearedForCount', { count, skipped: skippedMsg }));
+        } catch (err) {
+          console.error('Bulk assignee removal error:', err);
+          rollbackRemoval();
+          showToast(t('toasts.assigneeClearError'));
+        }
+      } else {
+        // Ветка НАЗНАЧЕНИЯ исполнителя: заметки автоматически становятся задачами
+        const targetMember = roomMembers.find((m) => m.id === assigneeId) || null;
+        if (!targetMember || !targetMember.email) {
+          showToast(t('toasts.memberNotFound'));
+          return;
+        }
+
+        const startStates = new Map<string, { type: Card['type']; status: TaskStatus | null; assignee_id: string | null }>();
+        selected.forEach((c) => {
+          startStates.set(c.id, { type: c.type, status: c.status, assignee_id: c.assignee_id });
+        });
+
+        const rollbackAppointment = () => {
+          setCards((prev) =>
+            prev.map((c) => {
+              const start = startStates.get(c.id);
+              return start ? { ...c, type: start.type, status: start.status, assignee_id: start.assignee_id } : c;
+            })
+          );
+        };
+
+        // Оптимистичное обновление ко ВСЕМ выделенным обычным карточкам
+        setCards((prev) =>
+          prev.map((c) => {
+            if (!selectedCardIds.has(c.id) || c.type === 'sticker') return c;
+            const isNote = c.type === 'note';
+            return {
+              ...c,
+              type: 'task',
+              status: isNote ? (c.status || 'todo') : c.status,
+              assignee_id: assigneeId,
+            };
+          })
+        );
+
+        if (isOfflineDemo) {
+          const converted = selected.filter((c) => c.type === 'note').length;
+          const convertedMsg = converted > 0 ? t('toasts.notesBecameTasks', { count: converted }) : '';
+          showToast(t('toasts.assigneeSetForCount', { count: selected.length, converted: convertedMsg }));
+          return;
+        }
+
+        const supabase = getSupabase();
+        if (!supabase) return;
+
+        try {
+          const res = await supabase.rpc('bulk_update_cards_logged', {
+            card_ids: selected.map((c) => c.id),
+            requesting_user_id: userId,
+            new_status: null,
+            new_assignee_email: targetMember.email,
+            new_label_name: null,
+            clear_label: false,
+            new_start_at: null,
+            new_due_at: null,
+            new_has_start_time: null,
+            new_has_due_time: null,
+            new_type: null,
+          });
+
+          if (res.error) {
+            console.error('Bulk assignee RPC error:', res.error);
+            rollbackAppointment();
+            showToast(t('toasts.assigneeSetError'));
+            return;
+          }
+
+          await reloadCurrentRoomCards();
+          const updatedCount = res.data?.updated ?? selected.length;
+          const convertedCount = res.data?.converted ?? 0;
+          const convertedMsg = convertedCount > 0 ? t('toasts.notesBecameTasks', { count: convertedCount }) : '';
+          checkActionLogState();
+          showToast(t('toasts.assigneeSetForCount', { count: updatedCount, converted: convertedMsg }));
+        } catch (err) {
+          console.error('Bulk assignee appointment error:', err);
+          rollbackAppointment();
+          showToast(t('toasts.assigneeSetError'));
+        }
+      }
+    },
+    [cards, selectedCardIds, roomMembers, isOfflineDemo, userId, reloadCurrentRoomCards, showToast, checkActionLogState]
+  );
+
+  const handleBulkUpdateDates = useCallback(
+    async (dates: {
+      startAt: string | null;
+      dueAt: string | null;
+      hasStartTime: boolean;
+      hasDueTime: boolean;
+    }) => {
+      const selected = cards.filter((c) => selectedCardIds.has(c.id) && c.type !== 'sticker');
+      if (selected.length === 0) return;
+
+      const startStates = new Map<
+        string,
+        {
+          type: Card['type'];
+          status: TaskStatus | null;
+          start_at: string | null;
+          due_at: string | null;
+          has_start_time: boolean;
+          has_due_time: boolean;
+        }
+      >();
+      selected.forEach((c) => {
+        startStates.set(c.id, {
+          type: c.type,
+          status: c.status,
+          start_at: c.start_at,
+          due_at: c.due_at,
+          has_start_time: Boolean(c.has_start_time),
+          has_due_time: Boolean(c.has_due_time),
+        });
+      });
+
+      const rollback = () => {
+        setCards((prev) =>
+          prev.map((c) => {
+            const start = startStates.get(c.id);
+            return start
+              ? {
+                  ...c,
+                  type: start.type,
+                  status: start.status,
+                  start_at: start.start_at,
+                  due_at: start.due_at,
+                  has_start_time: start.has_start_time,
+                  has_due_time: start.has_due_time,
+                }
+              : c;
+          })
+        );
+      };
+
+      // Оптимистичное обновление ко ВСЕМ выделенным обычным карточкам
+      setCards((prev) =>
+        prev.map((c) => {
+          if (!selectedCardIds.has(c.id) || c.type === 'sticker') return c;
+          const isNote = c.type === 'note';
+          return {
+            ...c,
+            type: 'task',
+            status: isNote ? (c.status || 'todo') : c.status,
+            start_at: dates.startAt,
+            due_at: dates.dueAt,
+            has_start_time: dates.hasStartTime,
+            has_due_time: dates.hasDueTime,
+          };
+        })
+      );
+
+      if (isOfflineDemo) {
+        const converted = selected.filter((c) => c.type === 'note').length;
+        const convertedMsg = converted > 0 ? t('toasts.notesBecameTasks', { count: converted }) : '';
+        showToast(t('toasts.dueSetForCount', { count: selected.length, converted: convertedMsg }));
+        return;
+      }
+
+      const supabase = getSupabase();
+      if (!supabase) return;
+
+      try {
+        const { data, error } = await supabase.rpc('bulk_update_cards_logged', {
+          card_ids: selected.map((c) => c.id),
+          requesting_user_id: userId,
+          new_status: null,
+          new_assignee_email: null,
+          new_label_name: null,
+          clear_label: false,
+          new_start_at: dates.startAt,
+          new_due_at: dates.dueAt,
+          new_has_start_time: dates.hasStartTime,
+          new_has_due_time: dates.hasDueTime,
+          new_type: null,
+        });
+
+        if (error) {
+          console.error('Bulk update dates RPC error:', error);
+          rollback();
+          showToast(t('toasts.dueSetError'));
+          return;
+        }
+
+        await reloadCurrentRoomCards();
+        const updatedCount = data?.updated ?? selected.length;
+        const convertedCount = data?.converted ?? 0;
+        const convertedMsg = convertedCount > 0 ? t('toasts.notesBecameTasks', { count: convertedCount }) : '';
+        checkActionLogState();
+        showToast(t('toasts.dueSetForCount', { count: updatedCount, converted: convertedMsg }));
+      } catch (err) {
+        console.error('Bulk dates error:', err);
+        rollback();
+        showToast(t('toasts.dueSetError'));
+      }
+    },
+    [cards, selectedCardIds, isOfflineDemo, userId, reloadCurrentRoomCards, showToast, checkActionLogState]
+  );
+
+  // Keyboard Shortcuts: KeyH, KeyF, Undo (Cmd/Ctrl+Z), Redo, Esc, Cmd+A, modifier tracking
+  useEffect(() => {
+    const isInputField = (el: HTMLElement | null) => {
+      if (!el) return false;
+      const tag = el.tagName.toUpperCase();
+      return (
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT' ||
+        el.isContentEditable
+      );
+    };
+
+    const handleCaptureKeyDown = (e: KeyboardEvent) => {
+      const targetEl = e.target as HTMLElement | null;
+      const activeEl = document.activeElement as HTMLElement | null;
+      if (isInputField(targetEl) || isInputField(activeEl)) {
+        lastTypingAtRef.current = Date.now();
+        (window as any).__lastTypingAt = Date.now();
+      }
+    };
+
+    const handleChecklistItemDeleted = () => {
+      lastTypingAtRef.current = Date.now();
+      (window as any).__lastTypingAt = Date.now();
+    };
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      const targetEl = e.target as HTMLElement | null;
+      const activeEl = document.activeElement as HTMLElement | null;
+      if (isInputField(targetEl) || isInputField(activeEl)) {
+        lastTypingAtRef.current = Date.now();
+        (window as any).__lastTypingAt = Date.now();
+      }
+
+      if (e.metaKey || e.ctrlKey) {
+        setIsModifierHeld(true);
+      }
+
+      // Escape in snapshot mode cancels snapshot, or exits active tool
+      if (e.key === 'Escape') {
+        if (isSnapshotMode) {
+          e.preventDefault();
+          handleCancelRoomSnapshot();
+          return;
+        }
+        if (activeTool !== 'select') {
+          setActiveTool('select');
+          setStickerDrawBox(null);
+          return;
+        }
+        setSelectedCardIds(new Set());
+        setSelectedCardId(null);
+        return;
+      }
+
+      // Cmd/Ctrl + A selects all cards on canvas
+      if ((e.metaKey || e.ctrlKey) && (e.key === 'a' || e.key === 'A')) {
+        if (isInputField(activeEl)) {
+          return;
+        }
+        e.preventDefault();
+        const allIds = new Set(cardsRef.current.map((c) => c.id));
+        setSelectedCardIds(allIds);
+        setSelectedCardId(cardsRef.current[0]?.id || null);
+        return;
+      }
+
+      // If typing inside an input, textarea, or contenteditable element, ignore remaining hotkeys
+      if (isInputField(activeEl)) {
+        return;
+      }
+
+      // Undo: Ctrl+Z or Cmd+Z (without Shift)
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        !e.altKey &&
+        !e.shiftKey &&
+        (e.key === 'z' || e.key === 'Z' || e.code === 'KeyZ')
+      ) {
+        e.preventDefault();
+        if (canEditRoom) {
+          handleUndo();
+        }
+        return;
+      }
+
+      // Redo: Ctrl+Shift+Z, Cmd+Shift+Z, Ctrl+Y, Cmd+Y
+      if (
+        ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === 'z' || e.key === 'Z' || e.code === 'KeyZ')) ||
+        ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (e.key === 'y' || e.key === 'Y' || e.code === 'KeyY'))
+      ) {
+        e.preventDefault();
+        if (canEditRoom) {
+          handleRedo();
+        }
+        return;
+      }
+
+      // Delete / Backspace: delete selected cards or sticker
+      if (e.key === 'Delete' || e.key === 'Backspace') {
+        if (!canEditRoom) {
+          return;
+        }
+
+        // 1. Ignore auto-repeat (holding key down)
+        if (e.repeat) {
+          return;
+        }
+
+        // 2. Ignore if typing occurred in any input within the last 1000ms
+        const lastTyping = Math.max(lastTypingAtRef.current, (window as any).__lastTypingAt || 0);
+        if (Date.now() - lastTyping < 1000) {
+          return;
+        }
+
+        // 3. Only trigger if activeElement is body or canvas container
+        const currentActive = document.activeElement as HTMLElement | null;
+        const isBody = currentActive === document.body;
+        const isCanvasContainer =
+          currentActive !== null &&
+          (currentActive === containerRef.current || currentActive.id === 'canvas-container');
+        if (!isBody && !isCanvasContainer) {
+          return;
+        }
+
+        // 4. Extra safety check against inputs, buttons, links, selects, contenteditable or card elements
+        if (currentActive) {
+          const tag = currentActive.tagName.toUpperCase();
+          if (
+            tag === 'INPUT' ||
+            tag === 'TEXTAREA' ||
+            tag === 'SELECT' ||
+            tag === 'BUTTON' ||
+            tag === 'A' ||
+            currentActive.isContentEditable ||
+            currentActive.closest('[data-card-item]') ||
+            currentActive.closest('[data-card-id]') ||
+            currentActive.closest('.card-item') ||
+            currentActive.id.startsWith('card-')
+          ) {
+            return;
+          }
+        }
+
+        e.preventDefault();
+
+        const selIds = Array.from(selectedCardIdsRef.current);
+        if (selIds.length > 0) {
+          if (selIds.length === 1) {
+            handleDeleteCard(selIds[0]);
+          } else {
+            handleBulkDelete();
+          }
+        } else if (selectedCardId) {
+          handleDeleteCard(selectedCardId);
+        }
+        return;
+      }
+
+      // Check event.code directly so it works on any keyboard layout (Cyrillic, Latin, etc.)
+      if (e.code === 'KeyH' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        handleShowAllCards();
+      } else if (e.code === 'KeyF' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        handleFocusOnCard();
+      }
+    };
+
+    const handleKeyUp = (e: KeyboardEvent) => {
+      if (!e.metaKey && !e.ctrlKey) {
+        setIsModifierHeld(false);
+      }
+    };
+
+    window.addEventListener('keydown', handleCaptureKeyDown, true);
+    window.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('keyup', handleKeyUp);
+    window.addEventListener('checklist-item-deleted', handleChecklistItemDeleted);
+    return () => {
+      window.removeEventListener('keydown', handleCaptureKeyDown, true);
+      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('keyup', handleKeyUp);
+      window.removeEventListener('checklist-item-deleted', handleChecklistItemDeleted);
+    };
+  }, [handleShowAllCards, handleFocusOnCard, handleUndo, handleRedo]);
+
+  const zoomIn = () => {
+    setTransform((prev) => {
+      const newScale = Math.min(prev.scale * 1.25, 2.5);
+      const cx = window.innerWidth / 2;
+      const cy = window.innerHeight / 2;
+      return {
+        x: cx - (cx - prev.x) * (newScale / prev.scale),
+        y: cy - (cy - prev.y) * (newScale / prev.scale),
+        scale: newScale,
+      };
+    });
+  };
+
+  const zoomOut = () => {
+    setTransform((prev) => {
+      const newScale = Math.max(prev.scale / 1.25, 0.2);
+      const cx = window.innerWidth / 2;
+      const cy = window.innerHeight / 2;
+      return {
+        x: cx - (cx - prev.x) * (newScale / prev.scale),
+        y: cy - (cy - prev.y) * (newScale / prev.scale),
+        scale: newScale,
+      };
+    });
+  };
+
+  const resetView = () => {
+    handleShowAllCards();
+  };
+
+  // Background dot grid
+  const dotSize = 1;
+  const gridSpacing = 28 * transform.scale;
+  const bgOffsetX = ((transform.x % gridSpacing) + gridSpacing) % gridSpacing;
+  const bgOffsetY = ((transform.y % gridSpacing) + gridSpacing) % gridSpacing;
+
+  // Batch media files creation from drag & drop or paste on canvas
+  const handleBatchCreateMediaFiles = async (
+    files: File[],
+    canvasX: number,
+    canvasY: number,
+    stickerId: string | null,
+    onSuccess?: (createdCount: number) => void
+  ) => {
+    if (!currentRoomId || files.length === 0) return;
+
+    // First card centered at drop point (card dimensions 240x160)
+    const startX = Math.round(canvasX - 120);
+    const startY = Math.round(canvasY - 80);
+
+    const MAX_FILE_SIZE = 50 * 1024 * 1024;
+    const validFiles: File[] = [];
+    const oversizedFiles: string[] = [];
+
+    for (const f of files) {
+      if (f.size <= MAX_FILE_SIZE) {
+        validFiles.push(f);
+      } else {
+        oversizedFiles.push(f.name);
+      }
+    }
+
+    if (oversizedFiles.length > 0) {
+      showToast(t('toasts.uploadOversizedError', { files: oversizedFiles.join(', ') }));
+    }
+
+    if (validFiles.length === 0) return;
+
+    // Immediately show semi-transparent placeholders with upload progress
+    const placeholders = validFiles.map((file, idx) => {
+      const isImg = file.type.startsWith('image/');
+      let previewUrl: string | undefined;
+      if (isImg) {
+        try {
+          previewUrl = URL.createObjectURL(file);
+        } catch {}
+      }
+      return {
+        id: `ph_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
+        name: file.name.replace(/\.[^/.]+$/, ''),
+        posX: startX + idx * 264,
+        posY: startY,
+        width: 240,
+        height: 160,
+        progress: 10,
+        previewUrl,
+      };
+    });
+
+    setUploadPlaceholders((prev) => [...prev, ...placeholders]);
+
+    const uploadResults: Array<{
+      file: File;
+      placeholderId: string;
+      data?: RawMediaUploadResult;
+      error?: string;
+    }> = [];
+
+    // Parallel upload of files in storage
+    await Promise.all(
+      validFiles.map(async (file, idx) => {
+        const phId = placeholders[idx].id;
+        try {
+          setUploadPlaceholders((prev) =>
+            prev.map((p) => (p.id === phId ? { ...p, progress: 30 } : p))
+          );
+
+          const res = await uploadRawMedia(file, (percent) => {
+            setUploadPlaceholders((prev) =>
+              prev.map((p) => (p.id === phId ? { ...p, progress: percent } : p))
+            );
+          });
+
+          setUploadPlaceholders((prev) =>
+            prev.map((p) => (p.id === phId ? { ...p, progress: 95 } : p))
+          );
+
+          uploadResults.push({ file, placeholderId: phId, data: res });
+        } catch (err: any) {
+          console.error(`Failed to upload ${file.name}:`, err);
+          uploadResults.push({ file, placeholderId: phId, error: err.message || 'Upload error' });
+        }
+      })
+    );
+
+    const successful = uploadResults.filter((r) => r.data && !r.error);
+    const failed = uploadResults.filter((r) => r.error || !r.data);
+
+    if (failed.length > 0) {
+      const failedNames = failed.map((f) => f.file.name).join(', ');
+      showToast(t('toasts.uploadFailedFiles', { files: failedNames }));
+    }
+
+    if (successful.length === 0) {
+      placeholders.forEach((p) => {
+        if (p.previewUrl) URL.revokeObjectURL(p.previewUrl);
+      });
+      setUploadPlaceholders((prev) =>
+        prev.filter((p) => !placeholders.some((ph) => ph.id === p.id))
+      );
+      return;
+    }
+
+    try {
+      const filesPayload = successful.map((s) => ({
+        url: s.data!.url,
+        storage_path: s.data!.storage_path,
+        content_type: s.data!.content_type,
+        name: s.data!.name,
+        description: s.data?.description || null,
+      }));
+
+      const supabase = getSupabase();
+      if (!supabase) {
+        throw new Error('Supabase client not available');
+      }
+
+      let currentUserId = userId;
+      if (!currentUserId) {
+        try {
+          const { data: sessData } = await supabase.auth.getSession();
+          currentUserId = sessData?.session?.user?.id;
+        } catch {}
+      }
+
+      const { data: createData, error: createErr } = await supabase.rpc('create_media_cards', {
+        target_room_id: currentRoomId,
+        requesting_user_id: currentUserId,
+        files: filesPayload,
+        p_x: startX,
+        p_y: startY,
+        p_sticker_id: stickerId || null,
+      });
+
+      if (createErr) {
+        throw createErr;
+      }
+
+      const resObj = (createData || {}) as { card_ids?: string[]; attachment_ids?: string[] };
+      const createdAttachmentIds = resObj.attachment_ids || [];
+
+      // Replace placeholders with real cards: camera does NOT move
+      await reloadCurrentRoomCards();
+      checkActionLogState();
+
+      if (onSuccess) {
+        onSuccess(successful.length);
+      }
+
+      // Trigger Gemini description/transcription for each attachment in background
+      if (Array.isArray(createdAttachmentIds) && createdAttachmentIds.length > 0) {
+        createdAttachmentIds.forEach((attId, idx) => {
+          const item = successful[idx];
+          triggerAttachmentProcess(attId, {
+            fileBase64: item?.data?.fileBase64,
+            contentType: item?.data?.content_type,
+            roomId: currentRoomId,
+            userId: currentUserId,
+          }).catch((err) => {
+            console.warn(`triggerAttachmentProcess failed for attachment ${attId}:`, err);
+          });
+        });
+      }
+    } catch (err: any) {
+      console.error('Failed to create media cards:', err);
+      showToast(t('toasts.createCardsError', { message: err.message || t('common.unknownError', { defaultValue: 'unknown error' }) }));
+    } finally {
+      placeholders.forEach((p) => {
+        if (p.previewUrl) URL.revokeObjectURL(p.previewUrl);
+      });
+      setUploadPlaceholders((prev) =>
+        prev.filter((p) => !placeholders.some((ph) => ph.id === p.id))
+      );
+    }
+  };
+
+  const handleCanvasDragOver = (e: React.DragEvent) => {
+    if (!e.dataTransfer.types.includes('Files')) return;
+
+    // If dragging directly over an existing card, hide ghost and let card handle drop
+    const targetEl = e.target as HTMLElement | null;
+    if (targetEl?.closest?.('[data-card-item], [id^="card-"]')) {
+      if (canvasFileDragOver) setCanvasFileDragOver(null);
+      if (highlightedStickerId) setHighlightedStickerId(null);
+      return;
+    }
+
+    if (!canEditRoom) {
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'none';
+      if (canvasFileDragOver) setCanvasFileDragOver(null);
+      if (highlightedStickerId) setHighlightedStickerId(null);
+      return;
+    }
+
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+
+    const clientX = e.clientX;
+    const clientY = e.clientY;
+    const canvasX = Math.round((clientX - transform.x) / transform.scale);
+    const canvasY = Math.round((clientY - transform.y) / transform.scale);
+
+    let count = 1;
+    if (e.dataTransfer.items && e.dataTransfer.items.length > 0) {
+      const itemsList = Array.from(e.dataTransfer.items).filter((it) => it.kind === 'file');
+      count = itemsList.length || e.dataTransfer.items.length || 1;
+    } else if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+      count = e.dataTransfer.files.length;
+    }
+
+    const targetStickerId = findStickerAtCanvasCoords(canvasX, canvasY);
+    setHighlightedStickerId(targetStickerId);
+
+    setCanvasFileDragOver({
+      clientX,
+      clientY,
+      fileCount: count,
+    });
+  };
+
+  const handleCanvasDragLeave = (e: React.DragEvent) => {
+    if (
+      !e.currentTarget.contains(e.relatedTarget as Node) ||
+      (e.clientX === 0 && e.clientY === 0)
+    ) {
+      setCanvasFileDragOver(null);
+      setHighlightedStickerId(null);
+    }
+  };
+
+  const handleCanvasDrop = async (e: React.DragEvent) => {
+    setCanvasFileDragOver(null);
+    setHighlightedStickerId(null);
+
+    if (!e.dataTransfer.types.includes('Files')) return;
+    e.preventDefault();
+
+    if (!canEditRoom) {
+      return;
+    }
+
+    const droppedFiles = Array.from(e.dataTransfer.files || []);
+    if (droppedFiles.length === 0) return;
+
+    const clientX = e.clientX;
+    const clientY = e.clientY;
+    const canvasX = Math.round((clientX - transform.x) / transform.scale);
+    const canvasY = Math.round((clientY - transform.y) / transform.scale);
+
+    const targetStickerId = findStickerAtCanvasCoords(canvasX, canvasY);
+
+    await handleBatchCreateMediaFiles(droppedFiles, canvasX, canvasY, targetStickerId);
+  };
+
+  // Global capture listeners to guarantee ghost preview is dismissed on any drop, dragend, or when hovering cards
+  useEffect(() => {
+    const handleGlobalDropOrEnd = () => {
+      setCanvasFileDragOver(null);
+      setHighlightedStickerId(null);
+    };
+
+    const handleGlobalDragOverCapture = (e: DragEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest?.('[data-card-item], [id^="card-"]')) {
+        setCanvasFileDragOver(null);
+      }
+    };
+
+    window.addEventListener('drop', handleGlobalDropOrEnd, true);
+    window.addEventListener('dragend', handleGlobalDropOrEnd, true);
+    window.addEventListener('dragover', handleGlobalDragOverCapture, true);
+
+    return () => {
+      window.removeEventListener('drop', handleGlobalDropOrEnd, true);
+      window.removeEventListener('dragend', handleGlobalDropOrEnd, true);
+      window.removeEventListener('dragover', handleGlobalDragOverCapture, true);
+    };
+  }, []);
+
+  // Track last pointer position over window/canvas for paste placement
+  const lastPointerPosRef = useRef<{ clientX: number; clientY: number } | null>(null);
+
+  useEffect(() => {
+    const handlePointerMove = (e: PointerEvent) => {
+      lastPointerPosRef.current = { clientX: e.clientX, clientY: e.clientY };
+    };
+    window.addEventListener('pointermove', handlePointerMove, { passive: true });
+    return () => {
+      window.removeEventListener('pointermove', handlePointerMove);
+    };
+  }, []);
+
+  // Localized count for pasted files
+  const formatPastedFilesCount = useCallback((count: number): string => {
+    return t('toasts.insertedFilesCount', { count });
+  }, [t]);
+
+  // Global paste handler: files & Google Sheets links
+  useEffect(() => {
+    const handleGlobalPaste = async (e: ClipboardEvent) => {
+      // 1. Viewer cannot edit room
+      if (!canEditRoom) return;
+
+      // 2. Ignore if focus is in an input, textarea, or contenteditable editor
+      const targetEl = e.target as HTMLElement | null;
+      const activeEl = document.activeElement as HTMLElement | null;
+      const isInput = (el: HTMLElement | null) => {
+        if (!el) return false;
+        const tag = el.tagName?.toUpperCase();
+        return (
+          tag === 'INPUT' ||
+          tag === 'TEXTAREA' ||
+          tag === 'SELECT' ||
+          el.isContentEditable ||
+          Boolean(el.closest('input, textarea, select, [contenteditable="true"]'))
+        );
+      };
+
+      if (isInput(targetEl) || isInput(activeEl)) {
+        return; // Let standard browser text editing happen
+      }
+
+      const clipboardData = e.clipboardData;
+      if (!clipboardData) return;
+
+      // 3. What is pasted: files first, otherwise text
+      const files: File[] = [];
+      if (clipboardData.files && clipboardData.files.length > 0) {
+        for (let i = 0; i < clipboardData.files.length; i++) {
+          const f = clipboardData.files.item(i);
+          if (f) files.push(f);
+        }
+      } else if (clipboardData.items && clipboardData.items.length > 0) {
+        for (let i = 0; i < clipboardData.items.length; i++) {
+          const item = clipboardData.items[i];
+          if (item.kind === 'file') {
+            const f = item.getAsFile();
+            if (f) files.push(f);
+          }
+        }
+      }
+
+      let isGoogleTable = false;
+      let pastedText = '';
+
+      if (files.length === 0) {
+        pastedText = (clipboardData.getData('text/plain') || clipboardData.getData('text') || '').trim();
+        if (!pastedText) return; // Nothing to paste
+
+        if (
+          /^https?:\/\/docs\.google\.com\/spreadsheets\/d\/[a-zA-Z0-9_-]+/i.test(pastedText) ||
+          /^https?:\/\/docs\.google\.com\/spreadsheets\/d\/e\/[a-zA-Z0-9_-]+/i.test(pastedText)
+        ) {
+          isGoogleTable = true;
+        } else {
+          // Convert text into a .txt file (name: first 5 words or 'Текст', type: text/plain)
+          const words = pastedText.split(/\s+/).filter(Boolean);
+          let rawName = words.slice(0, 5).join(' ');
+          rawName = rawName.replace(/[/\\?%*:|"<>]/g, ' ').replace(/\s+/g, ' ').trim();
+          if (!rawName) rawName = t('common.text', { defaultValue: 'Text' });
+          if (rawName.length > 60) rawName = rawName.slice(0, 60).trim();
+          const fileName = `${rawName}.txt`;
+          const textFile = new File([pastedText], fileName, { type: 'text/plain' });
+          files.push(textFile);
+        }
+      }
+
+      // Prevent browser default paste handling
+      e.preventDefault();
+
+      // 4. Determine destination:
+      // Exactly one normal card selected? (not sticker, not pin)
+      const currentSelectedIds = Array.from(selectedCardIdsRef.current);
+      let singleTargetCard: Card | null = null;
+      if (currentSelectedIds.length === 1) {
+        const cId = currentSelectedIds[0];
+        const isPin = sharedPinsRef.current.some((p) => p.id === cId || p.room_access_id === cId);
+        if (!isPin) {
+          const c = cardsRef.current.find((card) => card.id === cId);
+          if (c && c.type !== 'sticker' && !c.deleted_at) {
+            singleTargetCard = c;
+          }
+        }
+      } else if (currentSelectedIds.length === 0 && selectedCardId) {
+        const isPin = sharedPinsRef.current.some((p) => p.id === selectedCardId || p.room_access_id === selectedCardId);
+        if (!isPin) {
+          const c = cardsRef.current.find((card) => card.id === selectedCardId);
+          if (c && c.type !== 'sticker' && !c.deleted_at) {
+            singleTargetCard = c;
+          }
+        }
+      }
+
+      // Destination A: Exactly one normal card is selected
+      if (singleTargetCard) {
+        if (isGoogleTable) {
+          try {
+            const supabase = getSupabase();
+            const session = (await supabase?.auth.getSession())?.data.session;
+            const res = await fetch('/api/tables/google', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${session?.access_token || ''}`,
+              },
+              body: JSON.stringify({
+                url: pastedText,
+                card_id: singleTargetCard.id,
+              }),
+            });
+            if (!res.ok) {
+              const data = await res.json().catch(() => ({}));
+              showToast(data.error ? translateDbError(data.error) : t('toasts.tableAttachError'));
+              return;
+            }
+            await reloadCurrentRoomCards();
+            checkActionLogState();
+            showToast(t('toasts.insertedIntoTarget', { title: singleTargetCard.title || t('card.card', { defaultValue: 'card' }) }), handleUndo);
+          } catch (err: any) {
+            showToast(t('toasts.tableAttachError') + ': ' + (err.message || ''));
+          }
+          return;
+        }
+
+        // Attach files sequentially to singleTargetCard (images NOT cropped)
+        const MAX_FILE_SIZE = 50 * 1024 * 1024;
+        const validFiles = files.filter((f) => f.size <= MAX_FILE_SIZE);
+        const oversized = files.filter((f) => f.size > MAX_FILE_SIZE);
+        if (oversized.length > 0) {
+          showToast(t('toasts.uploadOversizedError', { files: oversized.map((f) => f.name).join(', ') }));
+        }
+        if (validFiles.length === 0) return;
+
+        try {
+          for (const f of validFiles) {
+            await uploadCardAttachment(singleTargetCard.id, f, f.name, null);
+          }
+          await reloadCurrentRoomCards();
+          checkActionLogState();
+          showToast(t('toasts.insertedIntoTarget', { title: singleTargetCard.title || t('card.card', { defaultValue: 'card' }) }), handleUndo);
+        } catch (err: any) {
+          console.error('Failed to attach files to card:', err);
+          showToast(t('toasts.tableAttachError') + ': ' + (err.message || ''));
+        }
+        return;
+      }
+
+      // Destination B: Nothing or multiple items selected -> new cards on canvas at cursor / center
+      let clientX = lastPointerPosRef.current ? lastPointerPosRef.current.clientX : window.innerWidth / 2;
+      let clientY = lastPointerPosRef.current ? lastPointerPosRef.current.clientY : window.innerHeight / 2;
+      if (clientX < 0 || clientX > window.innerWidth || clientY < 0 || clientY > window.innerHeight) {
+        clientX = window.innerWidth / 2;
+        clientY = window.innerHeight / 2;
+      }
+      const canvasX = Math.round((clientX - transformRef.current.x) / transformRef.current.scale);
+      const canvasY = Math.round((clientY - transformRef.current.y) / transformRef.current.scale);
+      const targetStickerId = findStickerAtCanvasCoords(canvasX, canvasY);
+
+      if (isGoogleTable) {
+        try {
+          const supabase = getSupabase();
+          const session = (await supabase?.auth.getSession())?.data.session;
+          const res = await fetch('/api/tables/google', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${session?.access_token || ''}`,
+            },
+            body: JSON.stringify({
+              url: pastedText,
+              room_id: currentRoomId,
+              pos_x: Math.round(canvasX - 120),
+              pos_y: Math.round(canvasY - 80),
+              sticker_id: targetStickerId || undefined,
+            }),
+          });
+          if (!res.ok) {
+            const data = await res.json().catch(() => ({}));
+            showToast(data.error ? translateDbError(data.error) : t('toasts.tableCreateError'));
+            return;
+          }
+          await reloadCurrentRoomCards();
+          checkActionLogState();
+          showToast(formatPastedFilesCount(1), handleUndo);
+        } catch (err: any) {
+          showToast(t('toasts.tableCreateError') + ': ' + (err.message || ''));
+        }
+        return;
+      }
+
+      // Batch create media files on canvas with placeholders and upload progress
+      await handleBatchCreateMediaFiles(files, canvasX, canvasY, targetStickerId, (createdCount) => {
+        showToast(formatPastedFilesCount(createdCount), handleUndo);
+      });
+    };
+
+    window.addEventListener('paste', handleGlobalPaste);
+    return () => {
+      window.removeEventListener('paste', handleGlobalPaste);
+    };
+  }, [
+    canEditRoom,
+    currentRoomId,
+    selectedCardId,
+    findStickerAtCanvasCoords,
+    handleBatchCreateMediaFiles,
+    formatPastedFilesCount,
+    handleUndo,
+    showToast,
+    reloadCurrentRoomCards,
+    checkActionLogState,
+  ]);
+
+  // Stable callbacks for CardItem and StickerItem to ensure React.memo effectiveness
+  const handleUpdateCardLabel = useCallback((cardId: string, labelId: string | null) => {
+    const c = cardsRef.current.find((item) => item.id === cardId);
+    handleUpdateCardFields(cardId, { label_id: labelId }, { label_id: c?.label_id ?? null });
+  }, [handleUpdateCardFields]);
+
+  const handleUpdateSharedPinLabel = useCallback((cardId: string, labelId: string | null) => {
+    const pin = sharedPinsRef.current.find((p) => p.id === cardId);
+    const targetId = pin?.source_card_id || cardId;
+    handleUpdateCardFields(targetId, { label_id: labelId }, { label_id: pin?.label_id ?? null });
+  }, [handleUpdateCardFields]);
+
+  const handlePreviewMedia = useCallback((att: CardAttachment) => {
+    setPreviewAttachment(att);
+  }, []);
+
+  const handleClearCapturedSnapshotBlob = useCallback(() => {
+    setCapturedSnapshotBlob(null);
+  }, []);
+
+  const handleSelectSharedPin = useCallback((id: string) => {
+    setSelectedCardId(id);
+    setSelectedCardIds(new Set([id]));
+  }, []);
+
+  const handleSharedPinContentChange = useCallback((cardId: string, title?: string, body?: string, beforeContent?: any) => {
+    const pin = sharedPinsRef.current.find((p) => p.id === cardId);
+    const targetId = pin?.source_card_id || cardId;
+    handleContentChange(targetId, title, body, beforeContent);
+  }, [handleContentChange]);
+
+  const handleSharedPinUpdateCardFields = useCallback((cardId: string, fields: Partial<Card>, beforeFields?: Partial<Card>) => {
+    handleUpdateCardFields(cardId, fields, beforeFields);
+  }, [handleUpdateCardFields]);
+
+  const handleDeleteSharedPin = useCallback((id: string) => {
+    const pin = sharedPinsRef.current.find((p) => p.id === id);
+    handleUnlinkSharedPin(id, pin?.title || t('common.untitled', { defaultValue: 'Untitled' }));
+  }, [handleUnlinkSharedPin]);
+
+  const handleOpenSharedPinRoom = useCallback((card: Card | SharedPinCard, domRect?: DOMRect | null) => {
+    handleOpenSharedRoom(card as SharedPinCard, domRect || undefined);
+  }, [handleOpenSharedRoom]);
+
+  // Viewport culling when room has more than 60 cards:
+  // Renders cards/stickers intersecting viewport expanded by 1 screen in each direction.
+  // Always renders selected, dragging, and actively editing cards.
+  const totalItemsCount = cards.length + sharedPins.length;
+
+  const isCardInExpandedViewport = useCallback((item: Card | SharedPinCard) => {
+    const viewportW = typeof window !== 'undefined' ? window.innerWidth : 1920;
+    const viewportH = typeof window !== 'undefined' ? window.innerHeight : 1080;
+    const curScale = transform.scale;
+    const curX = transform.x;
+    const curY = transform.y;
+
+    const viewMinX = (-viewportW - curX) / curScale;
+    const viewMaxX = (2 * viewportW - curX) / curScale;
+    const viewMinY = (-viewportH - curY) / curScale;
+    const viewMaxY = (2 * viewportH - curY) / curScale;
+
+    const w = item.width || 240;
+    const h = item.height || 160;
+    const right = item.pos_x + w;
+    const bottom = item.pos_y + h;
+
+    return item.pos_x <= viewMaxX && right >= viewMinX && item.pos_y <= viewMaxY && bottom >= viewMinY;
+  }, [transform.x, transform.y, transform.scale]);
+
+  const shouldRenderNormalCard = useCallback((c: Card) => {
+    if (totalItemsCount <= 60) return true;
+    if (selectedCardIds.has(c.id) || selectedCardId === c.id) return true;
+    if (draggingCardIds.has(c.id)) return true;
+    if (c.id === newlyCreatedCardId || c.id === snapshotTargetCardId) return true;
+    return isCardInExpandedViewport(c);
+  }, [totalItemsCount, selectedCardIds, selectedCardId, draggingCardIds, newlyCreatedCardId, snapshotTargetCardId, isCardInExpandedViewport]);
+
+  const shouldRenderSharedPin = useCallback((pin: SharedPinCard) => {
+    if (totalItemsCount <= 60) return true;
+    if (selectedCardIds.has(pin.id) || selectedCardId === pin.id) return true;
+    if (draggingCardIds.has(pin.id)) return true;
+    if (pin.isNewlyPlaced || pin.pos_x === null || pin.pos_y === null) return true;
+    return isCardInExpandedViewport(pin);
+  }, [totalItemsCount, selectedCardIds, selectedCardId, draggingCardIds, isCardInExpandedViewport]);
+
+  const shouldRenderSticker = useCallback((s: Card) => {
+    if (totalItemsCount <= 60) return true;
+    if (selectedCardIds.has(s.id) || selectedCardId === s.id) return true;
+    if (draggingCardIds.has(s.id)) return true;
+    if (s.id === highlightedStickerId) return true;
+    return isCardInExpandedViewport(s);
+  }, [totalItemsCount, selectedCardIds, selectedCardId, draggingCardIds, highlightedStickerId, isCardInExpandedViewport]);
+
+  const currentRoomTitle = breadcrumbs[breadcrumbs.length - 1]?.title || t('common.canvas', { defaultValue: 'Canvas' });
+
+  return (
+    <div
+      ref={containerRef}
+      id="canvas-container"
+      onPointerDown={handlePointerDown}
+      onDoubleClick={handleCanvasDoubleClick}
+      onTouchStart={handleTouchStart}
+      onTouchMove={handleTouchMove}
+      onTouchEnd={handleTouchEnd}
+      onDragOver={handleCanvasDragOver}
+      onDragLeave={handleCanvasDragLeave}
+      onDrop={handleCanvasDrop}
+      data-canvas-bg="true"
+      style={{
+        backgroundImage: `radial-gradient(circle, #dfdfdc ${dotSize}px, transparent ${dotSize}px)`,
+        backgroundSize: `${gridSpacing}px ${gridSpacing}px`,
+        backgroundPosition: `${bgOffsetX}px ${bgOffsetY}px`,
+      }}
+      className={`relative w-screen h-screen overflow-hidden bg-[#fbfbf9] select-none touch-none ${
+        activeTool === 'sticker'
+          ? 'cursor-crosshair'
+          : isModifierHeld
+          ? 'cursor-crosshair'
+          : isPanning
+          ? 'cursor-grabbing'
+          : 'cursor-default'
+      }`}
+    >
+      {/* Box Selection Overlay */}
+      {selectionBox && (
+        <div
+          className="fixed pointer-events-none z-50 border border-blue-500 bg-blue-500/15"
+          style={{
+            left: `${Math.min(selectionBox.startX, selectionBox.currentX)}px`,
+            top: `${Math.min(selectionBox.startY, selectionBox.currentY)}px`,
+            width: `${Math.abs(selectionBox.currentX - selectionBox.startX)}px`,
+            height: `${Math.abs(selectionBox.currentY - selectionBox.startY)}px`,
+          }}
+        />
+      )}
+
+      {/* Sticker Draw Box Overlay */}
+      {stickerDrawBox && (
+        <div
+          className="fixed pointer-events-none z-50 border-2 border-dashed border-indigo-500 bg-indigo-500/10 rounded-2xl"
+          style={{
+            left: `${Math.min(stickerDrawBox.startX, stickerDrawBox.currentX)}px`,
+            top: `${Math.min(stickerDrawBox.startY, stickerDrawBox.currentY)}px`,
+            width: `${Math.abs(stickerDrawBox.currentX - stickerDrawBox.startX)}px`,
+            height: `${Math.abs(stickerDrawBox.currentY - stickerDrawBox.startY)}px`,
+          }}
+        />
+      )}
+
+      {/* Dragover Ghost Rectangle under cursor with file count */}
+      {canvasFileDragOver && (
+        <div
+          className="fixed pointer-events-none z-50 rounded-2xl border-2 border-dashed border-indigo-500/80 bg-white/70 shadow-xl backdrop-blur-xs flex flex-col items-center justify-center transition-none"
+          style={{
+            left: `${canvasFileDragOver.clientX - 120 * transform.scale}px`,
+            top: `${canvasFileDragOver.clientY - 80 * transform.scale}px`,
+            width: `${240 * transform.scale}px`,
+            height: `${160 * transform.scale}px`,
+          }}
+        >
+          <div className="flex items-center gap-1.5 px-3 py-1 rounded-full bg-neutral-900/85 text-white text-xs font-semibold shadow-xs">
+            <Upload className="w-3.5 h-3.5" />
+            <span>{canvasFileDragOver.fileCount}</span>
+          </div>
+        </div>
+      )}
+
+      {/* Checklist Item Drag Ghost */}
+      {activeChecklistDrag?.isDragging && (
+        activeChecklistDrag.target?.type === 'forbidden' ? (
+          <div
+            ref={checklistDragGhostRef}
+            className="fixed pointer-events-none z-50 rounded-xl border-2 border-dashed border-rose-500 bg-rose-50/95 text-rose-800 shadow-2xl px-3 py-2 flex items-center gap-2 select-none -translate-x-1/2 -translate-y-1/2"
+            style={{
+              left: 0,
+              top: 0,
+              transform: `translate3d(${activeChecklistDrag.currentX}px, ${activeChecklistDrag.currentY}px, 0)`,
+            }}
+          >
+            <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+            <span className="text-xs font-semibold">{t('canvas.dropForbidden')}</span>
+          </div>
+        ) : activeChecklistDrag.target?.type === 'canvas' ? (
+          <div
+            ref={checklistDragGhostRef}
+            className="fixed pointer-events-none z-50 rounded-2xl border-2 border-dashed border-blue-500/90 bg-white/85 shadow-2xl backdrop-blur-xs flex flex-col justify-between p-3.5 select-none -translate-x-1/2 -translate-y-1/2"
+            style={{
+              left: 0,
+              top: 0,
+              width: `${240 * transformRef.current.scale}px`,
+              height: `${160 * transformRef.current.scale}px`,
+              transform: `translate3d(${activeChecklistDrag.currentX}px, ${activeChecklistDrag.currentY}px, 0)`,
+            }}
+          >
+            <div className="flex items-center gap-2">
+              <div className="w-3.5 h-3.5 rounded border border-neutral-300 bg-white flex items-center justify-center shrink-0">
+                {activeChecklistDrag.item.done && <Check className="w-2.5 h-2.5 stroke-[3] text-emerald-600" />}
+              </div>
+              <span className="text-xs font-semibold text-neutral-800 truncate">
+                {activeChecklistDrag.item.text || t('card.card', { defaultValue: 'Card' })}
+              </span>
+            </div>
+            <div className="flex items-center justify-between text-[11px] text-blue-600 font-medium">
+              <span>{activeChecklistDrag.target.stickerId ? t('canvas.intoSticker') : t('canvas.ontoCanvas')}</span>
+              <span className="text-[10px] text-neutral-400">240×160</span>
+            </div>
+          </div>
+        ) : (
+          <div
+            ref={checklistDragGhostRef}
+            className="fixed pointer-events-none z-50 rounded-lg border border-neutral-300 bg-white/95 shadow-xl px-2.5 py-1.5 flex items-center gap-2 text-xs text-neutral-800 select-none max-w-[260px]"
+            style={{
+              left: 0,
+              top: 0,
+              transform: `translate3d(${activeChecklistDrag.currentX + 12}px, ${activeChecklistDrag.currentY + 12}px, 0)`,
+            }}
+          >
+            <div className="w-3.5 h-3.5 rounded border border-neutral-300 bg-white flex items-center justify-center shrink-0">
+              {activeChecklistDrag.item.done && <Check className="w-2.5 h-2.5 stroke-[3] text-emerald-600" />}
+            </div>
+            <span className="truncate">{activeChecklistDrag.item.text || t('canvas.checklistItem')}</span>
+          </div>
+        )
+      )}
+
+      {/* Card Drag Hover Indicator (Absorb to Checklist) */}
+      {activeCardDragHoverTarget && (
+        (activeCardDragHoverTarget.type === 'checklist_slot' || activeCardDragHoverTarget.type === 'checklist_header') ? (
+          <div
+            className="fixed pointer-events-none z-50 rounded-lg border border-blue-400 bg-blue-50/95 text-blue-950 shadow-xl px-2.5 py-1.5 flex items-center gap-2 text-xs select-none max-w-[260px] animate-in fade-in duration-100"
+            style={{
+              left: `${activeCardDragHoverTarget.clientX + 14}px`,
+              top: `${activeCardDragHoverTarget.clientY + 14}px`,
+            }}
+          >
+            <CheckSquare className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+            <span className="truncate font-medium">
+              {draggingCardIds.size > 1 ? t('canvas.turnIntoItems', { count: draggingCardIds.size }) : t('canvas.turnIntoItem')}
+            </span>
+          </div>
+        ) : null
+      )}
+
+      {/* Active Room Cards Container */}
+      <div
+        ref={cardsContainerRef}
+        data-canvas-bg="true"
+        style={{
+          transform: `translate3d(${transform.x}px, ${transform.y}px, 0) scale(${transform.scale})`,
+          transformOrigin: '0 0',
+          position: 'absolute',
+          top: 0,
+          left: 0,
+          width: '100%',
+          height: '100%',
+          pointerEvents: 'none',
+        }}
+      >
+        <div style={{ pointerEvents: 'auto' }}>
+          {/* 1. Stickers Layer (Always under normal cards; larger area lower) */}
+          {stickerCards
+            .slice()
+            .sort((a, b) => {
+              const areaA = (a.width || 480) * (a.height || 320);
+              const areaB = (b.width || 480) * (b.height || 320);
+              return areaB - areaA;
+            })
+            .filter(shouldRenderSticker)
+            .map((sticker) => {
+              const members = normalCards.filter((c) => c.sticker_id === sticker.id && !c.deleted_at);
+              let minW = 240;
+              let minH = 120;
+              if (members.length > 0) {
+                const maxX = Math.max(...members.map((m) => m.pos_x + (m.width || 240)));
+                const maxY = Math.max(...members.map((m) => m.pos_y + (m.height || 72)));
+                minW = Math.max(240, maxX + 32 - sticker.pos_x);
+                minH = Math.max(120, maxY + 32 - sticker.pos_y);
+              }
+
+              return (
+                <StickerItem
+                  key={sticker.id}
+                  card={sticker}
+                  scaleRef={scaleRef}
+                  isSelected={selectedCardIds.has(sticker.id) || selectedCardId === sticker.id}
+                  isHighlighted={highlightedStickerId === sticker.id}
+                  projectedBounds={sticker.id === highlightedStickerId ? projectedStickerBounds : null}
+                  canEdit={canEditRoom}
+                  onPointerDown={handleCardPointerDown}
+                  onResizeEnd={handleResizeEnd}
+                  onUpdateCardFields={handleUpdateCardFields}
+                  onDelete={handleDeleteCard}
+                  minWidth={minW}
+                  minHeight={minH}
+                  isPositionTransitioning={animatingCardIds.has(sticker.id)}
+                  isChecklistSticker={parentChecklistStickerIds.has(sticker.id)}
+                />
+              );
+            })}
+
+          {/* Skeleton Cards Layer with soft shimmer when room is loading without cache */}
+          {isRoomLoading && cards.length === 0 && sharedPins.length === 0 && (
+            <>
+              {skeletonPositions.map((pos, idx) => (
+                <div
+                  key={`skeleton-${idx}`}
+                  data-drag-ignore="true"
+                  style={{
+                    position: 'absolute',
+                    left: `${pos.x}px`,
+                    top: `${pos.y}px`,
+                    width: `${pos.width}px`,
+                    height: `${pos.height}px`,
+                    pointerEvents: 'none',
+                    zIndex: 10,
+                    animationDelay: `${idx * 160}ms`,
+                  }}
+                  className="rounded-2xl border border-neutral-200/50 bg-white/75 shadow-xs p-3.5 flex flex-col justify-between select-none skeleton-shimmer backdrop-blur-xs"
+                >
+                  <div className="flex flex-col gap-2.5">
+                    <div
+                      className="h-3.5 bg-neutral-200/80 rounded-md"
+                      style={{ width: `${pos.titleWidth}%` }}
+                    />
+                    <div className="flex flex-col gap-1.5 pt-1">
+                      <div className="h-2 bg-neutral-200/50 rounded w-full" />
+                      <div
+                        className="h-2 bg-neutral-200/50 rounded"
+                        style={{ width: `${pos.bodyWidth}%` }}
+                      />
+                    </div>
+                    {pos.hasChecklist && (
+                      <div className="flex items-center gap-2 pt-2 border-t border-neutral-100 mt-1">
+                        <div className="w-3.5 h-3.5 rounded border border-neutral-200 bg-neutral-100/80 shrink-0" />
+                        <div className="h-2 bg-neutral-200/70 rounded w-2/3" />
+                      </div>
+                    )}
+                  </div>
+                  <div className="flex items-center justify-between pt-2 border-t border-neutral-100/60 mt-auto">
+                    <div className="w-12 h-2 bg-neutral-200/50 rounded" />
+                    <div className="w-4 h-4 rounded-full bg-neutral-200/70" />
+                  </div>
+                </div>
+              ))}
+            </>
+          )}
+
+          {/* 2. Normal Cards Layer */}
+          {normalCards.filter(shouldRenderNormalCard).map((card) => (
+            <CardItem
+              key={card.id}
+              card={card}
+              currentRoomId={currentRoomId}
+              scaleRef={scaleRef}
+              profiles={roomMembers}
+              isOfflineDemo={isOfflineDemo}
+              userId={userId}
+              canEdit={canEditRoom}
+              isSelected={selectedCardIds.has(card.id) || selectedCardId === card.id}
+              isMultiSelected={selectedCardIds.size > 1 && selectedCardIds.has(card.id)}
+              isHighlighted={highlightedCardIds.has(card.id)}
+              autoSelectTitle={newlyCreatedCardId === card.id}
+              existingCards={cards}
+              labels={labels}
+              onCreateLabel={handleCreateLabel}
+              onDeleteLabel={handleDeleteLabel}
+              onUpdateLabel={handleUpdateCardLabel}
+              onShowToast={showToast}
+              onUndoAction={handleUndo}
+              onCardPointerDown={handleCardPointerDown}
+              isDragging={draggingCardIds.has(card.id)}
+              onResizeEnd={handleResizeEnd}
+              onContentChange={handleContentChange}
+              onUpdateCardFields={handleUpdateCardFields}
+              onDelete={handleDeleteCard}
+              onOpenRoom={handleOpenRoom}
+              onPreloadRoom={preloadRoom}
+              roomPreview={card.child_room_id ? roomPreviews[card.child_room_id] : null}
+              roomMembers={card.child_room_id ? (roomsMembers[card.child_room_id] || EMPTY_ARRAY) : EMPTY_ARRAY}
+              onPreviewMedia={handlePreviewMedia}
+              onReloadRoom={reloadCurrentRoomCards}
+              onRequestRoomSnapshot={handleRequestRoomSnapshot}
+              capturedSnapshotBlob={capturedSnapshotBlob}
+              onClearCapturedSnapshotBlob={handleClearCapturedSnapshotBlob}
+              isSnapshotMode={isSnapshotMode}
+              snapshotTargetCardId={snapshotTargetCardId}
+              onStartDragChecklistItem={handleStartDragChecklistItem}
+              activeChecklistDrag={activeChecklistDrag}
+              activeCardDragHoverTarget={activeCardDragHoverTarget}
+              isSemiTransparent={confirmingCardDropIds.has(card.id)}
+              isPositionTransitioning={animatingCardIds.has(card.id)}
+            />
+          ))}
+
+          {/* Temporary client-side placeholders with upload progress during batch file drop */}
+          {uploadPlaceholders.map((ph) => (
+            <div
+              key={ph.id}
+              style={{
+                position: 'absolute',
+                left: `${ph.posX}px`,
+                top: `${ph.posY}px`,
+                width: `${ph.width}px`,
+                height: `${ph.height}px`,
+                pointerEvents: 'none',
+                zIndex: 25,
+              }}
+              className="rounded-2xl border border-neutral-300/80 bg-white/80 shadow-md backdrop-blur-xs overflow-hidden flex flex-col justify-between p-3 select-none transition-all duration-150"
+            >
+              {ph.previewUrl ? (
+                <div className="relative w-full flex-1 rounded-xl overflow-hidden bg-neutral-100 flex items-center justify-center mb-2">
+                  <img
+                    src={ph.previewUrl}
+                    alt={ph.name}
+                    className="w-full h-full object-cover opacity-75"
+                  />
+                  <div className="absolute inset-0 bg-black/20 flex items-center justify-center">
+                    <div className="w-5 h-5 border-2 border-white border-t-transparent rounded-full animate-spin" />
+                  </div>
+                </div>
+              ) : (
+                <div className="flex-1 flex flex-col items-center justify-center gap-1.5 mb-2 bg-neutral-50/70 rounded-xl">
+                  <div className="w-7 h-7 rounded-full bg-white shadow-xs flex items-center justify-center text-blue-500">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  </div>
+                  <div className="text-[11px] font-medium text-neutral-600 truncate max-w-[200px] px-2">
+                    {ph.name}
+                  </div>
+                </div>
+              )}
+              <div className="w-full space-y-1">
+                <div className="flex items-center justify-between text-[10px] text-neutral-500 font-medium">
+                  <span className="truncate max-w-[150px]">{ph.name}</span>
+                  <span>{Math.round(ph.progress)}%</span>
+                </div>
+                <div className="w-full h-1 bg-neutral-200/90 rounded-full overflow-hidden">
+                  <div
+                    className="h-full bg-blue-500 rounded-full transition-all duration-200 ease-out"
+                    style={{ width: `${Math.max(5, Math.min(100, ph.progress))}%` }}
+                  />
+                </div>
+              </div>
+            </div>
+          ))}
+
+          {sharedPins.filter(shouldRenderSharedPin).map((pin) => {
+            const targetRoom = pin.target_room_id || pin.child_room_id;
+            const pinMembers = targetRoom
+              ? (roomsMembers[targetRoom] || EMPTY_ARRAY)
+              : EMPTY_ARRAY;
+            return (
+              <CardItem
+                key={`shared-${pin.id}`}
+                card={pin}
+                currentRoomId={userRootRoomId || currentRoomId}
+                scaleRef={scaleRef}
+                variant="shared"
+                userId={userId}
+                canEdit={canEditRoom}
+                profiles={roomMembers}
+                roomMembers={pinMembers}
+                labels={labels}
+                existingCards={cards}
+                onCreateLabel={handleCreateLabel}
+                onDeleteLabel={handleDeleteLabel}
+                onUpdateLabel={handleUpdateSharedPinLabel}
+                onShowToast={showToast}
+                onUndoAction={handleUndo}
+                isSelected={selectedCardIds.has(pin.id) || selectedCardId === pin.id}
+                isMultiSelected={selectedCardIds.size > 1 && selectedCardIds.has(pin.id)}
+                isDragging={draggingCardIds.has(pin.id)}
+                onCardPointerDown={handleCardPointerDown}
+                onSelect={handleSelectSharedPin}
+                onMoveEnd={handleSharedPinMoveEnd}
+                onResizeEnd={handleSharedPinResizeEnd}
+                onContentChange={handleSharedPinContentChange}
+                onUpdateCardFields={handleSharedPinUpdateCardFields}
+                onDelete={handleDeleteSharedPin}
+                onUnlink={handleUnlinkSharedPin}
+                onOpenRoom={handleOpenSharedPinRoom}
+                onPreloadRoom={preloadRoom}
+                onPreviewMedia={handlePreviewMedia}
+              />
+            );
+          })}
+
+          {/* Floating Selection Menu: 1 normal card (Duplicate & Delete only) or 2+ cards, or single shared pin on personal root */}
+          {!isSnapshotMode &&
+            canEditRoom &&
+            (() => {
+              const selectedPins = sharedPins.filter(
+                (p) =>
+                  selectedCardIds.has(p.id) ||
+                  p.id === selectedCardId ||
+                  (p.room_access_id && selectedCardIds.has(p.room_access_id)) ||
+                  p.room_access_id === selectedCardId
+              );
+              const isStickerSelected = cards.some(
+                (c) => (selectedCardIds.has(c.id) || c.id === selectedCardId) && c.type === 'sticker'
+              );
+              const selectedNormalCards = cards.filter(
+                (c) => (selectedCardIds.has(c.id) || c.id === selectedCardId) && c.type !== 'sticker'
+              );
+
+              // Exactly one shared pin on personal root: show leave room menu
+              if (isPersonalRoot && selectedPins.length === 1 && selectedNormalCards.length === 0 && !isStickerSelected) {
+                const singlePin = selectedPins[0];
+                return (
+                  <FloatingSelectionMenu
+                    selectedCards={[singlePin]}
+                    transform={transform}
+                    labels={labels}
+                    profiles={roomMembers}
+                    userId={userId}
+                    isSingleSharedPin={true}
+                    onLeaveRoom={() => handleLeaveSharedRoom(singlePin)}
+                    onSelectLabel={() => {}}
+                    onGroupIntoRoom={() => {}}
+                    onAlignLeft={() => {}}
+                    onAlignTop={() => {}}
+                    onAlignToGrid={() => {}}
+                    onDuplicate={() => {}}
+                    onDeleteSelected={() => {}}
+                  />
+                );
+              }
+
+              if (selectedNormalCards.length === 0) return null;
+              if (selectedNormalCards.length === 1 && (selectedPins.length > 0 || isStickerSelected)) return null;
+
+              return (
+                <FloatingSelectionMenu
+                  selectedCards={selectedNormalCards}
+                  transform={transform}
+                  labels={labels}
+                  profiles={roomMembers}
+                  userId={userId}
+                  onSelectLabel={handleBulkSetLabel}
+                  onCreateLabel={handleCreateLabel}
+                  onDeleteLabel={handleDeleteLabel}
+                  onGroupIntoRoom={handleBulkGroupIntoRoom}
+                  onMergeCards={handleMergeCards}
+                  onAlignLeft={handleBulkAlignLeft}
+                  onAlignTop={handleBulkAlignTop}
+                  onAlignToGrid={handleBulkAlignGrid}
+                  onDuplicate={handleBulkDuplicate}
+                  onDeleteSelected={handleBulkDelete}
+                  onUpdateStatus={handleBulkUpdateStatus}
+                  onUpdateAssignee={handleBulkUpdateAssignee}
+                  onUpdateDates={handleBulkUpdateDates}
+                  onCreateSticker={() => {
+                    const normalIds = selectedNormalCards.map((c) => c.id);
+                    if (normalIds.length > 0) {
+                      handleCreateSticker({ cardIds: normalIds });
+                    }
+                  }}
+                  onDeleteSticker={(stkId) => {
+                    handleDeleteCard(stkId);
+                    setSelectedCardIds(new Set());
+                    setSelectedCardId(null);
+                  }}
+                />
+              );
+            })()}
+        </div>
+      </div>
+
+      {/* Room Snapshot Viewfinder Mode */}
+      {isSnapshotMode && (
+        <div
+          data-snapshot-ignore="true"
+          className="fixed inset-0 z-40 pointer-events-none flex items-center justify-center select-none"
+        >
+          {/* Frame container with fixed sketch aspect ratio and backdrop darkening */}
+          <div
+            ref={snapshotFrameRef}
+            className="relative rounded-2xl shadow-[0_0_0_9999px_rgba(0,0,0,0.4)] border-2 border-white/90 ring-1 ring-black/20"
+            style={{
+              width: 'min(82vw, 1100px)',
+              aspectRatio: `${SKETCH_ASPECT_RATIO}`,
+              maxHeight: 'min(78vh, 687px)',
+            }}
+          >
+            {/* Corner badge */}
+            <div className="absolute top-3 left-3 px-2.5 py-1 rounded-md bg-black/60 backdrop-blur-sm text-white text-[11px] font-medium tracking-wide flex items-center gap-1.5">
+              <Camera className="w-3.5 h-3.5" />
+              <span>{t('canvas.roomSnapshotArea')}</span>
+            </div>
+          </div>
+
+          {/* Floating bottom action bar */}
+          <div
+            data-snapshot-ignore="true"
+            className="fixed bottom-8 left-1/2 -translate-x-1/2 pointer-events-auto flex items-center gap-3 bg-white/95 backdrop-blur-md px-5 py-2.5 rounded-2xl shadow-[0_12px_40px_rgba(0,0,0,0.25)] border border-neutral-200/90 z-50 animate-in fade-in slide-in-from-bottom-3 duration-200"
+          >
+            <button
+              type="button"
+              id="snapshot-cancel-btn"
+              onClick={handleCancelRoomSnapshot}
+              disabled={isCapturingSnapshot}
+              className="flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-neutral-700 hover:text-neutral-950 hover:bg-neutral-100 rounded-xl transition-colors cursor-pointer disabled:opacity-50"
+            >
+              <X className="w-4 h-4" />
+              <span>{t('canvas.cancelEsc')}</span>
+            </button>
+
+            <button
+              type="button"
+              id="snapshot-capture-btn"
+              onClick={handlePerformRoomSnapshot}
+              disabled={isCapturingSnapshot}
+              className="flex items-center gap-2 px-5 py-2 text-xs font-semibold bg-neutral-900 hover:bg-black text-white rounded-xl shadow-sm transition-all cursor-pointer disabled:opacity-50"
+            >
+              {isCapturingSnapshot ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <span>{t('canvas.takingSnapshot')}</span>
+                </>
+              ) : (
+                <>
+                  <Camera className="w-4 h-4" />
+                  <span>{t('canvas.takeSnapshot')}</span>
+                </>
+              )}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Fractal Expansion Transition Overlay: strictly UNDER header (z-20 vs header z-40) */}
+      {!isSnapshotMode && transitionState.active && (
+        <div className="fixed inset-0 pointer-events-none z-20 overflow-hidden">
+          <div
+            ref={transitionOverlayRef}
+            style={{
+              position: 'fixed',
+              borderRadius: '8px',
+              backgroundColor: '#fbfbf9',
+              border: '1px solid #e5e5e5',
+              willChange: 'transform, opacity',
+            }}
+          />
+        </div>
+      )}
+
+      {/* Top Header Bar with Breadcrumbs, SimpleTeam & Navigation Actions */}
+      {!isSnapshotMode && (
+        <div className={`absolute top-4 left-5 right-5 flex items-center justify-between pointer-events-none ${showProfileMenu ? 'z-[60]' : 'z-40'}`}>
+          {/* Left: SimpleTeam, Breadcrumbs & Share */}
+          <div className="flex items-center gap-2.5 bg-white/90 backdrop-blur-xs px-3.5 py-2 rounded-lg border border-neutral-200/80 shadow-[0_1px_3px_rgba(0,0,0,0.02)] pointer-events-auto">
+            <button
+              type="button"
+              onClick={() => {
+                if (breadcrumbs.length > 0) {
+                  handleNavigateBreadcrumb(breadcrumbs[0].roomId);
+                }
+              }}
+              className="text-sm font-medium tracking-tight text-neutral-900 hover:text-neutral-600 transition-colors cursor-pointer whitespace-nowrap"
+            >
+              SimpleTeam
+            </button>
+
+            <span className="w-1 h-1 rounded-full bg-neutral-300 shrink-0" />
+
+            {/* Breadcrumbs Navigation with Back button */}
+            {breadcrumbs.length > 0 && (
+              <Breadcrumbs
+                breadcrumbs={breadcrumbs}
+                currentRoomTitle={currentRoomTitle}
+                onNavigate={handleNavigateBreadcrumb}
+                canGoBack={roomHistory.length > 0 || (!!userRootRoomId && currentRoomId !== userRootRoomId)}
+                onGoBack={handleGoBack}
+              />
+            )}
+
+            {/* Viewer Role Badge */}
+            {isViewer && (
+              <span className="px-2 py-0.5 rounded text-[10px] font-medium bg-neutral-100 text-neutral-500 border border-neutral-200/80 select-none whitespace-nowrap shrink-0">
+                {t('canvas.onlyViewer')}
+              </span>
+            )}
+
+            <span className="w-1 h-1 rounded-full bg-neutral-300 shrink-0" />
+
+            {/* Button "Share" (Owner or Editor) or "Members" (Viewer) */}
+            {(currentRoomRole === 'owner' || currentRoomRole === 'editor' || isPersonalRoot || isOfflineDemo) ? (
+              <button
+                type="button"
+                id="btn-share-room"
+                onClick={handleShareRoom}
+                title={t('canvas.shareRoomTooltip')}
+                className="flex items-center gap-1.5 text-xs font-medium text-neutral-700 hover:text-neutral-950 transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <UserPlus className="w-3.5 h-3.5 text-neutral-500 shrink-0" />
+                <span>{t('share.share', t('canvas.share'))}</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                id="btn-room-members"
+                onClick={handleShareRoom}
+                title={t('canvas.roomMembersTooltip')}
+                className="flex items-center gap-1.5 text-xs font-medium text-neutral-700 hover:text-neutral-950 transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <Users className="w-3.5 h-3.5 text-neutral-500 shrink-0" />
+                <span>{t('share.members', t('canvas.members'))}</span>
+              </button>
+            )}
+          </div>
+
+          {/* Right: User Profile */}
+          <div className="flex items-center gap-2 pointer-events-auto">
+            {/* Top Right: User Profile */}
+            {(userEmail || onSignOut) && (
+              <div ref={profileMenuRef} className="relative z-50">
+                <div className="flex items-center gap-1.5 bg-white/90 backdrop-blur-xs px-2.5 py-1.5 rounded-lg border border-neutral-200/80 shadow-[0_1px_3px_rgba(0,0,0,0.02)]">
+                  <button
+                    type="button"
+                    id="btn-user-profile-menu"
+                    onClick={() => setShowProfileMenu((prev) => !prev)}
+                    className="flex items-center gap-1.5 text-xs text-neutral-700 hover:text-neutral-950 transition-colors cursor-pointer select-none"
+                    title={t('canvas.profileMenu')}
+                  >
+                    {userEmail && (
+                      <span className="max-w-[170px] truncate font-medium">{userEmail}</span>
+                    )}
+                    <ChevronDown className={`w-3.5 h-3.5 text-neutral-400 transition-transform ${showProfileMenu ? 'rotate-180' : ''}`} />
+                  </button>
+
+                  {currentUserRole === 'owner' &&
+                    (userEmail || '').toLowerCase().trim() === 'ivemaker@gmail.com' && (
+                      <button
+                        id="btn-admin-panel"
+                        onClick={() => {
+                          saveCurrentCameraNow();
+                          onOpenAdmin?.();
+                        }}
+                        title={t('canvas.adminPanelTooltip')}
+                        className="text-amber-600 hover:text-amber-800 hover:bg-amber-50 p-1 rounded transition-colors cursor-pointer"
+                      >
+                        <Shield className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  {onSignOut && (
+                    <button
+                      id="btn-sign-out"
+                      onClick={onSignOut}
+                      title={t('canvas.signOut')}
+                      className="text-neutral-400 hover:text-neutral-700 p-1 rounded hover:bg-neutral-100 transition-colors cursor-pointer"
+                    >
+                      <LogOut className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+
+                {/* Profile Dropdown Menu */}
+                {showProfileMenu && (
+                  <div
+                    data-drag-ignore="true"
+                    className="absolute right-0 top-full mt-1.5 w-64 bg-white rounded-xl shadow-[0_12px_36px_rgba(0,0,0,0.18)] border border-neutral-200/90 py-1.5 z-50 animate-in fade-in slide-in-from-top-1 duration-150 select-none"
+                  >
+                    <div className="px-3 py-2 border-b border-neutral-100">
+                      <div className="text-xs font-semibold text-neutral-900 truncate">{userEmail}</div>
+                      {currentUserRole && (
+                        <div className="text-[10px] text-neutral-400 uppercase tracking-wider mt-0.5">
+                          {currentUserRole === 'owner' ? t('labels.roleOwner', { defaultValue: 'Owner' }) : t('labels.roleMember', { defaultValue: 'Member' })}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="px-3 py-2 border-b border-neutral-100 flex items-center justify-between">
+                      <span className="text-xs text-neutral-600">{t('canvas.language')}</span>
+                      <LanguageSwitch />
+                    </div>
+
+                    <div className="py-1">
+                      {hasSavedDropChoice && (
+                        <button
+                          type="button"
+                          id="btn-reset-drop-choice"
+                          onClick={() => {
+                            try {
+                              localStorage.removeItem('simpleteam.dropOnMediaCard');
+                            } catch {}
+                            setHasSavedDropChoice(false);
+                            showToast(t('toasts.dropChoiceReset'));
+                            setShowProfileMenu(false);
+                          }}
+                          className="w-full flex items-center gap-2 px-3 py-2 text-xs text-neutral-700 hover:text-neutral-950 hover:bg-neutral-50 transition-colors cursor-pointer text-left"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5 text-neutral-400 shrink-0" />
+                          <span>{t('canvas.resetDropChoice')}</span>
+                        </button>
+                      )}
+
+                      {currentUserRole === 'owner' && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowAiDashboard(true);
+                            setShowProfileMenu(false);
+                          }}
+                          className="w-full flex items-center gap-2 px-3 py-2 text-xs text-neutral-700 hover:text-neutral-950 hover:bg-neutral-50 transition-colors cursor-pointer text-left"
+                        >
+                          <BarChart3 className="w-3.5 h-3.5 text-neutral-400 shrink-0" />
+                          <span>{t('canvas.aiCosts')}</span>
+                        </button>
+                      )}
+
+                      {currentUserRole === 'owner' && (userEmail || '').toLowerCase().trim() === 'ivemaker@gmail.com' && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            saveCurrentCameraNow();
+                            onOpenAdmin?.();
+                            setShowProfileMenu(false);
+                          }}
+                          className="w-full flex items-center gap-2 px-3 py-2 text-xs text-amber-700 hover:text-amber-900 hover:bg-amber-50 transition-colors cursor-pointer text-left"
+                        >
+                          <Shield className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                          <span>{t('canvas.adminPanel')}</span>
+                        </button>
+                      )}
+                    </div>
+
+                    {onSignOut && (
+                      <div className="border-t border-neutral-100 pt-1">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowProfileMenu(false);
+                            onSignOut();
+                          }}
+                          className="w-full flex items-center gap-2 px-3 py-2 text-xs text-rose-600 hover:text-rose-700 hover:bg-rose-50 transition-colors cursor-pointer text-left"
+                        >
+                          <LogOut className="w-3.5 h-3.5 text-rose-500 shrink-0" />
+                          <span>{t('canvas.signOut')}</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Left Edge: Vertical Tool Panel (Sticker) */}
+      {!isSnapshotMode && canEditRoom && (
+        <div className="fixed left-4 top-1/2 -translate-y-1/2 z-40 flex flex-col items-center gap-1 bg-white/90 backdrop-blur-xs p-1 rounded-xl border border-neutral-200/80 shadow-[0_2px_8px_rgba(0,0,0,0.04)] pointer-events-auto">
+          {/* Sticker */}
+          <div className="relative group flex items-center">
+            <button
+              type="button"
+              id="btn-tool-sticker"
+              onClick={() => {
+                setActiveTool((prev) => (prev === 'sticker' ? 'select' : 'sticker'));
+                setSelectedCardIds(new Set());
+                setSelectedCardId(null);
+              }}
+              title={t('canvas.stickerTool')}
+              aria-label={t('canvas.stickerTool')}
+              className={`p-2 rounded-lg transition-colors cursor-pointer flex items-center justify-center ${
+                activeTool === 'sticker'
+                  ? 'bg-neutral-900 text-white shadow-xs'
+                  : 'text-neutral-600 hover:text-neutral-950 hover:bg-neutral-100'
+              }`}
+            >
+              <Layers className="w-4 h-4" />
+            </button>
+            <span className="absolute left-full ml-2.5 top-1/2 -translate-y-1/2 px-2.5 py-1 bg-neutral-900 text-white text-[11px] font-medium rounded shadow-md pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity whitespace-nowrap z-50">
+              {t('canvas.stickerTool')}
+            </span>
+          </div>
+        </div>
+      )}
+
+      {/* Right Edge: Vertical Quick Action Panel (My tasks, Chat, Memory map) */}
+      {!isSnapshotMode && (
+        <div className="fixed right-4 top-1/2 -translate-y-1/2 z-40 flex flex-col items-center gap-1 bg-white/90 backdrop-blur-xs p-1 rounded-xl border border-neutral-200/80 shadow-[0_2px_8px_rgba(0,0,0,0.04)] pointer-events-auto">
+          {/* My tasks */}
+          <div className="relative group flex items-center">
+            <button
+              type="button"
+              id="btn-open-my-tasks"
+              onClick={() => setShowMyTasks(true)}
+              title={t('canvas.myTasks')}
+              aria-label={t('canvas.myTasks')}
+              className="p-2 rounded-lg text-neutral-600 hover:text-neutral-950 hover:bg-neutral-100 transition-colors cursor-pointer flex items-center justify-center"
+            >
+              <CheckSquare className="w-4 h-4" />
+            </button>
+            <span className="absolute right-full mr-2.5 top-1/2 -translate-y-1/2 px-2.5 py-1 bg-neutral-900 text-white text-[11px] font-medium rounded shadow-md pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity whitespace-nowrap z-50">
+              {t('canvas.myTasks')}
+            </span>
+          </div>
+
+          {/* Chat */}
+          <div className="relative group flex items-center">
+            <button
+              type="button"
+              id="btn-open-agent-chat"
+              onClick={() => setShowAgentChat((prev) => !prev)}
+              title={t('canvas.agentChat')}
+              aria-label={t('canvas.agentChat')}
+              className={`p-2 rounded-lg transition-colors cursor-pointer flex items-center justify-center ${
+                showAgentChat
+                  ? 'bg-neutral-900 text-white shadow-xs'
+                  : 'text-neutral-600 hover:text-neutral-950 hover:bg-neutral-100'
+              }`}
+            >
+              <Bot className="w-4 h-4" />
+            </button>
+            <span className="absolute right-full mr-2.5 top-1/2 -translate-y-1/2 px-2.5 py-1 bg-neutral-900 text-white text-[11px] font-medium rounded shadow-md pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity whitespace-nowrap z-50">
+              {t('canvas.agentChat')}
+            </span>
+          </div>
+
+          {/* Memory map */}
+          <div className="relative group flex items-center">
+            <button
+              type="button"
+              id="btn-open-memory-map"
+              onClick={() => {
+                if (currentRoomId) {
+                  saveCurrentCameraNow();
+                  onOpenMemoryMap?.(currentRoomId, currentRoomTitle);
+                }
+              }}
+              title={t('canvas.memoryMap')}
+              aria-label={t('canvas.memoryMap')}
+              className="p-2 rounded-lg text-neutral-600 hover:text-neutral-950 hover:bg-neutral-100 transition-colors cursor-pointer flex items-center justify-center"
+            >
+              <Network className="w-4 h-4" />
+            </button>
+            <span className="absolute right-full mr-2.5 top-1/2 -translate-y-1/2 px-2.5 py-1 bg-neutral-900 text-white text-[11px] font-medium rounded shadow-md pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity whitespace-nowrap z-50">
+              {t('canvas.memoryMap')}
+            </span>
+          </div>
+
+          {/* AI Costs */}
+          {(currentUserRole === 'owner' || isOfflineDemo) && (
+            <div className="relative group flex items-center">
+              <button
+                type="button"
+                id="btn-ai-usage-dashboard"
+                onClick={() => setShowAiDashboard(true)}
+                title={t('canvas.aiCosts')}
+                aria-label={t('canvas.aiCosts')}
+                className={`p-2 rounded-lg transition-colors cursor-pointer flex items-center justify-center ${
+                  showAiDashboard
+                    ? 'bg-neutral-900 text-white shadow-xs'
+                    : 'text-neutral-600 hover:text-neutral-950 hover:bg-neutral-100'
+                }`}
+              >
+                <BarChart3 className="w-4 h-4" />
+              </button>
+              <span className="absolute right-full mr-2.5 top-1/2 -translate-y-1/2 px-2.5 py-1 bg-neutral-900 text-white text-[11px] font-medium rounded shadow-md pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity whitespace-nowrap z-50">
+                {t('canvas.aiCosts')}
+              </span>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Minimap: Completely independent fixed element */}
+      {!isSnapshotMode && (
+        <Minimap
+          cards={cards}
+          transform={transform}
+          onNavigateTo={handleMinimapNavigate}
+          topOffset={userEmail || onSignOut ? 58 : 16}
+        />
+      )}
+
+      {/* Bottom Right Controls - Zoom, Reset, Undo, Redo */}
+      {!isSnapshotMode && (
+        <div className="absolute bottom-5 right-5 flex items-center gap-1.5 bg-white/90 backdrop-blur-xs p-1 rounded-lg border border-neutral-200/80 shadow-[0_1px_3px_rgba(0,0,0,0.02)] pointer-events-auto z-40">
+          <button
+            id="btn-undo-action"
+            onClick={handleUndo}
+            disabled={!canEditRoom || !canUndo}
+            title={!canEditRoom ? t('canvas.onlyViewer') : canUndo ? t('canvas.undoTooltip') : t('canvas.nothingToUndo')}
+            className="p-1.5 text-neutral-600 hover:text-neutral-900 hover:bg-neutral-100 disabled:opacity-35 disabled:cursor-not-allowed disabled:hover:bg-transparent rounded transition-colors cursor-pointer"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+          </button>
+
+          <button
+            id="btn-redo-action"
+            onClick={handleRedo}
+            disabled={!canEditRoom || !canRedo}
+            title={!canEditRoom ? t('canvas.onlyViewer') : canRedo ? t('canvas.redoTooltip') : t('canvas.nothingToRedo')}
+            className="p-1.5 text-neutral-600 hover:text-neutral-900 hover:bg-neutral-100 disabled:opacity-35 disabled:cursor-not-allowed disabled:hover:bg-transparent rounded transition-colors cursor-pointer"
+          >
+            <RotateCw className="w-3.5 h-3.5" />
+          </button>
+
+          <div className="w-[1px] h-3.5 bg-neutral-200 mx-0.5" />
+
+          <button
+            id="btn-zoom-out"
+            onClick={zoomOut}
+            title={t('canvas.zoomOut')}
+            className="p-1.5 text-neutral-600 hover:text-neutral-900 hover:bg-neutral-100 rounded transition-colors cursor-pointer"
+          >
+            <Minus className="w-3.5 h-3.5" />
+          </button>
+
+          <button
+            id="btn-zoom-reset"
+            onClick={resetView}
+            title={t('canvas.resetViewAndCenter')}
+            className="px-2 py-1 text-xs font-mono text-neutral-600 hover:text-neutral-900 hover:bg-neutral-100 rounded transition-colors cursor-pointer"
+          >
+            {Math.round(transform.scale * 100)}%
+          </button>
+
+          <button
+            id="btn-zoom-in"
+            onClick={zoomIn}
+            title={t('canvas.zoomIn')}
+            className="p-1.5 text-neutral-600 hover:text-neutral-900 hover:bg-neutral-100 rounded transition-colors cursor-pointer"
+          >
+            <Plus className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* Site Version Badge (Bottom Left) */}
+      {!isSnapshotMode && (
+        <div className="fixed bottom-4 left-4 z-40 pointer-events-auto">
+          <div className="flex items-center gap-1.5 bg-white/90 backdrop-blur-xs px-2.5 py-1.5 rounded-xl border border-neutral-200/80 shadow-[0_2px_8px_rgba(0,0,0,0.04)] text-xs font-medium text-neutral-600 select-none">
+            <span className="font-semibold text-neutral-800 hidden xs:inline">SimpleTeam 2027</span>
+            <span className="font-semibold text-neutral-800 xs:hidden">SimpleTeam</span>
+            <span className="text-neutral-300">•</span>
+            <span className="text-neutral-400 font-mono text-[10px]">v.{APP_VERSION}</span>
+          </div>
+        </div>
+      )}
+
+      {/* Center Hints Pill Badge */}
+      {!isSnapshotMode && (
+        <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 pointer-events-auto flex items-center gap-2 bg-white/90 backdrop-blur-xs px-3 py-1.5 rounded-xl border border-neutral-200/80 shadow-[0_2px_8px_rgba(0,0,0,0.04)] text-xs text-neutral-600 select-none">
+          <span className="font-medium text-neutral-700 truncate max-w-[220px] sm:max-w-none">
+            {t(`canvas.hints.${randomHintKey}`)}
+          </span>
+          <span className="text-neutral-300">•</span>
+          <button
+            type="button"
+            onClick={() => setShowShortcutsModal(true)}
+            className="p-1 rounded-lg text-neutral-500 hover:text-neutral-800 hover:bg-neutral-100 transition-colors cursor-pointer flex items-center justify-center shrink-0"
+            title={t('canvas.allTipsAndShortcuts')}
+          >
+            <HelpCircle className="w-4 h-4 text-neutral-500 hover:text-neutral-800 transition-colors" />
+          </button>
+        </div>
+      )}
+
+      {/* Shortcuts & Hints Modal */}
+      {showShortcutsModal && (
+        <div
+          id="shortcuts-modal"
+          data-no-canvas-zoom="true"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40 backdrop-blur-xs select-none animate-in fade-in duration-150"
+          onClick={() => setShowShortcutsModal(false)}
+          onWheel={(e) => e.stopPropagation()}
+        >
+          <div
+            data-no-canvas-zoom="true"
+            className="w-full max-w-lg bg-white rounded-2xl shadow-2xl border border-neutral-200/90 p-5 sm:p-6 flex flex-col gap-5 max-h-[85vh] overflow-y-auto animate-in zoom-in-95 duration-150"
+            onClick={(e) => e.stopPropagation()}
+            onWheel={(e) => e.stopPropagation()}
+          >
+            {/* Modal Header */}
+            <div className="flex items-center justify-between pb-3 border-b border-neutral-100">
+              <div className="flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center shrink-0 border border-blue-100/50">
+                  <HelpCircle className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-semibold text-neutral-900 leading-tight">
+                    {t('canvas.modalHintsTitle')}
+                  </h3>
+                  <p className="text-[11px] text-neutral-500">
+                    {t('canvas.modalHintsSubtitle')}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowShortcutsModal(false)}
+                className="p-1 rounded-lg text-neutral-400 hover:text-neutral-700 hover:bg-neutral-100 transition-colors cursor-pointer"
+                title={t('canvas.closeEsc')}
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Grid Sections */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 text-xs">
+              {/* Category 1: Navigation and canvas */}
+              <div className="flex flex-col gap-2 bg-neutral-50/80 p-3 rounded-xl border border-neutral-100">
+                <div className="flex items-center gap-1.5 font-semibold text-[11px] uppercase tracking-wider text-blue-600">
+                  <MousePointer className="w-3.5 h-3.5" />
+                  <span>{t('canvas.categories.nav')}</span>
+                </div>
+                <ul className="flex flex-col gap-1.5 text-neutral-700">
+                  <li className="flex justify-between items-center gap-2">
+                    <span>{t('canvas.navDouble')}</span>
+                    <span className="font-mono text-[10px] bg-white border border-neutral-200 px-1.5 py-0.5 rounded text-neutral-600 shrink-0">{t('canvas.navDoubleAction')}</span>
+                  </li>
+                  <li className="flex justify-between items-center gap-2">
+                    <span>{t('canvas.navArrow')}</span>
+                    <span className="font-mono text-[10px] bg-white border border-neutral-200 px-1.5 py-0.5 rounded text-neutral-600 shrink-0">{t('canvas.navArrowAction')}</span>
+                  </li>
+                  <li className="flex justify-between items-center gap-2">
+                    <span>{t('canvas.navWheel')}</span>
+                    <span className="font-mono text-[10px] bg-white border border-neutral-200 px-1.5 py-0.5 rounded text-neutral-600 shrink-0">{t('canvas.navWheelAction')}</span>
+                  </li>
+                  <li className="flex justify-between items-center gap-2">
+                    <span>{t('canvas.navSpace')}</span>
+                    <span className="font-mono text-[10px] bg-white border border-neutral-200 px-1.5 py-0.5 rounded text-neutral-600 shrink-0">{t('canvas.navSpaceAction')}</span>
+                  </li>
+                </ul>
+              </div>
+
+              {/* Category 2: Shortcuts */}
+              <div className="flex flex-col gap-2 bg-neutral-50/80 p-3 rounded-xl border border-neutral-100">
+                <div className="flex items-center gap-1.5 font-semibold text-[11px] uppercase tracking-wider text-emerald-600">
+                  <Keyboard className="w-3.5 h-3.5" />
+                  <span>{t('canvas.categories.keys')}</span>
+                </div>
+                <ul className="flex flex-col gap-1.5 text-neutral-700">
+                  <li className="flex justify-between items-center gap-2">
+                    <span>{t('canvas.keyShowAll')}</span>
+                    <kbd className="font-mono text-[10px] bg-white border border-neutral-200 px-1.5 py-0.5 rounded text-neutral-600 shrink-0">H</kbd>
+                  </li>
+                  <li className="flex justify-between items-center gap-2">
+                    <span>{t('canvas.keyFocus')}</span>
+                    <kbd className="font-mono text-[10px] bg-white border border-neutral-200 px-1.5 py-0.5 rounded text-neutral-600 shrink-0">F</kbd>
+                  </li>
+                  <li className="flex justify-between items-center gap-2">
+                    <span>{t('canvas.keyUndo')}</span>
+                    <kbd className="font-mono text-[10px] bg-white border border-neutral-200 px-1.5 py-0.5 rounded text-neutral-600 shrink-0">Ctrl + Z</kbd>
+                  </li>
+                  <li className="flex justify-between items-center gap-2">
+                    <span>{t('canvas.keyRedo')}</span>
+                    <kbd className="font-mono text-[10px] bg-white border border-neutral-200 px-1.5 py-0.5 rounded text-neutral-600 shrink-0">Ctrl + Shift + Z</kbd>
+                  </li>
+                </ul>
+              </div>
+
+              {/* Category 3: Files and manipulation */}
+              <div className="flex flex-col gap-2 bg-neutral-50/80 p-3 rounded-xl border border-neutral-100 sm:col-span-2">
+                <div className="flex items-center gap-1.5 font-semibold text-[11px] uppercase tracking-wider text-purple-600">
+                  <Zap className="w-3.5 h-3.5" />
+                  <span>{t('canvas.categories.actions')}</span>
+                </div>
+                <ul className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1.5 text-neutral-700">
+                  <li className="flex justify-between items-center gap-2">
+                    <span>{t('canvas.actPaste')}</span>
+                    <span className="font-mono text-[10px] bg-white border border-neutral-200 px-1.5 py-0.5 rounded text-neutral-600 shrink-0">Ctrl + V</span>
+                  </li>
+                  <li className="flex justify-between items-center gap-2">
+                    <span>{t('canvas.actDragCard')}</span>
+                    <span className="font-mono text-[10px] bg-white border border-neutral-200 px-1.5 py-0.5 rounded text-neutral-600 shrink-0">{t('canvas.actDragCardAction')}</span>
+                  </li>
+                  <li className="flex justify-between items-center gap-2">
+                    <span>{t('canvas.actDelete')}</span>
+                    <kbd className="font-mono text-[10px] bg-white border border-neutral-200 px-1.5 py-0.5 rounded text-neutral-600 shrink-0">Del / Backspace</kbd>
+                  </li>
+                  <li className="flex justify-between items-center gap-2">
+                    <span>{t('canvas.actSticker')}</span>
+                    <span className="font-mono text-[10px] bg-white border border-neutral-200 px-1.5 py-0.5 rounded text-neutral-600 shrink-0">{t('canvas.actStickerAction')}</span>
+                  </li>
+                </ul>
+              </div>
+            </div>
+
+            {/* Modal Footer */}
+            <div className="pt-3 border-t border-neutral-100 flex items-center justify-between text-[11px] text-neutral-400">
+              <span className="font-mono">SimpleTeam 2027, v.{APP_VERSION}</span>
+              <button
+                type="button"
+                onClick={() => setShowShortcutsModal(false)}
+                className="px-3.5 py-1.5 rounded-lg bg-neutral-900 hover:bg-black text-white text-xs font-semibold cursor-pointer transition-colors"
+              >
+                {t('common.understand')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Full-screen "My tasks" View */}
+      {showMyTasks && (
+        <MyTasksView
+          userId={userId}
+          isOfflineDemo={isOfflineDemo}
+          offlineCards={offlineCardsRef.current}
+          offlineRooms={offlineRoomsRef.current}
+          roomsCache={roomsCache}
+          onClose={() => setShowMyTasks(false)}
+          onNavigateToCard={handleNavigateFromTaskToCard}
+          onUpdateTaskStatus={(cardId, nextStatus) =>
+            handleUpdateCardFields(cardId, { status: nextStatus })
+          }
+        />
+      )}
+
+      {/* Full-screen AI Usage Dashboard View (accessible by role='owner') */}
+      {showAiDashboard && (
+        <AiUsageDashboard
+          userId={userId}
+          onClose={() => setShowAiDashboard(false)}
+        />
+      )}
+
+      {/* Side Chat with Room AI Agent (~360px drawer) */}
+      <AgentChatPanel
+        isOpen={showAgentChat}
+        onClose={() => setShowAgentChat(false)}
+        currentRoomId={currentRoomId}
+        currentRoomTitle={currentRoomTitle}
+        roomIds={Array.from(new Set([...breadcrumbs.map((b) => b.roomId), currentRoomId])).filter(Boolean)}
+        userId={userId}
+        onCardCreated={reloadCurrentRoomCards}
+        isOfflineDemo={isOfflineDemo}
+        currentRoomCards={cards}
+        onFocusCard={handleFocusCardById}
+        onAgentUsedCards={handleAgentUsedCards}
+        selectedCardIds={effectiveSelectedCardIds}
+        onApplyClientActions={handleApplyClientActions}
+      />
+
+      {/* Share Room Modal */}
+      <ShareRoomModal
+        isOpen={showShareModal}
+        onClose={() => setShowShareModal(false)}
+        currentRoomId={currentRoomId}
+        userId={userId}
+        isOfflineDemo={isOfflineDemo}
+        onMembersRefresh={refreshCurrentRoomMembers}
+        userRole={currentRoomRole}
+        roomMembers={currentRoomId ? roomsMembers[currentRoomId] || [] : []}
+        onShowToast={showToast}
+      />
+      {/* Media Preview Modal for inspecting child room media or card media */}
+      <MediaPreviewModal
+        isOpen={Boolean(previewAttachment)}
+        attachment={previewAttachment}
+        onClose={() => setPreviewAttachment(null)}
+      />
+
+      {/* Confirm Dialog for bulk deletes and actions */}
+      {confirmDialog && (
+        <ConfirmDialog
+          isOpen={confirmDialog.isOpen}
+          title={confirmDialog.title}
+          message={confirmDialog.message}
+          confirmLabel={confirmDialog.confirmLabel}
+          cancelLabel={confirmDialog.cancelLabel}
+          isDestructive={confirmDialog.isDestructive}
+          onConfirm={confirmDialog.onConfirm}
+          onCancel={() => {
+            if (confirmDialog.onCancel) {
+              confirmDialog.onCancel();
+            } else {
+              setConfirmDialog(null);
+            }
+          }}
+        />
+      )}
+
+      {/* Toast Notification Banner */}
+      {toastState && (
+        <div
+          id="toast-notification"
+          className={`fixed bottom-16 left-1/2 -translate-x-1/2 z-50 px-4 py-2 bg-neutral-900/95 text-white text-xs font-medium rounded-full shadow-lg backdrop-blur-sm transition-all animate-fade-in flex items-center gap-2 ${
+            toastState.onUndo ? 'pointer-events-auto' : 'pointer-events-none'
+          }`}
+        >
+          <span>{toastState.text}</span>
+          {toastState.onUndo && (
+            <>
+              <span className="text-neutral-400 select-none">·</span>
+              <button
+                type="button"
+                id="btn-toast-undo"
+                onClick={() => {
+                  toastState.onUndo?.();
+                  setToastState(null);
+                }}
+                className="underline hover:text-white cursor-pointer font-semibold transition-colors"
+              >
+                {toastState.undoLabel || t('common.undo')}
+              </button>
+            </>
+          )}
+        </div>
+      )}
+    </div>
+  );
+};

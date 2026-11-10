@@ -1,0 +1,361 @@
+import React, { useState } from 'react';
+import { useTranslation } from 'react-i18next';
+import { getSupabase, isSupabaseConfigured } from '../lib/supabase';
+import { ArrowRight, AlertCircle, CheckCircle2, KeyRound } from 'lucide-react';
+import { LanguageSwitch } from './LanguageSwitch';
+
+interface LoginViewProps {
+  onEnterOfflineDemo?: () => void;
+}
+
+type AuthMode = 'login' | 'register';
+
+function getLocalizedAuthError(error: any, mode: AuthMode, t: (key: string) => string): string {
+  if (!error) return '';
+  const msg = (error.message || '').toLowerCase();
+  const code = (error.code || '').toLowerCase();
+  const status = error.status;
+
+  if (
+    msg.includes('invalid login credentials') ||
+    msg.includes('invalid_credentials') ||
+    code === 'invalid_credentials'
+  ) {
+    return t('auth.errors.invalidCredentials');
+  }
+
+  if (
+    msg.includes('user already registered') ||
+    msg.includes('already exists') ||
+    msg.includes('user_already_exists') ||
+    code === 'user_already_exists'
+  ) {
+    return t('auth.errors.userAlreadyExists');
+  }
+
+  if (
+    msg.includes('password should be at least') ||
+    msg.includes('weak_password') ||
+    code === 'weak_password'
+  ) {
+    return t('auth.errors.weakPassword');
+  }
+
+  if (
+    msg.includes('email not confirmed') ||
+    code === 'email_not_confirmed'
+  ) {
+    return t('auth.errors.emailNotConfirmed');
+  }
+
+  if (
+    msg.includes('rate limit') ||
+    msg.includes('too many requests') ||
+    code === 'over_email_send_rate_limit' ||
+    status === 429
+  ) {
+    return t('auth.errors.rateLimit');
+  }
+
+  if (
+    msg.includes('invalid email') ||
+    msg.includes('unable to validate email') ||
+    code === 'validation_failed'
+  ) {
+    return t('auth.errors.invalidEmail');
+  }
+
+  if (mode === 'login') {
+    return t('auth.errors.loginFailed');
+  } else {
+    return t('auth.errors.registerFailed');
+  }
+}
+
+export const LoginView: React.FC<LoginViewProps> = ({ onEnterOfflineDemo }) => {
+  const { t } = useTranslation();
+  const [mode, setMode] = useState<AuthMode>('login');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [loading, setLoading] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [successMsg, setSuccessMsg] = useState<string | null>(null);
+
+  const configured = isSupabaseConfigured();
+
+  const handleModeChange = (newMode: AuthMode) => {
+    setMode(newMode);
+    setErrorMsg(null);
+    setSuccessMsg(null);
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmedEmail = email.trim();
+    if (!trimmedEmail) return;
+
+    // Client-side validation for minimum password length
+    if (password.length < 6) {
+      setErrorMsg(t('auth.passwordMinChars'));
+      return;
+    }
+
+    const supabase = getSupabase();
+    if (!supabase) {
+      setErrorMsg(t('auth.errors.supabaseNotConfigured'));
+      return;
+    }
+
+    setLoading(true);
+    setErrorMsg(null);
+    setSuccessMsg(null);
+
+    try {
+      if (mode === 'login') {
+        const { error } = await supabase.auth.signInWithPassword({
+          email: trimmedEmail,
+          password,
+        });
+
+        if (error) {
+          setErrorMsg(getLocalizedAuthError(error, 'login', t));
+          return;
+        }
+        // Auth state listener in App.tsx will automatically handle the new session
+      } else {
+        const { data, error } = await supabase.auth.signUp({
+          email: trimmedEmail,
+          password,
+        });
+
+        if (error) {
+          setErrorMsg(getLocalizedAuthError(error, 'register', t));
+          return;
+        }
+
+        // If email confirmation is enabled in Supabase project:
+        // Supabase returns user object, but no active session yet.
+        if (data?.user && !data?.session) {
+          // If the user already existed with confirm email enabled, identities may be empty
+          if (data.user.identities && data.user.identities.length === 0) {
+            setErrorMsg(t('auth.errors.userAlreadyExists'));
+            return;
+          }
+
+          setSuccessMsg(t('auth.emailConfirmSent'));
+          setMode('login');
+          setPassword('');
+          return;
+        }
+
+        // If email confirmation is disabled, Supabase returns session directly,
+        // and onAuthStateChange will transition into the app.
+      }
+    } catch (err: any) {
+      console.error('Authentication error:', err);
+      setErrorMsg(getLocalizedAuthError(err, mode, t));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <div className="min-h-screen w-full bg-[#fbfbf9] text-neutral-800 flex flex-col justify-center items-center px-6 selection:bg-neutral-200 relative">
+      {/* Top right language switcher */}
+      <div className="fixed top-4 right-4 z-50">
+        <LanguageSwitch onLoginScreen />
+      </div>
+
+      <div className="w-full max-w-sm">
+        {/* Title */}
+        <div className="mb-8 text-center">
+          <h1 className="text-2xl font-normal tracking-tight text-neutral-900 mb-2">
+            {t('auth.title')}
+          </h1>
+          <p className="text-sm text-neutral-500 font-light">
+            {t('auth.subtitle')}
+          </p>
+        </div>
+
+        <div className="bg-white border border-neutral-200 p-8 rounded-xl shadow-[0_1px_3px_rgba(0,0,0,0.02)]">
+          {/* Mode Switcher Tabs */}
+          <div className="flex border-b border-neutral-100 mb-6 gap-6">
+            <button
+              type="button"
+              id="tab-login"
+              onClick={() => handleModeChange('login')}
+              className={`pb-2.5 text-sm font-medium transition-colors relative cursor-pointer ${
+                mode === 'login'
+                  ? 'text-neutral-900'
+                  : 'text-neutral-400 hover:text-neutral-600'
+              }`}
+            >
+              {t('auth.loginTab')}
+              {mode === 'login' && (
+                <span className="absolute bottom-0 left-0 right-0 h-[2px] bg-neutral-900" />
+              )}
+            </button>
+            <button
+              type="button"
+              id="tab-register"
+              onClick={() => handleModeChange('register')}
+              className={`pb-2.5 text-sm font-medium transition-colors relative cursor-pointer ${
+                mode === 'register'
+                  ? 'text-neutral-900'
+                  : 'text-neutral-400 hover:text-neutral-600'
+              }`}
+            >
+              {t('auth.registerTab')}
+              {mode === 'register' && (
+                <span className="absolute bottom-0 left-0 right-0 h-[2px] bg-neutral-900" />
+              )}
+            </button>
+          </div>
+
+          {/* Success / Confirmation Notification */}
+          {successMsg && (
+            <div className="mb-5 p-3.5 bg-neutral-50 border border-neutral-200 rounded-lg flex items-start gap-2.5 text-xs text-neutral-700">
+              <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-neutral-700" />
+              <div className="leading-relaxed font-normal">{successMsg}</div>
+            </div>
+          )}
+
+          <form onSubmit={handleSubmit} className="space-y-4">
+            <div>
+              <label htmlFor="auth-email" className="block text-xs font-medium text-neutral-600 mb-1.5">
+                {t('auth.emailLabel')}
+              </label>
+              <input
+                id="auth-email"
+                type="email"
+                required
+                autoFocus
+                autoComplete="email"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder={t('auth.emailPlaceholder')}
+                className="w-full px-3.5 py-2.5 bg-neutral-50 border border-neutral-200 rounded-lg text-sm text-neutral-900 placeholder:text-neutral-400 focus:outline-none focus:ring-1 focus:ring-neutral-400 focus:bg-white transition-all"
+              />
+            </div>
+
+            <div>
+              <div className="flex items-center justify-between mb-1.5">
+                <label htmlFor="auth-password" className="block text-xs font-medium text-neutral-600">
+                  {t('auth.passwordLabel')}
+                </label>
+                {mode === 'register' && (
+                  <span className="text-[11px] text-neutral-400">{t('auth.minChars')}</span>
+                )}
+              </div>
+              <input
+                id="auth-password"
+                type="password"
+                required
+                autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
+                value={password}
+                onChange={(e) => {
+                  setPassword(e.target.value);
+                  if (errorMsg) {
+                    setErrorMsg(null);
+                  }
+                }}
+                placeholder={t('auth.passwordPlaceholder')}
+                className="w-full px-3.5 py-2.5 bg-neutral-50 border border-neutral-200 rounded-lg text-sm text-neutral-900 placeholder:text-neutral-400 focus:outline-none focus:ring-1 focus:ring-neutral-400 focus:bg-white transition-all"
+              />
+              {password.length > 0 && password.length < 6 && (
+                <p className="text-[11px] text-neutral-400 mt-1">
+                  {t('auth.passwordMinChars')}
+                </p>
+              )}
+            </div>
+
+            {/* Error Message */}
+            {errorMsg && (
+              <div id="auth-error-msg" className="p-3 bg-red-50/70 border border-red-100 rounded-lg flex items-start gap-2.5 text-xs text-red-600">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>{errorMsg}</span>
+              </div>
+            )}
+
+            {/* Submit Button */}
+            <button
+              type="submit"
+              id="auth-submit-btn"
+              disabled={loading}
+              className="w-full py-2.5 px-4 bg-neutral-900 hover:bg-neutral-800 active:bg-black disabled:bg-neutral-300 text-white rounded-lg text-sm font-medium transition-colors flex items-center justify-center gap-2 cursor-pointer disabled:cursor-not-allowed mt-2"
+            >
+              {loading ? (
+                <span className="text-xs opacity-80">
+                  {mode === 'login' ? t('auth.loggingIn') : t('auth.registering')}
+                </span>
+              ) : (
+                <>
+                  <span>{mode === 'login' ? t('auth.submitLogin') : t('auth.submitRegister')}</span>
+                  <ArrowRight className="w-4 h-4" />
+                </>
+              )}
+            </button>
+          </form>
+
+          {/* Toggle Switcher Link below form */}
+          <div className="mt-5 text-center">
+            {mode === 'login' ? (
+              <button
+                type="button"
+                id="link-switch-to-register"
+                onClick={() => handleModeChange('register')}
+                className="text-xs text-neutral-500 hover:text-neutral-800 transition-colors cursor-pointer"
+              >
+                {t('auth.noAccount')}{' '}
+                <span className="underline underline-offset-4 font-medium text-neutral-700">
+                  {t('auth.registerLink')}
+                </span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                id="link-switch-to-login"
+                onClick={() => handleModeChange('login')}
+                className="text-xs text-neutral-500 hover:text-neutral-800 transition-colors cursor-pointer"
+              >
+                {t('auth.haveAccount')}{' '}
+                <span className="underline underline-offset-4 font-medium text-neutral-700">
+                  {t('auth.loginLink')}
+                </span>
+              </button>
+            )}
+          </div>
+
+          {/* Supabase configuration notice if not configured */}
+          {!configured && (
+            <div className="mt-6 pt-5 border-t border-neutral-100 space-y-3">
+              <div className="flex items-start gap-2 text-xs text-neutral-500 bg-neutral-50 p-3 rounded-lg border border-neutral-100">
+                <KeyRound className="w-4 h-4 shrink-0 text-neutral-400 mt-0.5" />
+                <div className="leading-relaxed">
+                  <span className="font-medium text-neutral-700 block">{t('auth.supabaseNoticeTitle')}</span>
+                  {t('auth.supabaseNoticeDesc')}
+                </div>
+              </div>
+
+              {onEnterOfflineDemo && (
+                <button
+                  type="button"
+                  id="btn-offline-demo"
+                  onClick={onEnterOfflineDemo}
+                  className="w-full py-2 px-3 text-xs text-neutral-600 hover:text-neutral-900 hover:bg-neutral-50 rounded-md border border-neutral-200/80 transition-colors font-medium flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <span>{t('auth.demoModeBtn')}</span>
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Neutral footer */}
+        <div className="mt-8 text-center text-xs text-neutral-400">
+          {t('auth.tagline')}
+        </div>
+      </div>
+    </div>
+  );
+};

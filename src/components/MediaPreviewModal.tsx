@@ -1,0 +1,397 @@
+import React, { useEffect, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { useTranslation } from 'react-i18next';
+import { X, Crop, Download, Film, FileText, ExternalLink, Volume2, Table, RotateCw, Loader2 } from 'lucide-react';
+import { CardAttachment } from '../types';
+import { isImageAttachment, isVideoAttachment, isAudioAttachment } from '../utils/cardMetadata';
+import { getSupabase } from '../lib/supabase';
+import { formatRelativeTime } from '../lib/dateUtils';
+
+interface MediaPreviewModalProps {
+  isOpen: boolean;
+  attachment: CardAttachment | null;
+  onClose: () => void;
+  onOpenCrop?: (attachment: CardAttachment) => void;
+  onRefreshTable?: (updatedAtt: CardAttachment) => void;
+}
+
+export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
+  isOpen,
+  attachment,
+  onClose,
+  onOpenCrop,
+  onRefreshTable,
+}) => {
+  const { t } = useTranslation();
+  const [activeAtt, setActiveAtt] = useState<CardAttachment | null>(attachment);
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const [selectedSheetIndex, setSelectedSheetIndex] = useState(0);
+
+  useEffect(() => {
+    setActiveAtt(attachment);
+    setSelectedSheetIndex(0);
+  }, [attachment]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        onClose();
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isOpen, onClose]);
+
+  if (!isOpen || !activeAtt) return null;
+
+  const isTable =
+    activeAtt.type === 'application/vnd.google-apps.spreadsheet' ||
+    Boolean(activeAtt.table_snapshot) ||
+    activeAtt.url?.includes('docs.google.com/spreadsheets');
+
+  const isAudio =
+    !isTable &&
+    (Boolean(activeAtt.type && activeAtt.type.startsWith('audio/')) || isAudioAttachment(activeAtt));
+  const isImg = !isTable && !isAudio && isImageAttachment(activeAtt);
+  const isVid = !isTable && !isAudio && isVideoAttachment(activeAtt);
+
+  const handleDownload = () => {
+    const a = document.createElement('a');
+    a.href = activeAtt.url;
+    a.download = activeAtt.name || 'file';
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+  };
+
+  const handleRefreshData = async () => {
+    if (!activeAtt.id || isRefreshing) return;
+    setIsRefreshing(true);
+    try {
+      const supabase = getSupabase();
+      const session = (await supabase?.auth.getSession())?.data.session;
+      const res = await fetch('/api/tables/refresh', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${session?.access_token || ''}`,
+        },
+        body: JSON.stringify({ attachment_id: activeAtt.id }),
+      });
+      const data = await res.json();
+      if (res.ok && data.table_snapshot) {
+        const updated: CardAttachment = {
+          ...activeAtt,
+          table_snapshot: data.table_snapshot,
+          snapshot_at: data.snapshot_at,
+          description: data.description,
+        };
+        setActiveAtt(updated);
+        onRefreshTable?.(updated);
+      }
+    } catch (err) {
+      console.error('Failed to refresh table data:', err);
+    } finally {
+      setIsRefreshing(false);
+    }
+  };
+
+  // Build live iframe URL for Google Sheets
+  let iframeUrl = '';
+  if (isTable && activeAtt.url) {
+    const pubMatch = activeAtt.url.match(/\/spreadsheets\/d\/e\/([a-zA-Z0-9_-]+)/);
+    const stdMatch = activeAtt.url.match(/\/spreadsheets\/d\/([a-zA-Z0-9_-]+)/);
+    if (pubMatch) {
+      iframeUrl = `https://docs.google.com/spreadsheets/d/e/${pubMatch[1]}/pubhtml?widget=true&headers=false`;
+    } else if (stdMatch) {
+      iframeUrl = `https://docs.google.com/spreadsheets/d/${stdMatch[1]}/htmlview?widget=true&headers=false`;
+    } else {
+      iframeUrl = activeAtt.url;
+    }
+  }
+
+  return createPortal(
+    <div
+      id="media-preview-backdrop"
+      className="fixed inset-0 z-50 flex flex-col items-center justify-between bg-black/85 backdrop-blur-md p-4 animate-in fade-in duration-150 select-none"
+      onClick={onClose}
+    >
+      {/* Top action bar */}
+      <div
+        className="w-full max-w-6xl flex items-center justify-between gap-3 text-white shrink-0 pt-2 pb-3 px-2 z-10"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-center gap-2 min-w-0">
+          {isTable ? (
+            <div className="w-6 h-6 rounded bg-emerald-950 border border-emerald-800/80 flex items-center justify-center shrink-0">
+              <Table className="w-3.5 h-3.5 text-emerald-400" />
+            </div>
+          ) : isImg ? (
+            <div className="w-6 h-6 rounded bg-neutral-800 flex items-center justify-center shrink-0">
+              <span className="text-[10px] font-bold text-amber-400">IMG</span>
+            </div>
+          ) : isVid ? (
+            <div className="w-6 h-6 rounded bg-neutral-800 flex items-center justify-center shrink-0">
+              <Film className="w-3.5 h-3.5 text-purple-400" />
+            </div>
+          ) : isAudio ? (
+            <div className="w-6 h-6 rounded bg-neutral-800 flex items-center justify-center shrink-0">
+              <Volume2 className="w-3.5 h-3.5 text-amber-400" />
+            </div>
+          ) : (
+            <div className="w-6 h-6 rounded bg-neutral-800 flex items-center justify-center shrink-0">
+              <FileText className="w-3.5 h-3.5 text-neutral-400" />
+            </div>
+          )}
+          <span className="text-sm font-medium text-neutral-100 truncate" title={activeAtt.name}>
+            {activeAtt.name}
+          </span>
+          {isTable && activeAtt.snapshot_at && (
+            <span className="text-[11px] text-emerald-400/90 shrink-0 ml-1">
+              ({formatRelativeTime(activeAtt.snapshot_at)})
+            </span>
+          )}
+          {activeAtt.size && !isTable && (
+            <span className="text-[11px] text-neutral-400 shrink-0">
+              ({(activeAtt.size / (1024 * 1024)).toFixed(1)} {t('mediaPreview.mb')})
+            </span>
+          )}
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0">
+          {isTable && (
+            <>
+              <button
+                type="button"
+                onClick={handleRefreshData}
+                disabled={isRefreshing}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-900/80 hover:bg-emerald-800 text-emerald-100 text-xs font-medium transition-colors cursor-pointer border border-emerald-700/80 disabled:opacity-60"
+                title={t('mediaPreview.refreshTooltip')}
+              >
+                {isRefreshing ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <RotateCw className="w-3.5 h-3.5" />
+                )}
+                <span>{t('mediaPreview.refreshData')}</span>
+              </button>
+
+              <a
+                href={activeAtt.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-neutral-200 hover:text-white text-xs font-medium transition-colors cursor-pointer border border-neutral-700/80"
+                title={t('mediaPreview.openGoogleSheetsTab')}
+              >
+                <ExternalLink className="w-3.5 h-3.5 text-emerald-400" />
+                <span>{t('mediaPreview.openGoogleSheets')}</span>
+              </a>
+            </>
+          )}
+
+          {/* Crop action if it's an image and crop handler is provided */}
+          {isImg && onOpenCrop && (
+            <button
+              type="button"
+              id="preview-crop-btn"
+              onClick={() => {
+                onClose();
+                onOpenCrop(activeAtt);
+              }}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-neutral-200 hover:text-white text-xs font-medium transition-colors cursor-pointer border border-neutral-700/80"
+              title={t('mediaPreview.cropTooltip')}
+            >
+              <Crop className="w-3.5 h-3.5 text-amber-400" />
+              <span>{t('mediaPreview.crop')}</span>
+            </button>
+          )}
+
+          {/* Download button for normal files or file spreadsheets */}
+          {(!isTable || !activeAtt.url?.includes('docs.google.com/spreadsheets')) && (
+            <button
+              type="button"
+              id="preview-download-btn"
+              onClick={handleDownload}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-neutral-200 hover:text-white text-xs font-medium transition-colors cursor-pointer border border-neutral-700/80"
+              title={t('mediaPreview.downloadTooltip')}
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">{t('mediaPreview.download')}</span>
+            </button>
+          )}
+
+          {/* Close button */}
+          <button
+            type="button"
+            id="preview-close-btn"
+            onClick={onClose}
+            className="p-1.5 rounded-lg bg-neutral-800/80 hover:bg-neutral-700 text-neutral-400 hover:text-white transition-colors cursor-pointer ml-1"
+            title={t('mediaPreview.closeTooltip')}
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+      </div>
+
+      {/* Main preview container */}
+      <div
+        className="flex-1 w-full max-w-6xl flex items-center justify-center p-2 min-h-0"
+        onClick={(e) => e.stopPropagation()}
+      >
+        {isTable && !activeAtt.url?.includes('docs.google.com/spreadsheets') ? (
+          <div className="w-full h-[82vh] rounded-xl overflow-hidden border border-neutral-800 bg-white shadow-2xl flex flex-col relative text-neutral-850 select-text">
+            {/* Sheet Tabs & Info header */}
+            <div className="px-4 py-2.5 bg-neutral-50 border-b border-neutral-200 flex flex-wrap items-center justify-between gap-3 select-none">
+              <div className="flex items-center gap-2">
+                {activeAtt.table_snapshot?.sheets && activeAtt.table_snapshot.sheets.length > 1 && (
+                  <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+                    {activeAtt.table_snapshot.sheets.map((sheet, idx) => (
+                      <button
+                        key={idx}
+                        onClick={() => setSelectedSheetIndex(idx)}
+                        className={`px-3 py-1 rounded-lg text-xs font-semibold transition-colors shrink-0 ${
+                          selectedSheetIndex === idx
+                            ? 'bg-emerald-600 text-white shadow-xs'
+                            : 'bg-neutral-200 text-neutral-600 hover:bg-neutral-300 hover:text-neutral-800 cursor-pointer'
+                        }`}
+                      >
+                        {sheet.name}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Muted Metadata / Info */}
+              {activeAtt.table_snapshot?.sheets?.[selectedSheetIndex] && (
+                <div className="text-xs text-neutral-500 font-medium flex items-center gap-2">
+                  {activeAtt.table_snapshot.sheets[selectedSheetIndex].total_rows > 200 ? (
+                    <span className="text-amber-700 bg-amber-50 px-2 py-0.5 rounded border border-amber-100 font-semibold text-[10px]">
+                      {t('mediaPreview.first200Rows', { total: activeAtt.table_snapshot.sheets[selectedSheetIndex].total_rows })}
+                    </span>
+                  ) : (
+                    <span>
+                      {t('mediaPreview.totalRows', { count: activeAtt.table_snapshot.sheets[selectedSheetIndex].total_rows })}
+                    </span>
+                  )}
+                  <span>·</span>
+                  <span>{t('mediaPreview.totalCols', { count: activeAtt.table_snapshot.sheets[selectedSheetIndex].total_cols })}</span>
+                </div>
+              )}
+            </div>
+
+            {/* Table Area with scroll and sticky headers */}
+            {activeAtt.table_snapshot?.sheets?.[selectedSheetIndex] ? (
+              <div className="flex-1 overflow-auto">
+                <table className="w-full text-left text-xs border-collapse">
+                  <thead className="sticky top-0 z-10 bg-neutral-100 shadow-[inset_0_-1px_0_rgba(0,0,0,0.15)] font-semibold text-neutral-700">
+                    <tr>
+                      <th className="p-2 border-r border-b border-neutral-200 text-center w-12 select-none bg-neutral-150">#</th>
+                      {activeAtt.table_snapshot.sheets[selectedSheetIndex].columns.map((col, idx) => (
+                        <th key={idx} className="p-2 border-r border-b border-neutral-200 max-w-[200px] truncate" title={col}>
+                          {col}
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {activeAtt.table_snapshot.sheets[selectedSheetIndex].rows.map((row, rIdx) => (
+                      <tr key={rIdx} className="border-b border-neutral-150 hover:bg-neutral-50">
+                        <td className="p-2 border-r border-neutral-200 text-center text-neutral-400 select-none font-mono bg-neutral-50/50">{rIdx + 1}</td>
+                        {row.map((cell, cIdx) => (
+                          <td key={cIdx} className="p-2 border-r border-neutral-150 truncate max-w-[200px]" title={cell}>
+                            {cell}
+                          </td>
+                        ))}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <div className="flex-1 flex items-center justify-center p-8 text-neutral-400 font-medium">
+                {t('mediaPreview.parsingOrUnavailable')}
+              </div>
+            )}
+          </div>
+        ) : isTable ? (
+          <div className="w-full h-[82vh] rounded-xl overflow-hidden border border-neutral-800 bg-white shadow-2xl relative">
+            <iframe
+              src={iframeUrl}
+              className="w-full h-full border-none"
+              title={activeAtt.name || 'Google Sheet'}
+            />
+          </div>
+        ) : isImg ? (
+          <img
+            src={activeAtt.url}
+            alt={activeAtt.name}
+            className="max-w-full max-h-[82vh] object-contain rounded-lg shadow-2xl transition-transform"
+          />
+        ) : isVid ? (
+          <video
+            src={activeAtt.url}
+            controls
+            autoPlay
+            className="max-w-full max-h-[82vh] rounded-lg shadow-2xl bg-black"
+          />
+        ) : isAudio ? (
+          <div className="flex flex-col items-center justify-center p-8 bg-neutral-900/90 border border-neutral-800 rounded-xl text-center max-w-md w-full">
+            <div className="w-16 h-16 rounded-full bg-amber-500/10 border border-amber-500/20 flex items-center justify-center mb-4">
+              <Volume2 className="w-8 h-8 text-amber-400" />
+            </div>
+            <p className="text-sm font-medium text-neutral-200 mb-1 truncate max-w-full px-2" title={activeAtt.name}>
+              {activeAtt.name}
+            </p>
+            {activeAtt.description && (
+              <div className="w-full text-xs text-neutral-300 my-3 px-3 py-2.5 text-left bg-neutral-800/80 rounded-lg border border-neutral-700/60 leading-relaxed">
+                <span className="text-amber-400 font-medium block mb-1">{t('mediaPreview.aiTranscription')}</span>
+                {activeAtt.description}
+              </div>
+            )}
+            <audio
+              src={activeAtt.url}
+              controls
+              autoPlay
+              className="w-full mt-2"
+            />
+          </div>
+        ) : (
+          <div className="flex flex-col items-center justify-center p-8 bg-neutral-900/90 border border-neutral-800 rounded-xl text-center max-w-lg w-full">
+            <FileText className="w-14 h-14 text-neutral-400 mb-3" />
+            <p className="text-sm font-medium text-neutral-200 mb-1">{activeAtt.name}</p>
+            {activeAtt.description ? (
+              <div className="w-full text-xs text-neutral-300 my-3 px-3.5 py-3 text-left bg-neutral-850 rounded-lg border border-neutral-750 leading-relaxed font-sans whitespace-pre-wrap max-h-64 overflow-y-auto select-text">
+                <span className="text-neutral-400 font-medium block mb-1 text-[11px] uppercase tracking-wider">{t('mediaPreview.content')}</span>
+                {activeAtt.description}
+              </div>
+            ) : (
+              <p className="text-xs text-neutral-400 mb-4">
+                {t('mediaPreview.previewUnavailable')}
+              </p>
+            )}
+            <button
+              type="button"
+              onClick={handleDownload}
+              className="flex items-center gap-2 px-4 py-2 bg-amber-600 hover:bg-amber-500 text-white rounded-lg text-xs font-medium transition-colors cursor-pointer"
+            >
+              <ExternalLink className="w-4 h-4" />
+              {t('mediaPreview.openDownload')}
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* Bottom hint */}
+      <div className="text-center text-[11px] text-neutral-400 py-1 shrink-0">
+        {t('common.closeHint', { defaultValue: 'Press Esc or click outside to close' })}
+      </div>
+    </div>,
+    document.body
+  );
+};

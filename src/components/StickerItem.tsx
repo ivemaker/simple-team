@@ -1,0 +1,449 @@
+import React, { useState, useRef, useEffect, useCallback } from 'react';
+import { useTranslation } from 'react-i18next';
+import { Card } from '../types';
+import { Palette, Trash2, ListTodo } from 'lucide-react';
+import { CardPopover } from './CardPopover';
+
+interface StickerItemProps {
+  card: Card;
+  scale?: number;
+  scaleRef?: React.RefObject<number>;
+  isSelected: boolean;
+  isHighlighted?: boolean;
+  projectedBounds?: { pos_x: number; pos_y: number; width: number; height: number } | null;
+  canEdit?: boolean;
+  onPointerDown: (e: React.PointerEvent, id: string) => void;
+  onResizeEnd: (
+    id: string,
+    width: number,
+    height: number,
+    beforeSize?: { width: number; height: number },
+    extra?: { auto_height?: boolean }
+  ) => void;
+  onUpdateCardFields: (
+    id: string,
+    fields: Partial<Card>,
+    beforeFields?: Partial<Card>
+  ) => void;
+  onDelete?: (id: string) => void;
+  minWidth: number;
+  minHeight: number;
+  isPositionTransitioning?: boolean;
+  isChecklistSticker?: boolean;
+}
+
+const PALETTE_COLORS = [
+  '#6366f1', // Indigo
+  '#3b82f6', // Blue
+  '#0ea5e9', // Sky
+  '#10b981', // Emerald
+  '#eab308', // Amber
+  '#f97316', // Orange
+  '#ef4444', // Rose
+  '#8b5cf6', // Purple
+];
+
+export function hexToRgba(hex: string, alpha: number): string {
+  if (!hex || typeof hex !== 'string') return `rgba(99, 102, 241, ${alpha})`;
+  let clean = hex.trim();
+  if (clean.startsWith('rgba') || clean.startsWith('rgb')) {
+    return clean;
+  }
+  if (clean.startsWith('#')) {
+    clean = clean.slice(1);
+  }
+  if (clean.length === 3) {
+    clean = clean.split('').map((c) => c + c).join('');
+  }
+  if (clean.length === 6) {
+    const r = parseInt(clean.substring(0, 2), 16);
+    const g = parseInt(clean.substring(2, 4), 16);
+    const b = parseInt(clean.substring(4, 6), 16);
+    if (!isNaN(r) && !isNaN(g) && !isNaN(b)) {
+      return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+    }
+  }
+  return `rgba(99, 102, 241, ${alpha})`;
+}
+
+const StickerItemComponent: React.FC<StickerItemProps> = ({
+  card,
+  scale,
+  scaleRef,
+  isSelected,
+  isHighlighted = false,
+  projectedBounds = null,
+  canEdit = true,
+  onPointerDown,
+  onResizeEnd,
+  onUpdateCardFields,
+  onDelete,
+  minWidth,
+  minHeight,
+  isPositionTransitioning = false,
+  isChecklistSticker = false,
+}) => {
+  const { t } = useTranslation();
+  const defaultStickerTitle = t('sticker.defaultTitle', 'Sticker');
+  const [isEditingTitle, setIsEditingTitle] = useState(false);
+  const [titleInput, setTitleInput] = useState(card.title || defaultStickerTitle);
+  const [isColorPickerOpen, setIsColorPickerOpen] = useState(false);
+
+  // Live preview for color/opacity while interacting with popover
+  const [liveColor, setLiveColor] = useState(card.sticker_color || '#6366f1');
+  const [liveOpacity, setLiveOpacity] = useState(card.sticker_opacity ?? 0.2);
+
+  const initialColorRef = useRef(card.sticker_color || '#6366f1');
+  const initialOpacityRef = useRef(card.sticker_opacity ?? 0.2);
+  const colorPickerRef = useRef<HTMLDivElement>(null);
+  const titleInputRef = useRef<HTMLInputElement>(null);
+
+  // Keep live preview synced when card changes externally
+  useEffect(() => {
+    if (!isColorPickerOpen) {
+      setLiveColor(card.sticker_color || '#6366f1');
+      setLiveOpacity(card.sticker_opacity ?? 0.2);
+    }
+  }, [card.sticker_color, card.sticker_opacity, isColorPickerOpen]);
+
+  useEffect(() => {
+    if (!isEditingTitle) {
+      setTitleInput(card.title || defaultStickerTitle);
+    }
+  }, [card.title, isEditingTitle, defaultStickerTitle]);
+
+  useEffect(() => {
+    if (isEditingTitle) {
+      titleInputRef.current?.select();
+    }
+  }, [isEditingTitle]);
+
+  // Handle closing color popover and saving changes once to DB with undo logging
+  const handleCloseColorPicker = useCallback(() => {
+    setIsColorPickerOpen(false);
+    const beforeColor = initialColorRef.current;
+    const beforeOpacity = initialOpacityRef.current;
+
+    if (liveColor !== beforeColor || Math.abs(liveOpacity - beforeOpacity) > 0.001) {
+      onUpdateCardFields(
+        card.id,
+        { sticker_color: liveColor, sticker_opacity: liveOpacity },
+        { sticker_color: beforeColor, sticker_opacity: beforeOpacity }
+      );
+      initialColorRef.current = liveColor;
+      initialOpacityRef.current = liveOpacity;
+    }
+  }, [card.id, liveColor, liveOpacity, onUpdateCardFields]);
+
+  const handleTitleSubmit = () => {
+    setIsEditingTitle(false);
+    const cleanTitle = titleInput.trim();
+    // Do NOT save if title is empty
+    if (!cleanTitle) {
+      setTitleInput(card.title || defaultStickerTitle);
+      return;
+    }
+    if (cleanTitle !== card.title) {
+      onUpdateCardFields(
+        card.id,
+        { title: cleanTitle },
+        { title: card.title || defaultStickerTitle }
+      );
+    }
+  };
+
+  const handleTitleKeyDown = (e: React.KeyboardEvent) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      handleTitleSubmit();
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      setTitleInput(card.title || defaultStickerTitle);
+      setIsEditingTitle(false);
+    }
+  };
+
+  const effectiveScale = scaleRef?.current ?? scale ?? 1;
+
+  // Resize handler
+  const handleResizePointerDown = (e: React.PointerEvent) => {
+    if (!canEdit || e.button !== 0) return;
+    e.stopPropagation();
+
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const startW = card.width || 480;
+    const startH = card.height || 320;
+
+    let currentW = startW;
+    let currentH = startH;
+
+    const handlePointerMove = (moveEv: PointerEvent) => {
+      const dx = (moveEv.clientX - startX) / effectiveScale;
+      const dy = (moveEv.clientY - startY) / effectiveScale;
+
+      currentW = Math.max(minWidth, Math.round(startW + dx));
+      currentH = Math.max(minHeight, Math.round(startH + dy));
+
+      const el = document.getElementById(`sticker-container-${card.id}`);
+      if (el) {
+        el.style.width = `${currentW}px`;
+        el.style.height = `${currentH}px`;
+      }
+    };
+
+    const handlePointerUp = () => {
+      window.removeEventListener('pointermove', handlePointerMove);
+      window.removeEventListener('pointerup', handlePointerUp);
+
+      if (currentW !== startW || currentH !== startH) {
+        onResizeEnd(card.id, currentW, currentH, { width: startW, height: startH });
+      }
+    };
+
+    window.addEventListener('pointermove', handlePointerMove);
+    window.addEventListener('pointerup', handlePointerUp);
+  };
+
+  const currentColor = isColorPickerOpen ? liveColor : card.sticker_color || '#6366f1';
+  const currentOpacity = isColorPickerOpen ? liveOpacity : card.sticker_opacity ?? 0.2;
+
+  const bgRgba = hexToRgba(currentColor, currentOpacity);
+  const borderRgba = isHighlighted
+    ? hexToRgba(currentColor, 0.9)
+    : hexToRgba(currentColor, 0.5);
+  const headerRgba = hexToRgba(currentColor, Math.min(1, currentOpacity + 0.15));
+
+  // Future size preview offset for dashed outline during drag
+  const showProjectedBounds = isHighlighted && projectedBounds && (
+    projectedBounds.pos_x !== card.pos_x ||
+    projectedBounds.pos_y !== card.pos_y ||
+    projectedBounds.width !== (card.width || 480) ||
+    projectedBounds.height !== (card.height || 320)
+  );
+
+  return (
+    <>
+      {/* Dashed outline preview for projected future size during drag */}
+      {showProjectedBounds && (
+        <div
+          style={{
+            position: 'absolute',
+            left: `${projectedBounds.pos_x}px`,
+            top: `${projectedBounds.pos_y}px`,
+            width: `${projectedBounds.width}px`,
+            height: `${projectedBounds.height}px`,
+            pointerEvents: 'none',
+            borderColor: hexToRgba(currentColor, 0.9),
+          }}
+          className="rounded-2xl border-2 border-dashed bg-indigo-500/5 z-10 transition-all duration-75 animate-pulse"
+        />
+      )}
+
+      <div
+        id={`sticker-container-${card.id}`}
+        data-sticker-id={card.id}
+        style={{
+          position: 'absolute',
+          left: `${card.pos_x}px`,
+          top: `${card.pos_y}px`,
+          width: `${card.width || 480}px`,
+          height: `${card.height || 320}px`,
+          backgroundColor: bgRgba,
+          borderColor: borderRgba,
+          pointerEvents: 'none',
+          transition: isPositionTransitioning
+            ? 'left 280ms cubic-bezier(0.32, 0.72, 0, 1), top 280ms cubic-bezier(0.32, 0.72, 0, 1), width 280ms cubic-bezier(0.32, 0.72, 0, 1), height 280ms cubic-bezier(0.32, 0.72, 0, 1)'
+            : undefined,
+        }}
+        className={`rounded-2xl border transition-shadow select-none group ${
+          isSelected
+            ? 'ring-2 ring-blue-500 shadow-md'
+            : isHighlighted
+            ? 'ring-2 ring-indigo-400 shadow-md'
+            : ''
+        }`}
+      >
+        {/* Top Banner (Height 40px) */}
+        <div
+          style={{
+            backgroundColor: headerRgba,
+            borderBottomColor: hexToRgba(currentColor, 0.4),
+            pointerEvents: 'auto',
+            cursor: canEdit ? 'grab' : 'default',
+          }}
+          onPointerDown={(e) => {
+            if (isEditingTitle) return;
+            onPointerDown(e, card.id);
+          }}
+          data-sticker-header="true"
+          className="h-10 px-3.5 flex items-center justify-between rounded-t-2xl border-b select-none"
+        >
+          <div
+            className="flex items-center gap-2 min-w-0 flex-1"
+            onPointerDown={(e) => {
+              // Allow double click or input focus without header drag interfering
+              if (isEditingTitle) {
+                e.stopPropagation();
+              }
+            }}
+          >
+            {isChecklistSticker && (
+              <ListTodo className="w-3.5 h-3.5 text-neutral-600 shrink-0" />
+            )}
+            {isEditingTitle ? (
+              <input
+                ref={titleInputRef}
+                data-drag-ignore="true"
+                type="text"
+                value={titleInput}
+                onChange={(e) => setTitleInput(e.target.value)}
+                onBlur={handleTitleSubmit}
+                onKeyDown={handleTitleKeyDown}
+                onPointerDown={(e) => e.stopPropagation()}
+                className="bg-white/90 text-neutral-900 text-xs font-semibold px-2 py-1 rounded border border-neutral-300 outline-none w-full max-w-[280px]"
+              />
+            ) : (
+              <span
+                data-drag-ignore="true"
+                onDoubleClick={(e) => {
+                  if (!canEdit) return;
+                  e.stopPropagation();
+                  setIsEditingTitle(true);
+                }}
+                title={canEdit ? t('sticker.doubleClickRename', 'Double click to rename') : undefined}
+                className="text-xs font-semibold text-neutral-800 truncate cursor-text hover:text-neutral-950 transition-colors"
+              >
+                {card.title || defaultStickerTitle}
+              </span>
+            )}
+          </div>
+
+          {/* Trash Icon Button for soft deleting ONLY sticker */}
+          {canEdit && (
+            <button
+              type="button"
+              data-drag-ignore="true"
+              onClick={(e) => {
+                e.stopPropagation();
+                onDelete?.(card.id);
+              }}
+              title={t('sticker.deleteSticker', 'Delete sticker')}
+              className={`p-1 rounded-lg hover:bg-black/10 text-neutral-600 hover:text-rose-600 transition-all cursor-pointer ${
+                isSelected ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
+              }`}
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
+
+        {/* Interactive Controls in Bottom-Right Corner (Color Popover Button & Resize Handle) */}
+        {canEdit && (
+          <div
+            data-drag-ignore="true"
+            style={{ pointerEvents: 'auto' }}
+            className="absolute bottom-2 right-2 flex items-center gap-1.5 opacity-40 group-hover:opacity-100 transition-opacity"
+          >
+            {/* Color & Opacity Popover Button */}
+            <div className="relative" ref={colorPickerRef}>
+              <button
+                type="button"
+                id={`btn-sticker-color-${card.id}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (!isColorPickerOpen) {
+                    initialColorRef.current = card.sticker_color || '#6366f1';
+                    initialOpacityRef.current = card.sticker_opacity ?? 0.2;
+                    setLiveColor(card.sticker_color || '#6366f1');
+                    setLiveOpacity(card.sticker_opacity ?? 0.2);
+                    setIsColorPickerOpen(true);
+                  } else {
+                    handleCloseColorPicker();
+                  }
+                }}
+                title={t('sticker.colorAndOpacity', 'Color and opacity')}
+                className="w-6 h-6 rounded-lg bg-white/90 hover:bg-white text-neutral-700 shadow-xs border border-neutral-200/80 flex items-center justify-center cursor-pointer transition-all hover:scale-105"
+              >
+                <Palette className="w-3.5 h-3.5" />
+              </button>
+
+              {/* Popover Menu via CardPopover */}
+              <CardPopover
+                isOpen={isColorPickerOpen}
+                onClose={handleCloseColorPicker}
+                anchorRef={colorPickerRef}
+                placement="top"
+                align="end"
+              >
+                <div className="w-56 p-3 bg-white/95 backdrop-blur-md rounded-xl border border-neutral-200/90 shadow-xl flex flex-col gap-3 select-none animate-in fade-in zoom-in-95 duration-100">
+                  <div className="text-[11px] font-semibold text-neutral-500 uppercase tracking-wider">
+                    {t('sticker.colorPalette', 'Color palette')}
+                  </div>
+
+                  {/* 8 Color Swatches */}
+                  <div className="grid grid-cols-4 gap-2">
+                    {PALETTE_COLORS.map((c) => (
+                      <button
+                        key={c}
+                        type="button"
+                        onClick={() => setLiveColor(c)}
+                        style={{ backgroundColor: c }}
+                        className={`w-9 h-7 rounded-lg transition-transform cursor-pointer flex items-center justify-center ${
+                          liveColor === c
+                            ? 'ring-2 ring-offset-2 ring-neutral-800 scale-105'
+                            : 'hover:scale-105'
+                        }`}
+                      />
+                    ))}
+                  </div>
+
+                  {/* Opacity Slider */}
+                  <div className="flex flex-col gap-1.5 pt-1 border-t border-neutral-100">
+                    <div className="flex items-center justify-between text-xs text-neutral-600">
+                      <span>{t('sticker.opacity', 'Opacity')}</span>
+                      <span className="font-mono text-[11px]">
+                        {Math.round(liveOpacity * 100)}%
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min="0"
+                      max="1"
+                      step="0.01"
+                      value={liveOpacity}
+                      onChange={(e) => setLiveOpacity(parseFloat(e.target.value))}
+                      className="w-full h-1.5 bg-neutral-200 rounded-lg appearance-none cursor-pointer accent-neutral-800"
+                    />
+                  </div>
+                </div>
+              </CardPopover>
+            </div>
+
+            {/* Resize Handle */}
+            <div
+              onPointerDown={handleResizePointerDown}
+              title={t('sticker.resize', 'Resize')}
+              className="w-6 h-6 rounded-lg bg-white/90 hover:bg-white text-neutral-700 shadow-xs border border-neutral-200/80 flex items-center justify-center cursor-nwse-resize transition-all hover:scale-105"
+            >
+              <svg
+                className="w-3 h-3 text-neutral-500"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2.5"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              >
+                <line x1="21" y1="9" x2="9" y2="21" />
+                <line x1="21" y1="15" x2="15" y2="21" />
+              </svg>
+            </div>
+          </div>
+        )}
+      </div>
+    </>
+  );
+};
+
+export const StickerItem = React.memo(StickerItemComponent);
