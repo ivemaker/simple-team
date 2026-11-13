@@ -21,6 +21,7 @@ import { AttachmentMenu } from './AttachmentMenu';
 import { AppleDrawingModal } from './AppleDrawingModal';
 import { VoiceAudioPlayer } from './VoiceAudioPlayer';
 import { AgentMemoryTree } from './AgentMemoryTree';
+import { TranslatableText } from './TranslatableText';
 import { uploadChatAttachment, ChatAttachmentResult } from '../lib/storageService';
 import { userColor, UserAvatar } from '../utils/userColor';
 import fixWebmDuration from 'fix-webm-duration';
@@ -315,7 +316,7 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
         const { data, error } = await supabase
           .from('agent_messages')
           .select(
-            'id, room_id, user_id, role, content, created_at, attachment_url, attachment_content_type, attachment_description'
+            'id, room_id, user_id, role, content, created_at, attachment_url, attachment_content_type, attachment_description, translations'
           )
           .eq('room_id', currentRoomId)
           .order('created_at', { ascending: true });
@@ -877,10 +878,20 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
                                   : 'border-neutral-200/60 text-neutral-800'
                               }`}
                             >
-                              <AgentMarkdownRenderer
-                                content={msg.content || msg.attachment_description || ''}
-                                isUser={isUser}
-                                isOwn={isOwn}
+                              <TranslatableText
+                                kind={msg.attachment_description ? 'message_transcript' : 'message'}
+                                id={isOfflineDemo ? null : msg.id}
+                                text={msg.content || msg.attachment_description || ''}
+                                translations={msg.translations}
+                                theme={isUser && isOwn ? 'dark' : 'light'}
+                                buttonClassName={isUser && isOwn ? 'text-white/60 hover:text-white' : undefined}
+                                renderText={(displayText) => (
+                                  <AgentMarkdownRenderer
+                                    content={displayText}
+                                    isUser={isUser}
+                                    isOwn={isOwn}
+                                  />
+                                )}
                               />
                             </div>
                           )}
@@ -918,7 +929,21 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
                             </div>
                           )}
 
-                          <AgentMarkdownRenderer content={msg.content || ''} isUser={isUser} isOwn={isOwn} />
+                          {msg.content ? (
+                            <TranslatableText
+                              kind="message"
+                              id={isOfflineDemo ? null : msg.id}
+                              text={msg.content}
+                              translations={msg.translations}
+                              theme={isUser && isOwn ? 'dark' : 'light'}
+                              buttonClassName={isUser && isOwn ? 'text-white/60 hover:text-white' : undefined}
+                              renderText={(displayText) => (
+                                <AgentMarkdownRenderer content={displayText} isUser={isUser} isOwn={isOwn} />
+                              )}
+                            />
+                          ) : (
+                            <AgentMarkdownRenderer content="" isUser={isUser} isOwn={isOwn} />
+                          )}
                         </>
                       )}
                     </div>

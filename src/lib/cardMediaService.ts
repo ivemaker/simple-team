@@ -34,6 +34,7 @@ export async function fetchRoomCardMedia(
           storagePath: row.storage_path,
           type: row.content_type || row.type || 'application/octet-stream',
           description: row.description || null,
+          description_translations: row.description_translations || null,
           table_snapshot: row.table_snapshot || null,
           snapshot_at: row.snapshot_at || null,
           is_processing: Boolean(row.is_processing),
@@ -51,7 +52,7 @@ export async function fetchRoomCardMedia(
     if (fallbackCardIds && fallbackCardIds.length > 0) {
       const { data, error } = await supabase
         .from('attachments')
-        .select('id, card_id, url, storage_path, content_type, description, table_snapshot, snapshot_at, is_processing, created_at')
+        .select('id, card_id, url, storage_path, content_type, description, description_translations, table_snapshot, snapshot_at, is_processing, created_at')
         .in('card_id', fallbackCardIds)
         .is('deleted_at', null)
         .order('created_at', { ascending: false });
@@ -67,6 +68,7 @@ export async function fetchRoomCardMedia(
             storagePath: row.storage_path,
             type: row.content_type || 'application/octet-stream',
             description: row.description || null,
+            description_translations: row.description_translations || null,
             table_snapshot: row.table_snapshot || null,
             snapshot_at: row.snapshot_at || null,
             is_processing: Boolean(row.is_processing),

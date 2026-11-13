@@ -1,4 +1,5 @@
 import express from 'express';
+import { st, ServerLang } from './server/i18n';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
 import { createClient } from '@supabase/supabase-js';
@@ -28,6 +29,32 @@ async function startServer() {
 
   // Таблица актуальных цен на модели Gemini (USD за 1 токен).
   // Внимание: цены Gemini периодически обновляются Google, эту таблицу нужно актуализировать вручную при изменении тарифов.
+
+  // In-memory cache for user language (5 minutes TTL)
+  const userLangCache = new Map<string, { lang: ServerLang; expiresAt: number }>();
+
+  async function getUserLang(userId: string | null | undefined): Promise<ServerLang> {
+    if (!userId) return 'en';
+    const cached = userLangCache.get(userId);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.lang;
+    }
+    try {
+      const supabaseAdmin = getSupabaseAdmin();
+      const { data } = await supabaseAdmin
+        .from('profiles')
+        .select('language')
+        .eq('id', userId)
+        .maybeSingle();
+      const lang: ServerLang = data?.language === 'ru' ? 'ru' : 'en';
+      userLangCache.set(userId, { lang, expiresAt: Date.now() + 5 * 60 * 1000 });
+      return lang;
+    } catch (err) {
+      console.warn('getUserLang error:', err);
+      return 'en';
+    }
+  }
+
   const GEMINI_PRICING: Record<string, { inputCostPerMillion: number; outputCostPerMillion: number }> = {
     'gemini-3.5-flash-lite': {
       inputCostPerMillion: 0.30, // $0.30 за 1M входных токенов
@@ -45,7 +72,7 @@ async function startServer() {
 
   class GeminiRateLimitError extends Error {
     status: number;
-    constructor(message: string = 'Превышен лимит запросов к ИИ, попробуйте через минуту') {
+    constructor(message: string = 'Rate limit exceeded, please try again in a minute') {
       super(message);
       this.name = 'GeminiRateLimitError';
       this.status = 429;
@@ -118,7 +145,7 @@ async function startServer() {
             continue;
           } else {
             console.error(`Gemini Queue HTTP 429 persists after ${maxRetries} retries for ${operationName}`);
-            throw new GeminiRateLimitError('Превышен лимит запросов к ИИ, попробуйте через минуту');
+            throw new GeminiRateLimitError('Rate limit exceeded, please try again in a minute');
           }
         }
 
@@ -147,6 +174,7 @@ async function startServer() {
       | 'describe_attachment'
       | 'summarize_conversation'
       | 'reindex'
+      | 'translate'
       | string;
     model: string;
     usageMetadata?: {
@@ -296,7 +324,7 @@ async function startServer() {
     if (textPart && typeof textPart.text === 'string') {
       return { text: textPart.text.trim(), usageMetadata };
     }
-    return { text: 'Не удалось сформировать текстовый ответ.', usageMetadata };
+    return { text: 'Failed to generate a text response.', usageMetadata };
   };
 
   // Helper to build full embedding text from card and its attachment descriptions
@@ -328,7 +356,7 @@ async function startServer() {
       for (const group of checklist) {
         if (group && typeof group === 'object') {
           if (Array.isArray(group.items)) {
-            const listTitle = group.title || 'Чек-лист';
+            const listTitle = group.title || 'Checklist';
             const itemStrs = group.items
               .map((it: any) => `[${it?.done ? 'x' : ' '}] ${it?.text || ''}`)
               .join(', ');
@@ -339,7 +367,7 @@ async function startServer() {
         }
       }
       if (chkParts.length > 0) {
-        parts.push(`Чек-листы: ${chkParts.join(' | ')}`);
+        parts.push(`Checklists: ${chkParts.join(' | ')}`);
       }
     }
 
@@ -359,9 +387,9 @@ async function startServer() {
           fileName = '';
         }
       }
-      if (!fileName) fileName = 'файл';
+      if (!fileName) fileName = 'file';
 
-      const mediaStr = `Медиа: ${fileName}`;
+      const mediaStr = `Media: ${fileName}`;
       parts.push(mediaStr);
     }
 
@@ -602,10 +630,13 @@ async function startServer() {
         .filter(Boolean)
         .join('\n\n');
 
+      const memLang: ServerLang = userId ? await getUserLang(userId) : 'en';
+      const langDirective = memLang === 'ru' ? 'Пиши по-русски.' : 'Write in English.';
+
       const promptText = `Вот фрагменты разговора (это может быть сырая переписка или уже сжатые сводки предыдущих периодов):
 ${sourceTexts}
 
-Сожми это в единую сводку не длиннее 150 слов, по-русски, сохранив ключевые факты, договорённости и решения. Не теряй важные детали, но и не пересказывай дословно.`;
+Сожми это в единую сводку не длиннее 150 слов, сохранив ключевые факты, договорённости и решения. Не теряй важные детали, но и не пересказывай дословно. ${langDirective}`;
 
       const model = 'gemini-3.5-flash-lite';
       const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
@@ -749,9 +780,9 @@ ${sourceTexts}
       .trim();
 
     const confirmPatterns = [
-      /^(да|давай|подтверждаю|подтвердить|yes|y|ок|ok|делай|согласен|согласна|выполни|выполняй|go|\+)$/i,
-      /^(да|ок|ok|давай)[,\s]+(делай|подтверждаю|выполняй|выполни|удали|удаляй|обнови|измени|сделай|все|всё|примени)/i,
-      /^подтверждаю\s+(действие|удаление|изменение|операцию)/i,
+      /^(?:\u0434\u0430|\u0434\u0430\u0432\u0430\u0439|\u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0430\u044E|\u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0434\u0438\u0442\u044C|yes|y|\u043E\u043A|ok|\u0434\u0435\u043B\u0430\u0439|\u0441\u043E\u0433\u043B\u0430\u0441\u0435\u043D|\u0441\u043E\u0433\u043B\u0430\u0441\u043D\u0430|\u0432\u044B\u043F\u043E\u043B\u043D\u0438|\u0432\u044B\u043F\u043E\u043B\u043D\u044F\u0439|go|\+)$/i,
+      /^(?:\u0434\u0430|\u043E\u043A|ok|\u0434\u0430\u0432\u0430\u0439)[,\s]+(?:\u0434\u0435\u043B\u0430\u0439|\u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0430\u044E|\u0432\u044B\u043F\u043E\u043B\u043D\u044F\u0439|\u0432\u044B\u043F\u043E\u043B\u043D\u0438|\u0443\u0434\u0430\u043B\u0438|\u0443\u0434\u0430\u043B\u044F\u0439|\u043E\u0431\u043D\u043E\u0432\u0438|\u0438\u0437\u043C\u0435\u043D\u0438|\u0441\u0434\u0435\u043B\u0430\u0439|\u0432\u0441\u0435|\u0432\u0441\u0451|\u043F\u0440\u0438\u043C\u0435\u043D\u0438)/i,
+      /^\u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0430\u044E\s+(?:\u0434\u0435\u0439\u0441\u0442\u0432\u0438\u0435|\u0443\u0434\u0430\u043B\u0435\u043D\u0438\u0435|\u0438\u0437\u043C\u0435\u043D\u0435\u043D\u0438\u0435|\u043E\u043F\u0435\u0440\u0430\u0446\u0438\u044E)/i,
     ];
 
     for (const pat of confirmPatterns) {
@@ -759,9 +790,9 @@ ${sourceTexts}
     }
 
     const cancelPatterns = [
-      /^(нет|не надо|не нужно|отмена|отменить|cancel|no|n|не делай|стоп|отбой|не стоит|отклонить|-)$/i,
-      /^(нет|не)[,\s]+(не надо|не нужно|отмена|отмени|отменить|не делай|не стоит)/i,
-      /^отмени(ть)?\s+(действие|удаление|изменение|операцию)/i,
+      /^(?:\u043D\u0435\u0442|\u043D\u0435\s+\u043D\u0430\u0434\u043E|\u043D\u0435\s+\u043D\u0443\u0436\u043D\u043E|\u043E\u0442\u043C\u0435\u043D\u0430|\u043E\u0442\u043C\u0435\u043D\u0438\u0442\u044C|cancel|no|n|\u043D\u0435\s+\u0434\u0435\u043B\u0430\u0439|\u0441\u0442\u043E\u043F|\u043E\u0442\u0431\u043E\u0439|\u043D\u0435\s+\u0441\u0442\u043E\u0438\u0442|\u043E\u0442\u043A\u043B\u043E\u043D\u0438\u0442\u044C|-)$/i,
+      /^(?:\u043D\u0435\u0442|\u043D\u0435)[,\s]+(?:\u043D\u0435\s+\u043D\u0430\u0434\u043E|\u043D\u0435\s+\u043D\u0443\u0436\u043D\u043E|\u043E\u0442\u043C\u0435\u043D\u0430|\u043E\u0442\u043C\u0435\u043D\u0438|\u043E\u0442\u043C\u0435\u043D\u0438\u0442\u044C|\u043D\u0435\s+\u0434\u0435\u043B\u0430\u0439|\u043D\u0435\s+\u0441\u0442\u043E\u0438\u0442)/i,
+      /^\u043E\u0442\u043C\u0435\u043D\u0438(?:\u0442\u044C)?\s+(?:\u0434\u0435\u0439\u0441\u0442\u0432\u0438\u0435|\u0443\u0434\u0430\u043B\u0435\u043D\u0438\u0435|\u0438\u0437\u043C\u0435\u043D\u0435\u043D\u0438\u0435|\u043E\u043F\u0435\u0440\u0430\u0446\u0438\u044E)/i,
     ];
 
     for (const pat of cancelPatterns) {
@@ -790,6 +821,8 @@ ${sourceTexts}
       mode?: 'replace' | 'add';
     }>;
   }> => {
+    const userLang: ServerLang = await getUserLang(user?.id);
+
     // Check permission to edit room before executing confirmed action
     try {
       const { data: canEditRoom, error: canEditErr } = await supabase.rpc('user_can_edit_room', {
@@ -798,7 +831,7 @@ ${sourceTexts}
       });
       if (canEditErr || canEditRoom === false) {
         return {
-          replyText: 'У вас нет прав на редактирование этой комнаты (только просмотр).',
+          replyText: st(userLang, 'action.no_edit_permission'),
           anyCardCreated: false,
           anyCardUpdated: false,
           anyCardDeleted: false,
@@ -821,7 +854,7 @@ ${sourceTexts}
       card_ids: string[];
       mode?: 'replace' | 'add';
     }> = [];
-    let replyText = `Выполнено: ${pending.summary}.`;
+    let replyText = st(userLang, 'confirm.completed', { summary: pending.summary });
 
     const { toolName, args, cardIds } = pending;
 
@@ -836,7 +869,7 @@ ${sourceTexts}
       const preservedRooms = (cardsInRoom || []).filter((c: any) => !!c.child_room_id);
 
       if (eligible.length === 0) {
-        replyText = 'В этой комнате нет карточек для удаления.';
+        replyText = st(userLang, 'card.delete_none_in_room');
       } else {
         for (const card of eligible) {
           await supabase
@@ -862,9 +895,9 @@ ${sourceTexts}
         }
 
         anyCardDeleted = true;
-        replyText = `Удалил все карточки в комнате (${eligible.length} шт.). Если потребуется, действие можно отменить.`;
+        replyText = st(userLang, 'card.delete_all_success', { count: eligible.length });
         if (preservedRooms.length > 0) {
-          replyText += ` Карточки с вложенными комнатами (${preservedRooms.length} шт.) сохранены.`;
+          replyText += st(userLang, 'card.delete_all_rooms_preserved', { count: preservedRooms.length });
         }
       }
     } else if (toolName === 'delete_card') {
@@ -876,7 +909,7 @@ ${sourceTexts}
         .is('deleted_at', null);
 
       if (!targetCards || targetCards.length === 0) {
-        replyText = 'Карточки для удаления не найдены (возможно, уже удалены).';
+        replyText = st(userLang, 'card.delete_not_found');
       } else {
         const deletedNames: string[] = [];
         for (const existingCard of targetCards) {
@@ -889,7 +922,7 @@ ${sourceTexts}
 
           if (!deleteErr) {
             anyCardDeleted = true;
-            deletedNames.push(`«${existingCard.title || 'без названия'}»`);
+            deletedNames.push(`«${existingCard.title || st(userLang, 'action.unnamed_card')}»`);
             try {
               const { error: logErr } = await supabase.rpc('log_action', {
                 target_room_id: roomId,
@@ -909,9 +942,9 @@ ${sourceTexts}
         }
 
         if (deletedNames.length === 1) {
-          replyText = `Удалил карточку ${deletedNames[0]}. Если потребуется, действие можно отменить.`;
+          replyText = st(userLang, 'card.deleted_single', { name: deletedNames[0] });
         } else if (deletedNames.length > 1) {
-          replyText = `Удалил ${deletedNames.length} карточек: ${deletedNames.join(', ')}. Если потребуется, действие можно отменить.`;
+          replyText = st(userLang, 'card.deleted_multiple', { count: deletedNames.length, names: deletedNames.join(', ') });
         }
       }
     } else if (toolName === 'bulk_update_cards') {
@@ -923,7 +956,7 @@ ${sourceTexts}
         .is('deleted_at', null);
 
       if (!targetCards || targetCards.length === 0) {
-        replyText = 'Карточки для массового обновления не найдены в этой комнате.';
+        replyText = st(userLang, 'card.bulk_update_not_found');
       } else {
         if (args.due_at && targetCards.length > 0) {
           const limits: { maxDue: string; title: string | null }[] = [];
@@ -947,7 +980,11 @@ ${sourceTexts}
             const maxDate = new Date(earliest.maxDue).getTime();
             if (desiredDate > maxDate) {
               return {
-                replyText: `Не удалось установить срок: дата ${args.due_at.slice(0, 10)} превышает максимально допустимый срок ${earliest.maxDue.slice(0, 10)}${earliest.title ? ` (комната «${earliest.title}»)` : ''}.`,
+                replyText: st(userLang, 'card.due_date_exceeded', {
+                  date: args.due_at.slice(0, 10),
+                  maxDue: earliest.maxDue.slice(0, 10),
+                  room: earliest.title ? ` (${st(userLang, 'format.in_room_levels_above', { roomName: earliest.title, distance: 1 })})` : '',
+                }),
                 anyCardCreated: false,
                 anyCardUpdated: false,
                 anyCardDeleted: false,
@@ -974,13 +1011,13 @@ ${sourceTexts}
 
         if (rpcErr) {
           console.error('bulk_update_cards_logged RPC error in confirmed execution:', rpcErr);
-          replyText = `Не удалось массово обновить карточки: ${rpcErr.message}`;
+          replyText = st(userLang, 'card.bulk_update_failed', { message: rpcErr.message });
         } else {
           anyCardUpdated = true;
           const updatedCount = rpcRes?.updated ?? targetCards.length;
           const convertedCount = rpcRes?.converted ?? 0;
-          const convertedMsg = convertedCount > 0 ? ` ${convertedCount} заметок превращены в задачи.` : '';
-          replyText = `Массово обновил ${updatedCount} карточек.${convertedMsg}`;
+          const convertedMsg = convertedCount > 0 ? st(userLang, 'card.bulk_update_converted', { count: convertedCount }) : '';
+          replyText = st(userLang, 'card.bulk_update_success', { count: updatedCount, details: '', converted: convertedMsg });
           confirmedClientActions.push({
             type: 'focus',
             room_id: roomId,
@@ -996,7 +1033,7 @@ ${sourceTexts}
 
       if (dupErr) {
         console.error('duplicate_cards RPC error in confirmed execution:', dupErr);
-        replyText = `Не удалось дублировать карточки: ${dupErr.message}`;
+        replyText = st(userLang, 'card.duplicate_failed', { message: dupErr.message });
       } else {
         anyCardCreated = true;
         const resObj = (dupRes || {}) as any;
@@ -1012,7 +1049,7 @@ ${sourceTexts}
             card_ids: newCardIds,
           });
         }
-        replyText = `Создал копии ${cardIds.length} карточек.`;
+        replyText = st(userLang, 'card.duplicate_success_multiple', { count: cardIds.length });
       }
     } else if (toolName === 'arrange_cards') {
       const { data: targetCards } = await supabase
@@ -1023,7 +1060,7 @@ ${sourceTexts}
         .is('deleted_at', null);
 
       if (!targetCards || targetCards.length <= 1) {
-        replyText = 'Для выравнивания или упорядочивания необходимо как минимум 2 карточки.';
+        replyText = st(userLang, 'card.arrange_min_two');
       } else {
         const mode: ArrangeMode = args.mode || 'grid';
         const newPositions = computeArrangedPositions(targetCards, mode);
@@ -1055,13 +1092,13 @@ ${sourceTexts}
           });
         }
         const modeLabels: Record<ArrangeMode, string> = {
-          grid: 'по сетке',
-          align_left: 'по левому краю',
-          align_top: 'по верхнему краю',
-          distribute_h: 'равномерно по горизонтали',
-          distribute_v: 'равномерно по вертикали',
+          grid: st(userLang, 'card.arrange_mode_grid'),
+          align_left: st(userLang, 'card.arrange_mode_align_left'),
+          align_top: st(userLang, 'card.arrange_mode_align_top'),
+          distribute_h: st(userLang, 'card.arrange_mode_distribute_h'),
+          distribute_v: st(userLang, 'card.arrange_mode_distribute_v'),
         };
-        replyText = `Упорядочил ${targetCards.length} карточек ${modeLabels[mode] || mode}.`;
+        replyText = st(userLang, 'card.arrange_success', { count: targetCards.length, mode: modeLabels[mode] || mode });
       }
     } else if (toolName === 'set_card_label') {
       const { data: targetCards } = await supabase
@@ -1072,7 +1109,7 @@ ${sourceTexts}
         .is('deleted_at', null);
 
       if (!targetCards || targetCards.length === 0) {
-        replyText = 'Карточки для установки метки не найдены.';
+        replyText = st(userLang, 'label.no_cards');
       } else {
         const isRemove = args.remove === true || !args.label_name;
         if (isRemove) {
@@ -1084,12 +1121,12 @@ ${sourceTexts}
 
           if (updErr) {
             console.error('update_cards_fields error removing label in confirmed execution:', updErr);
-            replyText = `Не удалось снять цветовые метки: ${updErr.message}`;
+            replyText = st(userLang, 'label.remove_failed', { message: updErr.message });
           } else {
             anyCardUpdated = true;
             lastTargetCardId = targetCards[0].id;
             const updatedCount = updData?.changed ?? targetCards.length;
-            replyText = `Снял цветовые метки с ${updatedCount} карточек.`;
+            replyText = st(userLang, 'label.remove_multiple', { count: updatedCount });
             confirmedClientActions.push({
               type: 'focus',
               room_id: roomId,
@@ -1105,7 +1142,7 @@ ${sourceTexts}
 
           const labelList = Array.isArray(foundLabels) ? foundLabels : [];
           if (findErr || labelList.length === 0) {
-            replyText = `Метка «${reqLabelName}» не найдена.`;
+            replyText = st(userLang, 'label.not_found', { label: reqLabelName, available: '' });
           } else {
             const matchedLabel = labelList[0];
             const { data: updData, error: updErr } = await supabase.rpc('update_cards_fields', {
@@ -1116,12 +1153,12 @@ ${sourceTexts}
 
             if (updErr) {
               console.error('update_cards_fields error setting label in confirmed execution:', updErr);
-              replyText = `Не удалось установить метку: ${updErr.message}`;
+              replyText = st(userLang, 'label.set_failed', { message: updErr.message });
             } else {
               anyCardUpdated = true;
               lastTargetCardId = targetCards[0].id;
               const updatedCount = updData?.changed ?? targetCards.length;
-              replyText = `Установил метку «${matchedLabel.name}» для ${updatedCount} карточек.`;
+              replyText = st(userLang, 'label.set_multiple', { label: matchedLabel.name, count: updatedCount });
               confirmedClientActions.push({
                 type: 'focus',
                 room_id: roomId,
@@ -1140,12 +1177,12 @@ ${sourceTexts}
 
       if (mergeErr) {
         console.error('merge_cards_into_one RPC error in confirmed execution:', mergeErr);
-        replyText = `Не удалось объединить карточки: ${mergeErr.message}`;
+        replyText = st(userLang, 'merge.failed', { message: mergeErr.message });
       } else {
         anyCardCreated = true;
         anyCardUpdated = true;
         const newCardId = (mergeRes as any)?.new_card_id;
-        const mergedTitle = (mergeRes as any)?.title || 'Комната';
+        const mergedTitle = (mergeRes as any)?.title || st(userLang, 'format.current_room');
         const keptInside = Number((mergeRes as any)?.kept_inside || 0);
 
         if (newCardId) {
@@ -1164,9 +1201,9 @@ ${sourceTexts}
           }
         }
 
-        let msg = `Объединил карточки в «${mergedTitle}».`;
+        let msg = st(userLang, 'merge.success', { title: mergedTitle });
         if (keptInside > 0) {
-          msg += ` Сохранено карточек внутри: ${keptInside}.`;
+          msg += st(userLang, 'merge.kept_inside', { count: keptInside });
         }
         replyText = msg;
       }
@@ -1184,12 +1221,12 @@ ${sourceTexts}
 
       if (rpcErr) {
         console.error('group_cards_into_room RPC error in confirmed execution:', rpcErr);
-        replyText = `Не удалось сгруппировать карточки: ${rpcErr.message}`;
+        replyText = st(userLang, 'group.failed', { message: rpcErr.message });
       } else {
         anyCardCreated = true;
         anyCardUpdated = true;
         const newCardId = (rpcRes as any)?.new_card_id;
-        const roomTitle = (rpcRes as any)?.title || newTitle || 'Группа';
+        const roomTitle = (rpcRes as any)?.title || newTitle || st(userLang, 'format.current_room');
         const movedCount = (rpcRes as any)?.moved || cardIds.length;
 
         if (newCardId) {
@@ -1200,7 +1237,7 @@ ${sourceTexts}
             card_ids: [newCardId],
           });
         }
-        replyText = `Сгруппировал ${movedCount} карточек в комнату «${roomTitle}».`;
+        replyText = st(userLang, 'group.success', { count: movedCount, title: roomTitle });
       }
     } else if (toolName === 'cards_to_checklist') {
       const targetCardId = args.target_card_id;
@@ -1222,18 +1259,18 @@ ${sourceTexts}
       if (rpcErr) {
         console.error('cards_to_checklist_items RPC error in confirmed execution:', rpcErr);
         if (rpcErr.message && rpcErr.message.includes('NEEDS_CONFIRMATION')) {
-          replyText = 'Не удалось превратить карточки в пункты чек-листа: карточки содержат вложенное содержимое и требуют подтверждения.';
-        } else if (rpcErr.message && (rpcErr.message.includes('простые') || rpcErr.message.includes('simple') || rpcErr.message.includes('child_room'))) {
-          replyText = 'Не удалось превратить карточки в пункты чек-листа: в чек-лист можно добавлять только простые карточки (без вложенных комнат и сложных связей).';
+          replyText = st(userLang, 'checklist.cards_to_checklist_needs_confirm');
+        } else if (rpcErr.message && (rpcErr.message.includes('\u043F\u0440\u043E\u0441\u0442\u044B\u0435') || rpcErr.message.includes('simple') || rpcErr.message.includes('child_room'))) {
+          replyText = st(userLang, 'checklist.cards_to_checklist_simple_only');
         } else {
-          replyText = `Не удалось превратить карточки в пункты чек-листа: ${rpcErr.message}`;
+          replyText = st(userLang, 'checklist.cards_to_checklist_failed', { message: rpcErr.message });
         }
       } else {
         anyCardUpdated = true;
         anyCardDeleted = true;
         lastTargetCardId = targetCardId;
         const absorbedCount = (rpcRes as any)?.absorbed || cardIds.length;
-        replyText = `Превратил ${absorbedCount} карточек в пункты чек-листа.`;
+        replyText = st(userLang, 'checklist.cards_to_checklist_success', { count: absorbedCount, title: '' });
         confirmedClientActions.push({
           type: 'focus',
           room_id: roomId,
@@ -1251,13 +1288,13 @@ ${sourceTexts}
 
       if (rpcErr) {
         console.error('add_checklist_lists_bulk RPC error in confirmed execution:', rpcErr);
-        replyText = `Не удалось создать чек-листы: ${rpcErr.message}`;
+        replyText = st(userLang, 'checklist.bulk_create_failed', { message: rpcErr.message });
       } else {
         anyCardUpdated = true;
         lastTargetCardId = targetCardId;
         const listsCreated = (rpcRes as any)?.lists_created ?? (args.p_lists?.length || 1);
         const itemsCreated = (rpcRes as any)?.items_created ?? args.total_items ?? 0;
-        replyText = `Создал ${itemsCreated} пунктов в ${listsCreated} списках карточки.`;
+        replyText = st(userLang, 'checklist.bulk_create_success', { itemsCount: itemsCreated, listsCount: listsCreated, title: '' });
         confirmedClientActions.push({
           type: 'focus',
           room_id: roomId,
@@ -1276,11 +1313,11 @@ ${sourceTexts}
 
       if (rpcErr) {
         console.error('update_checklist_items RPC error in confirmed execution:', rpcErr);
-        replyText = `Не удалось обновить пункты чек-листов: ${rpcErr.message}`;
+        replyText = st(userLang, 'checklist.bulk_update_failed', { message: rpcErr.message });
       } else {
         anyCardUpdated = true;
         const updatedCount = (rpcRes as any)?.updated ?? args.items_count ?? 0;
-        replyText = `Обновил ${updatedCount} пунктов чек-листов.`;
+        replyText = st(userLang, 'checklist.bulk_update_success', { itemsCount: updatedCount, cardsCount: cardIds.length });
         confirmedClientActions.push({
           type: 'focus',
           room_id: roomId,
@@ -1297,10 +1334,10 @@ ${sourceTexts}
 
       if (rpcErr) {
         console.error('delete_checklist_list RPC error in confirmed execution:', rpcErr);
-        replyText = `Не удалось удалить список: ${rpcErr.message}`;
+        replyText = st(userLang, 'checklist.delete_list_failed', { message: rpcErr.message });
       } else {
         anyCardUpdated = true;
-        replyText = `Удалил список «${args.list_title}» и его пункты.`;
+        replyText = st(userLang, 'checklist.delete_list_success', { title: args.list_title, cardTitle: '' });
         confirmedClientActions.push({
           type: 'focus',
           room_id: roomId,
@@ -1327,12 +1364,12 @@ ${sourceTexts}
 
       if (rpcErr) {
         console.error('add_checklist_lists_bulk error in confirmed set_checklist_items:', rpcErr);
-        replyText = `Не удалось обновить список «${args.list_title}»: ${rpcErr.message}`;
+        replyText = st(userLang, 'checklist.update_failed', { message: rpcErr.message });
       } else {
         anyCardUpdated = true;
         lastTargetCardId = args.card_id;
         const itemsCreated = (rpcRes as any)?.items_created ?? args.new_count ?? 0;
-        replyText = `Заменил пункты списка «${args.list_title}» (создано ${itemsCreated} новых пунктов).`;
+        replyText = st(userLang, 'checklist.set_items_success', { listTitle: args.list_title, cardTitle: '', count: itemsCreated });
         confirmedClientActions.push({
           type: 'focus',
           room_id: roomId,
@@ -1349,12 +1386,12 @@ ${sourceTexts}
 
       if (rpcErr) {
         console.error('move_cards_into_card RPC error in confirmed execution:', rpcErr);
-        replyText = `Не удалось переместить карточки: ${rpcErr.message}`;
+        replyText = st(userLang, 'move_inside.failed', { message: rpcErr.message });
       } else {
         anyCardUpdated = true;
         lastTargetCardId = targetCardId;
         const movedCount = (rpcRes as any)?.moved || cardIds.length;
-        replyText = `Переместил ${movedCount} карточек внутрь карточки.`;
+        replyText = st(userLang, 'move_inside.success', { count: movedCount, title: '' });
         confirmedClientActions.push({
           type: 'focus',
           room_id: roomId,
@@ -1464,26 +1501,21 @@ ${sourceTexts}
     cardRoomId: string | null | undefined,
     currentRoomId: string,
     visibleRoomChain: string[],
-    roomIdToTitle: Map<string, string>
+    roomIdToTitle: Map<string, string>,
+    lang: ServerLang = 'ru'
   ): string {
     if (!cardRoomId || cardRoomId === currentRoomId) {
-      return 'в этой комнате';
+      return st(lang, 'format.in_this_room');
     }
     const idx = visibleRoomChain.indexOf(cardRoomId);
     const distance = idx > 0 ? idx : 1;
-    const mod10 = distance % 10;
-    const mod100 = distance % 100;
-    let levelWord = 'уровней';
-    if (mod100 < 11 || mod100 > 19) {
-      if (mod10 === 1) levelWord = 'уровень';
-      else if (mod10 >= 2 && mod10 <= 4) levelWord = 'уровня';
-    }
-    const roomName = roomIdToTitle.get(cardRoomId) || 'Родительская комната';
-    return `в комнате «${roomName}», на ${distance} ${levelWord} выше`;
+    const roomName = roomIdToTitle.get(cardRoomId) || st(lang, 'format.parent_room');
+    return st(lang, 'format.in_room_levels_above', { roomName, distance });
   }
 
   // API Endpoint: /api/agent
   app.post('/api/agent', async (req, res) => {
+    let userLang: ServerLang = 'en';
     try {
       // 1. Authenticate via Bearer session JWT token
       const authHeader = req.headers.authorization;
@@ -1504,6 +1536,7 @@ ${sourceTexts}
       }
 
       const userId = user.id;
+      userLang = await getUserLang(userId);
 
       const { action } = req.body || {};
 
@@ -1526,7 +1559,7 @@ ${sourceTexts}
         }
 
         if (!targetRoomId) {
-          return res.status(403).json({ error: 'Нет доступа к этой комнате' });
+          return res.status(403).json({ error: st(userLang, 'error.forbidden_room') });
         }
 
         const { data: hasAccess, error: accessErr } = await supabase.rpc('user_has_room_access', {
@@ -1535,7 +1568,7 @@ ${sourceTexts}
         });
 
         if (accessErr || !hasAccess) {
-          return res.status(403).json({ error: 'Нет доступа к этой комнате' });
+          return res.status(403).json({ error: st(userLang, 'error.forbidden_room') });
         }
 
         await updateCardEmbedding(cardId, { userId, roomId: targetRoomId });
@@ -1557,7 +1590,7 @@ ${sourceTexts}
           console.warn('Error checking agent daily message count limit:', countErr);
         } else if (typeof count === 'number' && count >= 150) {
           return res.status(429).json({
-            error: 'Дневной лимит сообщений агенту исчерпан, попробуйте завтра',
+            error: st(userLang, 'error.daily_limit_reached'),
           });
         }
 
@@ -1586,7 +1619,7 @@ ${sourceTexts}
         // Check user access and build visible room chain
         const { chain: visibleRoomChain, stoppedBySharingBoundary } = await getVisibleRoomChain(roomId, userId, supabase);
         if (visibleRoomChain.length === 0) {
-          return res.status(403).json({ error: 'Нет доступа к этой комнате' });
+          return res.status(403).json({ error: st(userLang, 'error.forbidden_room') });
         }
 
         const roomIdToTitle = new Map<string, string>();
@@ -1597,7 +1630,7 @@ ${sourceTexts}
             .in('id', visibleRoomChain);
           if (Array.isArray(roomsList)) {
             for (const r of roomsList) {
-              const t = r.title?.trim() || (r.parent_card_id === null ? 'Главная' : 'Без названия');
+              const t = r.title?.trim() || (r.parent_card_id === null ? st(userLang, 'format.main_room') : st(userLang, 'action.unnamed_card'));
               roomIdToTitle.set(r.id, t);
             }
           }
@@ -1651,7 +1684,7 @@ ${sourceTexts}
               });
             } else if (decision === 'cancel') {
               pendingConfirmations.delete(pendingKey);
-              const cancelReply = 'Действие отменено.';
+              const cancelReply = st(userLang, 'action.canceled');
 
               await supabase.from('agent_messages').insert([
                 {
@@ -3472,7 +3505,7 @@ ${boundaryPromptBlock} Фразу из базы знаний о том, что �
 
 Не утверждай, что проверил комнаты, если ты не вызвал для этого инструмент. Если поиск ничего не нашёл — так и скажи, указав, где искал.
 
-Ты — ассистент рабочего пространства SimpleTeam в текущей комнате. Отвечай кратко и по делу, на русском языке.
+Ты — ассистент рабочего пространства SimpleTeam в текущей комнате. Отвечай кратко и по делу. Отвечай на языке последнего сообщения пользователя; если язык неясен — на ${userLang === 'ru' ? 'русском языке' : 'английском языке'}.
 
 В SimpleTeam основная единица называется «комната» — это одновременно и карточка на холсте, и пространство внутри неё. Пользователь может называть её любым из слов: комната, карточка, задача, заметка, пространство, раздел, проект, папка, доска, блок, элемент. Все они означают одно и то же — воспринимай их как синонимы и не переспрашивай, что имеется в виду, если из контекста понятно, о каком объекте речь. Различие есть только по типу: карточка бывает заметкой (note) или задачей (task) — задача имеет статус, исполнителя и сроки.
 
@@ -3525,7 +3558,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
             if (validSelected.length === 0) {
               return {
                 cards: [],
-                errorReply: 'Сейчас ничего не выделено.',
+                errorReply: st(userLang, 'action.nothing_selected'),
               };
             }
             return { cards: validSelected };
@@ -3541,7 +3574,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
             if (!allCards || allCards.length === 0) {
               return {
                 cards: [],
-                errorReply: 'В этой комнате нет активных карточек.',
+                errorReply: st(userLang, 'action.no_active_cards'),
               };
             }
             return { cards: allCards };
@@ -3571,7 +3604,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
           if (rawRefs.length === 0 && rawTitles.length === 0 && rawIds.length === 0) {
             return {
               cards: [],
-              errorReply: 'Не указана карточка. Укажите номер карточки из контекста (например, K1) или её название.',
+              errorReply: st(userLang, 'action.card_not_specified'),
             };
           }
 
@@ -3660,7 +3693,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
               const listStr = cardsList.map((c: any) => `«${c.title}»`).join(', ');
               return {
                 cards: [],
-                errorReply: `Найдено несколько карточек с похожим названием: ${listStr}. Уточните, какую именно вы имели в виду?`,
+                errorReply: st(userLang, 'card.multiple_similar_matches', { list: listStr }),
               };
             }
           }
@@ -3668,7 +3701,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
           if (foundCards.length === 0 && notFoundItems.length > 0) {
             return {
               cards: [],
-              errorReply: `Карточки (${notFoundItems.join(', ')}) не найдены в этой комнате. Уточните название или номер.`,
+              errorReply: st(userLang, 'card.cards_not_found', { items: notFoundItems.join(', ') }),
             };
           }
 
@@ -3693,10 +3726,10 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
           if (!card) {
             const { cards: targetCards, errorReply } = await resolveCardsForTool(args, toolName);
             if (!targetCards || targetCards.length === 0) {
-              return { errorReply: errorReply || 'Карточка не найдена в этой комнате.' };
+              return { errorReply: errorReply || st(userLang, 'card.not_found_in_room') };
             }
             if (targetCards.length > 1) {
-              return { errorReply: 'Найдено несколько карточек. Укажите конкретную карточку (например, K1 или название).' };
+              return { errorReply: st(userLang, 'action.multiple_cards_specify') };
             }
             card = targetCards[0];
           }
@@ -3706,14 +3739,18 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
             groups = [
               {
                 id: 'group_default',
-                title: 'Чек-лист 1',
+                title: st(userLang, 'format.checklist_1'),
                 items: groups,
               },
             ];
           }
 
           if (groups.length === 0 || groups.every((g: any) => !Array.isArray(g.items) || g.items.length === 0)) {
-            return { errorReply: `У карточки «${card.title || 'без названия'}» нет пунктов чек-листа.` };
+            return {
+              errorReply: st(userLang, 'checklist.no_items_on_card', {
+                title: card.title || st(userLang, 'action.unnamed_card'),
+              }),
+            };
           }
 
           let targetGroup: any = null;
@@ -3723,17 +3760,27 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
             if (exactMatches.length === 1) {
               targetGroup = exactMatches[0];
             } else if (exactMatches.length > 1) {
-              return { errorReply: `Найдено несколько чек-листов с названием «${args.list_title}». Уточните название.` };
+              return {
+                errorReply: st(userLang, 'checklist.multiple_exact_lists', { title: args.list_title }),
+              };
             } else {
               const subMatches = groups.filter((g: any) => (g.title || '').toLowerCase().includes(reqTitle));
               if (subMatches.length === 1) {
                 targetGroup = subMatches[0];
               } else if (subMatches.length > 1) {
                 const listNames = subMatches.map((g: any) => `«${g.title}»`).join(', ');
-                return { errorReply: `Найдено несколько чек-листов с похожим названием: ${listNames}. Уточните название.` };
+                return {
+                  errorReply: st(userLang, 'checklist.multiple_similar_lists', { lists: listNames }),
+                };
               } else {
-                const available = groups.map((g: any) => `«${g.title || 'Чек-лист'}»`).join(', ');
-                return { errorReply: `Чек-лист «${args.list_title}» не найден у карточки «${card.title || 'без названия'}». Доступные списки: ${available}.` };
+                const available = groups.map((g: any) => `«${g.title || st(userLang, 'format.checklist')}»`).join(', ');
+                return {
+                  errorReply: st(userLang, 'checklist.list_not_found', {
+                    title: args.list_title,
+                    cardTitle: card.title || st(userLang, 'action.unnamed_card'),
+                    available,
+                  }),
+                };
               }
             }
           } else {
@@ -3741,8 +3788,13 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
               targetGroup = groups[0];
             } else {
               if (typeof args.item_index === 'number' && args.item_index > 0) {
-                const available = groups.map((g: any) => `«${g.title || 'Чек-лист'}»`).join(', ');
-                return { errorReply: `У карточки «${card.title || 'без названия'}» несколько чек-листов (${available}). Укажите название нужного списка в параметре list_title.` };
+                const available = groups.map((g: any) => `«${g.title || st(userLang, 'format.checklist')}»`).join(', ');
+                return {
+                  errorReply: st(userLang, 'checklist.multiple_lists_specify', {
+                    title: card.title || st(userLang, 'action.unnamed_card'),
+                    available,
+                  }),
+                };
               }
               targetGroup = null;
             }
@@ -3771,7 +3823,11 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
           }
 
           if (candidates.length === 0) {
-            return { errorReply: `В чек-листе карточки «${card.title || 'без названия'}» нет активных пунктов.` };
+            return {
+              errorReply: st(userLang, 'checklist.no_active_items', {
+                title: card.title || st(userLang, 'action.unnamed_card'),
+              }),
+            };
           }
 
           let foundCandidate: Candidate | null = null;
@@ -3779,17 +3835,27 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
           if (args.item_id) {
             foundCandidate = candidates.find((c) => c.item.id === args.item_id) || null;
             if (!foundCandidate) {
-              return { errorReply: `Пункт чек-листа с указанным ID не найден у карточки «${card.title || 'без названия'}».` };
+              return {
+                errorReply: st(userLang, 'checklist.item_id_not_found', {
+                  title: card.title || st(userLang, 'action.unnamed_card'),
+                }),
+              };
             }
           } else if (typeof args.item_index === 'number' && args.item_index > 0) {
             if (targetGroup) {
               const visibleCount = (targetGroup.items || []).filter((it: any) => !it.hidden).length;
               if (args.item_index > visibleCount) {
-                return { errorReply: `Пункт с номером ${args.item_index} не найден в списке «${targetGroup.title}» (всего пунктов: ${visibleCount}).` };
+                return {
+                  errorReply: st(userLang, 'checklist.item_index_out_of_bounds', {
+                    index: args.item_index,
+                    title: targetGroup.title,
+                    count: visibleCount,
+                  }),
+                };
               }
               foundCandidate = candidates[args.item_index - 1] || null;
             } else {
-              return { errorReply: `Укажите название списка в list_title для поиска по номеру пункта.` };
+              return { errorReply: st(userLang, 'checklist.specify_list_for_index') };
             }
           } else if (args.item_text) {
             const rawSearch = String(args.item_text).trim().toLowerCase();
@@ -3799,19 +3865,26 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
             }
 
             if (matches.length === 0) {
-              return { errorReply: `Пункт чек-листа «${args.item_text}» не найден у карточки «${card.title || 'без названия'}».` };
+              return {
+                errorReply: st(userLang, 'checklist.item_text_not_found', {
+                  text: args.item_text,
+                  title: card.title || st(userLang, 'action.unnamed_card'),
+                }),
+              };
             }
             if (matches.length > 1) {
-              const variants = matches.map((m) => `«${m.item.text}» (${m.group.title}, №${m.index1})`).join(', ');
-              return { errorReply: `Найдено несколько подходящих пунктов: ${variants}. Уточните номер пункта или название списка.` };
+              const variants = matches.map((m) => `«${m.item.text}» (${m.group.title}, #${m.index1})`).join(', ');
+              return {
+                errorReply: st(userLang, 'checklist.item_text_multiple_matches', { variants }),
+              };
             }
             foundCandidate = matches[0];
           } else {
-            return { errorReply: 'Укажите пункт чек-листа (номер item_index или текст item_text).' };
+            return { errorReply: st(userLang, 'checklist.item_specify_index_or_text') };
           }
 
           if (!foundCandidate) {
-            return { errorReply: 'Пункт чек-листа не найден.' };
+            return { errorReply: st(userLang, 'checklist.item_generic_not_found') };
           }
 
           return {
@@ -3846,7 +3919,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
           });
 
           if (accessCheckErr || !hasRoomAccess) {
-            return res.status(403).json({ error: 'Нет доступа к этой комнате' });
+            return res.status(403).json({ error: st(userLang, 'error.forbidden_room') });
           }
 
           const actionReplies: string[] = [];
@@ -4039,7 +4112,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                   uid: userId,
                 });
                 if (canEditErr || canEdit === false) {
-                  actionReplies.push('У вас нет прав на редактирование этой комнаты (только просмотр).');
+                  actionReplies.push(st(userLang, 'action.no_edit_permission'));
                   continue;
                 }
               } catch (permErr) {
@@ -4050,7 +4123,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
             // A. create_card
             if (funcName === 'create_card') {
               const desiredTitle = args.title ? String(args.title).trim() : null;
-              let cardTitle = 'Комната 1';
+              let cardTitle = st(userLang, 'format.room_1');
               let titleAdjusted = false;
 
               try {
@@ -4064,7 +4137,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                 }
               } catch (e) {
                 console.warn('next_available_card_title RPC failed in create_card:', e);
-                cardTitle = desiredTitle || 'Комната 1';
+                cardTitle = desiredTitle || st(userLang, 'format.room_1');
               }
 
               if (desiredTitle && cardTitle !== desiredTitle) {
@@ -4086,9 +4159,9 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                   cardBody === cardTitle ||
                   cardBody === desiredTitle ||
                   cardBody.length < verbatimTranscript.length ||
-                  cardBody.toLowerCase().startsWith('связано с') ||
-                  cardBody.toLowerCase().includes('голосовое сообщение') ||
-                  cardBody.toLowerCase() === 'создать задачу';
+                  /^(\u0441\u0432\u044F\u0437\u0430\u043D\u043E \u0441|related to)/i.test(cardBody) ||
+                  /(\u0433\u043E\u043B\u043E\u0441\u043E\u0432\u043E\u0435 \u0441\u043E\u043E\u0431\u0449\u0435\u043D\u0438\u0435|voice message)/i.test(cardBody) ||
+                  /^(\u0441\u043E\u0437\u0434\u0430\u0442\u044C \u0437\u0430\u0434\u0430\u0447\u0443|create task)$/i.test(cardBody.trim());
 
                 if (isShortOrTrivial) {
                   cardBody = verbatimTranscript;
@@ -4136,7 +4209,11 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                   if (parsedDue) {
                     const limitCheck = await checkMaxAllowedDue(parsedDue.isoString, null, roomId);
                     if (!limitCheck.allowed && limitCheck.maxDue) {
-                      dueExceededMsg = `Не удалось установить срок: дата ${(String(rawDue)).slice(0, 10)} превышает максимально допустимый срок ${limitCheck.maxDue.slice(0, 10)}${limitCheck.roomTitle ? ` (комната «${limitCheck.roomTitle}»)` : ''}.`;
+                      dueExceededMsg = st(userLang, 'card.due_date_exceeded', {
+                        date: (String(rawDue)).slice(0, 10),
+                        maxDue: limitCheck.maxDue.slice(0, 10),
+                        room: limitCheck.roomTitle ? ` (${st(userLang, 'format.room_quotes', { name: limitCheck.roomTitle })})` : '',
+                      });
                     } else {
                       cardDueAt = parsedDue.isoString;
                       cardHasDueTime = parsedDue.hasTime;
@@ -4149,7 +4226,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                   if (res.assigneeId) {
                     assigneeId = res.assigneeId;
                   } else if (res.notFoundEmail) {
-                    assigneeNotFoundMsg = `Исполнитель ${res.notFoundEmail} не найден.`;
+                    assigneeNotFoundMsg = st(userLang, 'card.assignee_not_found', { email: res.notFoundEmail });
                   }
                 } else {
                   assigneeId = null;
@@ -4186,7 +4263,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                   initialChecklist = [
                     {
                       id: listId,
-                      title: 'Чек-лист 1',
+                      title: st(userLang, 'format.checklist_1'),
                       items,
                     },
                   ];
@@ -4218,7 +4295,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
 
               if (insertCardErr) {
                 console.error('Error inserting card from agent function call:', insertCardErr);
-                actionReplies.push(`Не удалось создать карточку «${cardTitle}»: ${insertCardErr.message}`);
+                actionReplies.push(st(userLang, 'card.create_failed', { title: cardTitle, message: insertCardErr.message }));
               } else if (newCard?.id) {
                 anyCardCreated = true;
                 lastCreatedCardId = newCard.id;
@@ -4269,11 +4346,11 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
 
                 const newCardLabel = await getOrAssignCardLabel(newCard.id);
                 let replyText = newCardLabel
-                  ? `Создана карточка «${cardTitle}» [${newCardLabel}].`
-                  : `Создана карточка «${cardTitle}».`;
+                  ? st(userLang, 'card.created', { title: cardTitle, label: ` [${newCardLabel}]` })
+                  : st(userLang, 'card.created', { title: cardTitle, label: '' });
 
                 if (titleAdjusted && desiredTitle) {
-                  replyText = `Создал карточку «${cardTitle}» — имя «${desiredTitle}» уже занято в этой комнате.`;
+                  replyText = st(userLang, 'card.created_name_taken', { title: cardTitle, desiredTitle });
                 }
 
                 const notes: string[] = [];
@@ -4291,9 +4368,9 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
             else if (funcName === 'duplicate_card') {
               const { cards: targetCards, errorReply } = await resolveCardsForTool(args, 'duplicate_card');
               if (!targetCards || targetCards.length === 0) {
-                actionReplies.push(errorReply || 'Карточка для дублирования не найдена в этой комнате.');
+                actionReplies.push(errorReply || st(userLang, 'card.duplicate_not_found'));
               } else if (args.all_in_room === true || targetCards.length > 5) {
-                const summary = `продублировать ${targetCards.length} карточек`;
+                const summary = st(userLang, 'confirm.duplicate_cards', { count: targetCards.length });
                 pendingConfirmations.set(`${userId}:${roomId}`, {
                   toolName: 'duplicate_card',
                   args,
@@ -4301,9 +4378,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                   summary,
                   createdAt: Date.now(),
                 });
-                actionReplies.push(
-                  `Вы действительно хотите ${summary}? Ответьте "да" для подтверждения или "нет" для отмены.`
-                );
+                actionReplies.push(st(userLang, 'confirm.question', { summary }));
               } else {
                 const cardIds = targetCards.map((c) => c.id);
                 const { data: dupRes, error: dupErr } = await supabase.rpc('duplicate_cards', {
@@ -4313,7 +4388,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
 
                 if (dupErr) {
                   console.error('duplicate_cards RPC error:', dupErr);
-                  actionReplies.push(`Не удалось дублировать карточки: ${dupErr.message}`);
+                  actionReplies.push(st(userLang, 'card.duplicate_failed', { message: dupErr.message }));
                 } else {
                   anyCardCreated = true;
                   const resObj = (dupRes || {}) as any;
@@ -4331,10 +4406,10 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                   }
 
                   if (targetCards.length === 1) {
-                    const origTitle = targetCards[0].title ? `«${targetCards[0].title}»` : 'карточки';
-                    actionReplies.push(`Создал копию карточки ${origTitle}.`);
+                    const origTitle = targetCards[0].title ? `«${targetCards[0].title}»` : st(userLang, 'format.cards_genitive');
+                    actionReplies.push(st(userLang, 'card.duplicate_success_single', { title: origTitle }));
                   } else {
-                    actionReplies.push(`Создал копии ${targetCards.length} карточек.`);
+                    actionReplies.push(st(userLang, 'card.duplicate_success_multiple', { count: targetCards.length }));
                   }
                 }
               }
@@ -4344,17 +4419,17 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
             else if (funcName === 'bulk_update_cards') {
               const { cards: targetCards, errorReply } = await resolveCardsForTool(args, 'bulk_update_cards');
               if (!targetCards || targetCards.length === 0) {
-                actionReplies.push(errorReply || 'Карточки для массового обновления не найдены в этой комнате.');
+                actionReplies.push(errorReply || st(userLang, 'card.bulk_update_not_found'));
               } else if (args.all_in_room === true || targetCards.length > 5) {
                 const details: string[] = [];
-                if (args.status) details.push(`статус: ${args.status}`);
-                if (args.assignee_email) details.push(`исполнитель: ${args.assignee_email}`);
-                if (args.label_name) details.push(`метка: «${args.label_name}»`);
-                if (args.clear_label) details.push('снять метку');
-                if (args.due_at) details.push(`срок: ${args.due_at.slice(0, 10)}`);
-                if (args.card_type) details.push(`тип: ${args.card_type}`);
+                if (args.status) details.push(st(userLang, 'format.status', { status: args.status }));
+                if (args.assignee_email) details.push(st(userLang, 'format.assignee', { email: args.assignee_email }));
+                if (args.label_name) details.push(st(userLang, 'format.label', { name: args.label_name }));
+                if (args.clear_label) details.push(st(userLang, 'format.label_cleared'));
+                if (args.due_at) details.push(st(userLang, 'format.due', { date: args.due_at.slice(0, 10) }));
+                if (args.card_type) details.push(st(userLang, 'format.card_type', { type: args.card_type }));
                 const detailStr = details.length > 0 ? ` (${details.join(', ')})` : '';
-                const summary = `массово обновить ${targetCards.length} карточек${detailStr}`;
+                const summary = st(userLang, 'confirm.bulk_update_cards', { count: targetCards.length, details: detailStr });
 
                 pendingConfirmations.set(`${userId}:${roomId}`, {
                   toolName: 'bulk_update_cards',
@@ -4363,9 +4438,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                   summary,
                   createdAt: Date.now(),
                 });
-                actionReplies.push(
-                  `Вы действительно хотите ${summary}? Ответьте "да" для подтверждения или "нет" для отмены.`
-                );
+                actionReplies.push(st(userLang, 'confirm.question', { summary }));
               } else {
                 const rawStart = args.start_at !== undefined ? args.start_at : args.start_date;
                 const rawDue = args.due_at !== undefined ? args.due_at : args.due_date;
@@ -4410,7 +4483,11 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                     const maxDate = new Date(earliest.maxDue).getTime();
                     if (desiredDate > maxDate) {
                       actionReplies.push(
-                        `Не удалось установить срок: дата ${String(rawDue).slice(0, 10)} превышает максимально допустимый срок ${earliest.maxDue.slice(0, 10)}${earliest.title ? ` (комната «${earliest.title}»)` : ''}.`
+                        st(userLang, 'card.due_date_exceeded', {
+                          date: String(rawDue).slice(0, 10),
+                          maxDue: earliest.maxDue.slice(0, 10),
+                          room: earliest.title ? ` (${st(userLang, 'format.room_quotes', { name: earliest.title })})` : '',
+                        })
                       );
                       continue;
                     }
@@ -4433,7 +4510,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
 
                 if (rpcErr) {
                   console.error('bulk_update_cards RPC error:', rpcErr);
-                  actionReplies.push(`Не удалось массово обновить карточки: ${rpcErr.message}`);
+                  actionReplies.push(st(userLang, 'card.bulk_update_failed', { message: rpcErr.message }));
                 } else {
                   anyCardUpdated = true;
                   const updatedCount = rpcRes?.updated ?? 0;
@@ -4449,16 +4526,16 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                   }
 
                   const details: string[] = [];
-                  if (args.status) details.push(`статус: ${args.status}`);
-                  if (args.assignee_email) details.push(`исполнитель: ${args.assignee_email}`);
-                  if (args.label_name) details.push(`метка: «${args.label_name}»`);
-                  if (args.clear_label) details.push('метка снята');
-                  if (args.due_at) details.push(`срок: ${args.due_at.slice(0, 10)}`);
-                  if (args.card_type) details.push(`тип: ${args.card_type}`);
+                  if (args.status) details.push(st(userLang, 'format.status', { status: args.status }));
+                  if (args.assignee_email) details.push(st(userLang, 'format.assignee', { email: args.assignee_email }));
+                  if (args.label_name) details.push(st(userLang, 'format.label', { name: args.label_name }));
+                  if (args.clear_label) details.push(st(userLang, 'format.label_cleared'));
+                  if (args.due_at) details.push(st(userLang, 'format.due', { date: args.due_at.slice(0, 10) }));
+                  if (args.card_type) details.push(st(userLang, 'format.card_type', { type: args.card_type }));
                   const detailStr = details.length > 0 ? ` (${details.join(', ')})` : '';
 
-                  const convertedMsg = convertedCount > 0 ? ` ${convertedCount} заметок превращены в задачи.` : '';
-                  actionReplies.push(`Массово обновил ${updatedCount} карточек${detailStr}.${convertedMsg}`);
+                  const convertedMsg = convertedCount > 0 ? st(userLang, 'card.bulk_update_converted', { count: convertedCount }) : '';
+                  actionReplies.push(st(userLang, 'card.bulk_update_success', { count: updatedCount, details: detailStr, converted: convertedMsg }));
                 }
               }
             }
@@ -4467,19 +4544,19 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
             else if (funcName === 'arrange_cards') {
               const { cards: targetCards, errorReply } = await resolveCardsForTool(args, 'arrange_cards');
               if (!targetCards || targetCards.length === 0) {
-                actionReplies.push(errorReply || 'Карточки для упорядочивания не найдены в этой комнате.');
+                actionReplies.push(errorReply || st(userLang, 'card.arrange_not_found'));
               } else if (targetCards.length <= 1) {
-                actionReplies.push('Для выравнивания или упорядочивания выберите как минимум 2 карточки.');
+                actionReplies.push(st(userLang, 'card.arrange_min_two'));
               } else if (args.all_in_room === true || targetCards.length > 5) {
                 const mode: ArrangeMode = args.mode || 'grid';
                 const modeLabels: Record<ArrangeMode, string> = {
-                  grid: 'по сетке',
-                  align_left: 'по левому краю',
-                  align_top: 'по верхнему краю',
-                  distribute_h: 'равномерно по горизонтали',
-                  distribute_v: 'равномерно по вертикали',
+                  grid: st(userLang, 'card.arrange_mode_grid'),
+                  align_left: st(userLang, 'card.arrange_mode_align_left'),
+                  align_top: st(userLang, 'card.arrange_mode_align_top'),
+                  distribute_h: st(userLang, 'card.arrange_mode_distribute_h'),
+                  distribute_v: st(userLang, 'card.arrange_mode_distribute_v'),
                 };
-                const summary = `упорядочить ${targetCards.length} карточек ${modeLabels[mode] || mode}`;
+                const summary = st(userLang, 'confirm.arrange_cards', { count: targetCards.length, mode: modeLabels[mode] || mode });
                 pendingConfirmations.set(`${userId}:${roomId}`, {
                   toolName: 'arrange_cards',
                   args,
@@ -4487,9 +4564,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                   summary,
                   createdAt: Date.now(),
                 });
-                actionReplies.push(
-                  `Вы действительно хотите ${summary}? Ответьте "да" для подтверждения или "нет" для отмены.`
-                );
+                actionReplies.push(st(userLang, 'confirm.question', { summary }));
               } else {
                 const mode: ArrangeMode = args.mode || 'grid';
                 const newPositions = computeArrangedPositions(targetCards, mode);
@@ -4523,13 +4598,13 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                 }
 
                 const modeLabels: Record<ArrangeMode, string> = {
-                  grid: 'по сетке',
-                  align_left: 'по левому краю',
-                  align_top: 'по верхнему краю',
-                  distribute_h: 'равномерно по горизонтали',
-                  distribute_v: 'равномерно по вертикали',
+                  grid: st(userLang, 'card.arrange_mode_grid'),
+                  align_left: st(userLang, 'card.arrange_mode_align_left'),
+                  align_top: st(userLang, 'card.arrange_mode_align_top'),
+                  distribute_h: st(userLang, 'card.arrange_mode_distribute_h'),
+                  distribute_v: st(userLang, 'card.arrange_mode_distribute_v'),
                 };
-                actionReplies.push(`Упорядочил ${targetCards.length} карточек ${modeLabels[mode] || mode}.`);
+                actionReplies.push(st(userLang, 'card.arrange_success', { count: targetCards.length, mode: modeLabels[mode] || mode }));
               }
             }
 
@@ -4537,7 +4612,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
             else if (funcName === 'update_card') {
               const { cards: targetCards, errorReply } = await resolveCardsForTool(args, 'update_card');
               if (!targetCards || targetCards.length === 0) {
-                actionReplies.push(errorReply || 'Карточка для обновления не найдена в этой комнате.');
+                actionReplies.push(errorReply || st(userLang, 'card.update_not_found'));
               } else {
                 let nextAssigneeId: string | null | undefined = undefined;
                 let assigneeNotFoundMsg: string | null = null;
@@ -4547,7 +4622,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                     if (res.assigneeId) {
                       nextAssigneeId = res.assigneeId;
                     } else if (res.notFoundEmail) {
-                      assigneeNotFoundMsg = `Исполнитель ${res.notFoundEmail} не найден.`;
+                      assigneeNotFoundMsg = st(userLang, 'card.assignee_not_found', { email: res.notFoundEmail });
                       nextAssigneeId = null;
                     }
                   } else {
@@ -4598,7 +4673,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                       dbUpdate.title = finalTitle;
 
                       if (titleAdjusted) {
-                        actionReplies.push(`Переименовал карточку в «${finalTitle}» — имя «${desiredTitle}» уже занято в этой комнате.`);
+                        actionReplies.push(st(userLang, 'card.renamed_name_taken', { finalTitle, desiredTitle }));
                       }
                     }
                   }
@@ -4671,7 +4746,11 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                         const limitCheck = await checkMaxAllowedDue(parsedDue.isoString, cardId, roomId);
                         if (!limitCheck.allowed && limitCheck.maxDue) {
                           extraReplies.push(
-                            `Не удалось установить срок для «${existingCard.title}»: дата ${(String(rawDue)).slice(0, 10)} превышает максимально допустимый срок ${limitCheck.maxDue.slice(0, 10)}${limitCheck.roomTitle ? ` (комната «${limitCheck.roomTitle}»)` : ''}.`
+                            st(userLang, 'card.due_date_exceeded', {
+                              date: (String(rawDue)).slice(0, 10),
+                              maxDue: limitCheck.maxDue.slice(0, 10),
+                              room: limitCheck.roomTitle ? ` (${st(userLang, 'format.room_quotes', { name: limitCheck.roomTitle })})` : '',
+                            })
                           );
                         } else if (parsedDue.isoString !== existingCard.due_at || parsedDue.hasTime !== existingCard.has_due_time) {
                           stateBefore.due_at = existingCard.due_at;
@@ -4712,7 +4791,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                     if (!updateErr) {
                       anyCardUpdated = true;
                       updatedCardIds.push(cardId);
-                      updatedNames.push(`«${stateAfter.title || existingCard.title || 'без названия'}»`);
+                      updatedNames.push(`«${stateAfter.title || existingCard.title || st(userLang, 'action.unnamed_card')}»`);
 
                       if (stateAfter.title !== undefined || stateAfter.body !== undefined) {
                         const fullText = [
@@ -4753,22 +4832,22 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                         console.warn('Failed to log update_card action:', logErr);
                       }
                     } else {
-                      actionReplies.push(`Не удалось обновить карточку «${existingCard.title || 'без названия'}»: ${updateErr.message}`);
+                      actionReplies.push(st(userLang, 'card.update_failed', { title: existingCard.title || st(userLang, 'action.unnamed_card'), message: updateErr.message }));
                     }
                   }
                 }
 
                 if (updatedNames.length === 1) {
-                  actionReplies.push(`Обновил карточку ${updatedNames[0]}.`);
+                  actionReplies.push(st(userLang, 'card.updated_single', { name: updatedNames[0] }));
                 } else if (updatedNames.length > 1) {
                   const details: string[] = [];
-                  if (args.status) details.push(`статус: ${args.status}`);
-                  if (args.assignee_email) details.push(`исполнитель: ${args.assignee_email}`);
-                  if (args.due_at || args.due_date) details.push(`срок: ${args.due_at || args.due_date}`);
+                  if (args.status) details.push(st(userLang, 'format.status', { status: args.status }));
+                  if (args.assignee_email) details.push(st(userLang, 'format.assignee', { email: args.assignee_email }));
+                  if (args.due_at || args.due_date) details.push(st(userLang, 'format.due', { date: args.due_at || args.due_date }));
                   const detailStr = details.length > 0 ? ` (${details.join(', ')})` : '';
-                  actionReplies.push(`Обновил ${updatedNames.length} карточек: ${updatedNames.join(', ')}${detailStr}.`);
+                  actionReplies.push(st(userLang, 'card.updated_multiple', { count: updatedNames.length, names: updatedNames.join(', '), details: detailStr }));
                 } else {
-                  actionReplies.push('Изменения не потребовались — карточки уже содержат указанные данные.');
+                  actionReplies.push(st(userLang, 'action.no_changes_needed'));
                 }
 
                 if (updatedCardIds.length > 0) {
@@ -4789,14 +4868,14 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
             else if (funcName === 'delete_card') {
               const { cards: targetCards, errorReply } = await resolveCardsForTool(args, 'delete_card');
               if (!targetCards || targetCards.length === 0) {
-                actionReplies.push(errorReply || 'Карточка для удаления не найдена в этой комнате.');
+                actionReplies.push(errorReply || st(userLang, 'card.delete_not_found'));
               } else {
                 const cardIds = targetCards.map((c) => c.id);
-                const names = targetCards.map((c) => `«${c.title || 'без названия'}»`);
-                const summary =
-                  targetCards.length === 1
-                    ? `удалить карточку ${names[0]}`
-                    : `удалить ${targetCards.length} карточек (${names.slice(0, 5).join(', ')}${names.length > 5 ? ' и др.' : ''})`;
+                const names = targetCards.map((c) => `«${c.title || st(userLang, 'action.unnamed_card')}»`);
+                const summary = st(userLang, 'confirm.delete_cards_count', {
+                  count: targetCards.length,
+                  names: names.slice(0, 5).join(', ') + (names.length > 5 ? st(userLang, 'format.and_others') : ''),
+                });
 
                 pendingConfirmations.set(`${userId}:${roomId}`, {
                   toolName: 'delete_card',
@@ -4805,9 +4884,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                   summary,
                   createdAt: Date.now(),
                 });
-                actionReplies.push(
-                  `Вы действительно хотите ${summary}? Ответьте "да" для подтверждения или "нет" для отмены.`
-                );
+                actionReplies.push(st(userLang, 'confirm.question', { summary }));
               }
             }
 
@@ -4822,9 +4899,9 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
               const eligible = (cardsInRoom || []).filter((c: any) => !c.child_room_id);
               const count = eligible.length;
               if (count === 0) {
-                actionReplies.push('В этой комнате нет карточек для удаления.');
+                actionReplies.push(st(userLang, 'card.delete_none_in_room'));
               } else {
-                const summary = `удалить все карточки в комнате (${count} ${count === 1 ? 'карточка' : 'карточек'})`;
+                const summary = st(userLang, 'confirm.delete_all', { count });
                 pendingConfirmations.set(`${userId}:${roomId}`, {
                   toolName: 'delete_all_cards_in_room',
                   args,
@@ -4832,9 +4909,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                   summary,
                   createdAt: Date.now(),
                 });
-                actionReplies.push(
-                  `Вы действительно хотите ${summary}? Ответьте "да" для подтверждения или "нет" для отмены.`
-                );
+                actionReplies.push(st(userLang, 'confirm.question', { summary }));
               }
             }
 
@@ -4845,12 +4920,12 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                 p_user_id: user.id,
               });
 
-              let replyText = 'Последнее действие успешно отменено.';
+              let replyText = st(userLang, 'undo.success');
               if (undoErr) {
                 console.error('undo_last_action RPC error:', undoErr);
-                replyText = 'Не удалось отменить действие или история действий в этой комнате пуста.';
+                replyText = st(userLang, 'undo.failed');
               } else if (!undoResult) {
-                replyText = 'Нет действий для отмены.';
+                replyText = st(userLang, 'undo.no_actions');
               } else {
                 anyActionUndone = true;
                 const actionType = typeof undoResult === 'object' ? (undoResult as any).action_type : null;
@@ -4861,43 +4936,43 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                 if (actionType) {
                   switch (actionType) {
                     case 'create':
-                      replyText = 'Создание карточки успешно отменено.';
+                      replyText = st(userLang, 'undo.create');
                       break;
                     case 'delete':
-                      replyText = 'Удаление карточки успешно отменено (карточка восстановлена).';
+                      replyText = st(userLang, 'undo.delete');
                       break;
                     case 'update':
-                      replyText = 'Изменения карточки успешно отменены.';
+                      replyText = st(userLang, 'undo.update');
                       break;
                     case 'move':
-                      replyText = 'Перемещение карточки отменено.';
+                      replyText = st(userLang, 'undo.move');
                       break;
                     case 'batch_update':
-                      replyText = 'Изменение карточек отменено.';
+                      replyText = st(userLang, 'undo.batch_update');
                       break;
                     case 'resize':
-                      replyText = 'Изменение размера карточки отменено.';
+                      replyText = st(userLang, 'undo.resize');
                       break;
                     case 'merge':
-                      replyText = 'Объединение карточек успешно отменено (исходные карточки восстановлены).';
+                      replyText = st(userLang, 'undo.merge');
                       break;
                     case 'group':
-                      replyText = 'Группировка карточек в комнату успешно отменена.';
+                      replyText = st(userLang, 'undo.group');
                       break;
                     case 'duplicate':
-                      replyText = 'Дублирование карточек отменено.';
+                      replyText = st(userLang, 'undo.duplicate');
                       break;
                     case 'attachment_delete':
-                      replyText = 'Удаление вложения успешно отменено (вложение восстановлено).';
+                      replyText = st(userLang, 'undo.attachment_delete');
                       break;
                     case 'cover_replace':
-                      replyText = 'Замена обложки успешно отменена.';
+                      replyText = st(userLang, 'undo.cover_replace');
                       break;
                     case 'cover_recrop':
-                      replyText = 'Кадрирование отменено.';
+                      replyText = st(userLang, 'undo.cover_recrop');
                       break;
                     default:
-                      replyText = `Действие (${actionType}) успешно отменено.`;
+                      replyText = st(userLang, 'undo.generic', { type: actionType });
                   }
                 } else if (typeof undoResult === 'object' && (undoResult as any).message) {
                   replyText = (undoResult as any).message;
@@ -4915,12 +4990,12 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                 p_user_id: user.id,
               });
 
-              let replyText = 'Отменённое действие успешно повторено.';
+              let replyText = st(userLang, 'redo.success');
               if (redoErr) {
                 console.error('redo_last_action RPC error:', redoErr);
-                replyText = 'Нет действий для повтора.';
+                replyText = st(userLang, 'redo.failed');
               } else if (!redoResult) {
-                replyText = 'Нет действий для повтора.';
+                replyText = st(userLang, 'redo.no_actions');
               } else {
                 anyActionRedone = true;
                 const actionType = typeof redoResult === 'object' ? (redoResult as any).action_type : null;
@@ -4931,43 +5006,43 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                 if (actionType) {
                   switch (actionType) {
                     case 'create':
-                      replyText = 'Создание карточки повторено.';
+                      replyText = st(userLang, 'redo.create');
                       break;
                     case 'delete':
-                      replyText = 'Удаление карточки повторено.';
+                      replyText = st(userLang, 'redo.delete');
                       break;
                     case 'update':
-                      replyText = 'Изменение карточки повторено.';
+                      replyText = st(userLang, 'redo.update');
                       break;
                     case 'move':
-                      replyText = 'Перемещение карточки повторено.';
+                      replyText = st(userLang, 'redo.move');
                       break;
                     case 'batch_update':
-                      replyText = 'Изменение карточек повторено.';
+                      replyText = st(userLang, 'redo.batch_update');
                       break;
                     case 'resize':
-                      replyText = 'Изменение размера карточки повторено.';
+                      replyText = st(userLang, 'redo.resize');
                       break;
                     case 'merge':
-                      replyText = 'Объединение карточек повторено.';
+                      replyText = st(userLang, 'redo.merge');
                       break;
                     case 'group':
-                      replyText = 'Группировка карточек в комнату повторена.';
+                      replyText = st(userLang, 'redo.group');
                       break;
                     case 'duplicate':
-                      replyText = 'Дублирование карточек повторено.';
+                      replyText = st(userLang, 'redo.duplicate');
                       break;
                     case 'attachment_delete':
-                      replyText = 'Удаление вложения повторено.';
+                      replyText = st(userLang, 'redo.attachment_delete');
                       break;
                     case 'cover_replace':
-                      replyText = 'Замена обложки повторена.';
+                      replyText = st(userLang, 'redo.cover_replace');
                       break;
                     case 'cover_recrop':
-                      replyText = 'Кадрирование повторено.';
+                      replyText = st(userLang, 'redo.cover_recrop');
                       break;
                     default:
-                      replyText = `Действие (${actionType}) повторено.`;
+                      replyText = st(userLang, 'redo.generic', { type: actionType });
                   }
                 } else if (typeof redoResult === 'object' && (redoResult as any).message) {
                   replyText = (redoResult as any).message;
@@ -5012,16 +5087,16 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                     p_after_state: null,
                     p_user_id: user.id,
                   });
-                  actionReplies.push(`Файл добавлен внутрь карточки «${targetCard.title || cardTitle}».`);
+                  actionReplies.push(st(userLang, 'attachment.added_inside', { title: targetCard.title || cardTitle }));
                 } else {
-                  actionReplies.push(`Готово, прикрепил файл к карточке «${targetCard.title || cardTitle}».`);
+                  actionReplies.push(st(userLang, 'attachment.attached_to_card', { title: targetCard.title || cardTitle }));
                 }
                 anyCardAttached = true;
               } else if (cardsList.length > 1) {
                 const titlesList = cardsList.map((c: any) => `«${c.title}»`).join(', ');
-                actionReplies.push(`Найдено несколько карточек с похожим названием: ${titlesList}. Уточните, к какой именно карточке нужно прикрепить файл?`);
+                actionReplies.push(st(userLang, 'attachment.multiple_match', { list: titlesList }));
               } else {
-                actionReplies.push(`Карточка «${cardTitle}» не найдена в этой комнате. Уточните название или создайте новую карточку.`);
+                actionReplies.push(st(userLang, 'attachment.card_not_found', { title: cardTitle }));
               }
             }
 
@@ -5029,7 +5104,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
             else if (funcName === 'remove_card_attachment') {
               const { cards: targetCards, errorReply } = await resolveCardsForTool(args, 'remove_card_attachment');
               if (!targetCards || targetCards.length === 0) {
-                actionReplies.push(errorReply || 'Карточка не найдена в этой комнате.');
+                actionReplies.push(errorReply || st(userLang, 'card.not_found_in_room'));
               } else {
                 const attachmentHint = (args.attachment_hint || '').trim().toLowerCase();
                 for (const targetCard of targetCards) {
@@ -5043,7 +5118,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
 
                   const attList = Array.isArray(cardAtts) ? cardAtts : [];
                   if (attList.length === 0) {
-                    actionReplies.push(`У карточки «${targetCard.title}» нет вложений.`);
+                    actionReplies.push(st(userLang, 'attachment.card_has_none', { title: targetCard.title }));
                   } else if (attList.length === 1) {
                     const targetAtt = attList[0];
                     await supabase
@@ -5061,7 +5136,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                     });
 
                     await updateCardEmbedding(targetCard.id, { userId, roomId });
-                    actionReplies.push(`Удалил вложение с карточки «${targetCard.title}».`);
+                    actionReplies.push(st(userLang, 'attachment.deleted', { title: targetCard.title }));
                     anyAttachmentRemoved = true;
                   } else {
                     let matchedAtts = attList;
@@ -5072,25 +5147,16 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                         const sp = (att.storage_path || '').toLowerCase();
 
                         const isAudioMatch =
-                          (attachmentHint.includes('аудио') ||
-                            attachmentHint.includes('голос') ||
-                            attachmentHint.includes('звук') ||
-                            attachmentHint.includes('запис')) &&
+                          /(audio|voice|sound|rec|\u0430\u0443\u0434\u0438\u043E|\u0433\u043E\u043B\u043E\u0441|\u0437\u0432\u0443\u043A|\u0437\u0430\u043F\u0438\u0441)/i.test(attachmentHint) &&
                           ct.startsWith('audio/');
 
                         const isImageMatch =
-                          (attachmentHint.includes('картин') ||
-                            attachmentHint.includes('фото') ||
-                            attachmentHint.includes('скетч') ||
-                            attachmentHint.includes('рисун') ||
-                            attachmentHint.includes('изображен')) &&
+                          /(image|pic|photo|sketch|draw|\u043A\u0430\u0440\u0442\u0438\u043D|\u0444\u043E\u0442\u043E|\u0441\u043A\u0435\u0442\u0447|\u0440\u0438\u0441\u0443\u043D|\u0438\u0437\u043E\u0431\u0440\u0430\u0436\u0435\u043D)/i.test(attachmentHint) &&
                           ct.startsWith('image/');
 
-                        const isVideoMatch = attachmentHint.includes('видео') && ct.startsWith('video/');
+                        const isVideoMatch = /(video|\u0432\u0438\u0434\u0435\u043E)/i.test(attachmentHint) && ct.startsWith('video/');
                         const isDocMatch =
-                          (attachmentHint.includes('документ') ||
-                            attachmentHint.includes('pdf') ||
-                            attachmentHint.includes('файл')) &&
+                          /(doc|pdf|file|\u0434\u043E\u043A\u0443\u043C\u0435\u043D\u0442|\u0444\u0430\u0439\u043B)/i.test(attachmentHint) &&
                           (ct.includes('pdf') || ct.includes('document'));
 
                         const isTextMatch = (desc && desc.includes(attachmentHint)) || (sp && sp.includes(attachmentHint));
@@ -5115,26 +5181,26 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                       });
 
                       await updateCardEmbedding(targetCard.id, { userId, roomId });
-                      actionReplies.push(`Удалил вложение с карточки «${targetCard.title}».`);
+                      actionReplies.push(st(userLang, 'attachment.deleted', { title: targetCard.title }));
                       anyAttachmentRemoved = true;
                     } else {
                       const itemsList = attList
                         .map((a: any, i: number) => {
                           const typeName = a.content_type?.startsWith('image/')
-                            ? 'Изображение'
+                            ? st(userLang, 'attachment.type_image')
                             : a.content_type?.startsWith('audio/')
-                            ? 'Голосовое / аудио'
+                            ? st(userLang, 'attachment.type_audio')
                             : a.content_type?.startsWith('video/')
-                            ? 'Видео'
+                            ? st(userLang, 'attachment.type_video')
                             : a.content_type === 'application/pdf'
-                            ? 'PDF документ'
-                            : 'Файл';
+                            ? st(userLang, 'attachment.type_pdf')
+                            : st(userLang, 'attachment.type_file');
                           const descStr = a.description ? `: «${a.description}»` : '';
                           return `${i + 1}. ${typeName}${descStr}`;
                         })
                         .join('\n');
 
-                      actionReplies.push(`На карточке «${targetCard.title}» несколько вложений:\n${itemsList}\nКакое именно вложение нужно удалить?`);
+                      actionReplies.push(st(userLang, 'attachment.select_which_to_delete', { title: targetCard.title, items: itemsList }));
                     }
                   }
                 }
@@ -5145,7 +5211,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
             else if (funcName === 'update_checklist') {
               const { cards: targetCards, errorReply } = await resolveCardsForTool(args, 'update_checklist');
               if (!targetCards || targetCards.length === 0) {
-                actionReplies.push(errorReply || 'Карточка для обновления чек-листа не найдена.');
+                actionReplies.push(errorReply || st(userLang, 'checklist.target_not_found'));
               } else {
                 for (const targetCard of targetCards) {
                   lastTargetCardId = targetCard.id;
@@ -5160,7 +5226,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                     currentChecklist = [
                       {
                         id: 'group_default',
-                        title: 'Чек-лист 1',
+                        title: st(userLang, 'format.checklist_1'),
                         items: currentChecklist,
                       },
                     ];
@@ -5179,7 +5245,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                     const isTaskRequested = args.is_task === true || Boolean(args.status || args.assignee_email || args.start_at || args.due_at);
 
                     if (targetCard.type !== 'task' && isTaskRequested) {
-                      actionReplies.push(`Подзадачи и параметры задач (исполнитель, срок, статус) доступны только для карточек-задач. Карточка «${targetCard.title || 'без названия'}» является заметкой. Сначала преобразуйте карточку в задачу.`);
+                      actionReplies.push(st(userLang, 'checklist.task_fields_only_for_tasks', { title: targetCard.title || st(userLang, 'action.unnamed_card') }));
                       continue;
                     }
 
@@ -5209,35 +5275,35 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                             console.warn('Failed to log card title update for checklist item:', logErr);
                           }
                           foundItem.text = newText;
-                          updatedDetails.push(`текст: «${newText}»`);
+                          updatedDetails.push(st(userLang, 'format.text', { text: newText }));
                         }
                       }
                     }
 
                     if (args.done !== undefined) {
                       patch.done = Boolean(args.done);
-                      updatedDetails.push(patch.done ? 'отмечен выполненным' : 'снята отметка');
+                      updatedDetails.push(patch.done ? st(userLang, 'format.marked_done') : st(userLang, 'format.unmarked'));
                     }
 
                     if (targetCard.type === 'task') {
                       if (args.is_task !== undefined) {
                         patch.is_task = Boolean(args.is_task);
-                        updatedDetails.push(patch.is_task ? 'преобразован в подзадачу' : 'преобразован в обычный пункт');
+                        updatedDetails.push(patch.is_task ? st(userLang, 'format.converted_to_task') : st(userLang, 'format.converted_to_item'));
                       }
 
                       if (args.status && ['todo', 'doing', 'done'].includes(args.status)) {
                         patch.status = args.status;
-                        const statusLabel = args.status === 'doing' ? 'в работе' : args.status === 'done' ? 'выполнено' : 'к выполнению';
-                        updatedDetails.push(`статус: ${statusLabel}`);
+                        const statusLabel = args.status === 'doing' ? st(userLang, 'format.doing') : args.status === 'done' ? st(userLang, 'format.done') : st(userLang, 'format.todo');
+                        updatedDetails.push(st(userLang, 'format.status', { status: statusLabel }));
                       }
 
                       if (args.assignee_email !== undefined) {
                         if (typeof args.assignee_email === 'string' && args.assignee_email.trim()) {
                           patch.assignee_email = args.assignee_email.trim();
-                          updatedDetails.push(`исполнитель: ${patch.assignee_email}`);
+                          updatedDetails.push(st(userLang, 'format.assignee', { email: patch.assignee_email }));
                         } else if (args.assignee_email === null || args.assignee_email === '') {
                           patch.assignee_email = null;
-                          updatedDetails.push('исполнитель снят');
+                          updatedDetails.push(st(userLang, 'format.assignee_removed'));
                         }
                       }
 
@@ -5247,7 +5313,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                           if (parsedStart) {
                             patch.start_at = parsedStart.isoString;
                             patch.has_start_time = parsedStart.hasTime;
-                            updatedDetails.push(`начало: ${parsedStart.isoString.split('T')[0]}`);
+                            updatedDetails.push(st(userLang, 'format.start', { date: parsedStart.isoString.split('T')[0] }));
                           }
                         } else {
                           patch.start_at = null;
@@ -5261,7 +5327,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                           if (parsedDue) {
                             patch.due_at = parsedDue.isoString;
                             patch.has_due_time = parsedDue.hasTime;
-                            updatedDetails.push(`срок: ${parsedDue.isoString.split('T')[0]}`);
+                            updatedDetails.push(st(userLang, 'format.due', { date: parsedDue.isoString.split('T')[0] }));
                           }
                         } else {
                           patch.due_at = null;
@@ -5282,7 +5348,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
 
                       if (rpcErr) {
                         console.error('update_checklist_items RPC error:', rpcErr);
-                        actionReplies.push(`Не удалось обновить пункт чек-листа: ${rpcErr.message}`);
+                        actionReplies.push(st(userLang, 'checklist.update_failed', { message: rpcErr.message }));
                         continue;
                       }
                     }
@@ -5290,8 +5356,17 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                     anyCardUpdated = true;
                     await updateCardEmbedding(targetCard.id, { userId, roomId });
                     const replyMsg = updatedDetails.length > 0
-                      ? `Обновил пункт «${foundItem.text}» в списке «${itemGrp.title}» карточки «${targetCard.title || 'без названия'}» (${updatedDetails.join(', ')}).`
-                      : `Пункт «${foundItem.text}» в списке «${itemGrp.title}» карточки «${targetCard.title || 'без названия'}» оставлен без изменений.`;
+                      ? st(userLang, 'checklist.updated_item', {
+                          text: foundItem.text,
+                          listTitle: itemGrp.title,
+                          cardTitle: targetCard.title || st(userLang, 'action.unnamed_card'),
+                          details: updatedDetails.join(', '),
+                        })
+                      : st(userLang, 'checklist.item_left_unchanged', {
+                          text: foundItem.text,
+                          listTitle: itemGrp.title,
+                          cardTitle: targetCard.title || st(userLang, 'action.unnamed_card'),
+                        });
                     actionReplies.push(replyMsg);
                     continue;
                   }
@@ -5316,14 +5391,22 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
 
                     if (rpcErr) {
                       console.error('update_checklist_items toggle RPC error:', rpcErr);
-                      actionReplies.push(`Не удалось изменить отметку пункта: ${rpcErr.message}`);
+                      actionReplies.push(st(userLang, 'checklist.toggle_failed', { message: rpcErr.message }));
                     } else {
                       anyCardUpdated = true;
                       await updateCardEmbedding(targetCard.id, { userId, roomId });
                       actionReplies.push(
                         newDone
-                          ? `Отметил выполненным пункт «${foundItem.text}» в списке «${itemGrp.title}» карточки «${targetCard.title || 'без названия'}».`
-                          : `Снял отметку с пункта «${foundItem.text}» в списке «${itemGrp.title}» карточки «${targetCard.title || 'без названия'}».`
+                          ? st(userLang, 'checklist.toggle_done', {
+                              text: foundItem.text,
+                              listTitle: itemGrp.title,
+                              cardTitle: targetCard.title || st(userLang, 'action.unnamed_card'),
+                            })
+                          : st(userLang, 'checklist.toggle_undone', {
+                              text: foundItem.text,
+                              listTitle: itemGrp.title,
+                              cardTitle: targetCard.title || st(userLang, 'action.unnamed_card'),
+                            })
                       );
                     }
                     continue;
@@ -5344,12 +5427,18 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                       });
                       if (delErr) {
                         console.error('delete_cards RPC error for checklist item:', delErr);
-                        actionReplies.push(`Не удалось удалить пункт чек-листа: ${delErr.message}`);
+                        actionReplies.push(st(userLang, 'checklist.delete_failed', { message: delErr.message }));
                       } else {
                         anyCardUpdated = true;
                         anyCardDeleted = true;
                         await updateCardEmbedding(targetCard.id, { userId, roomId });
-                        actionReplies.push(`Удалил пункт «${foundItem.text}» из списка «${itemGrp.title}» карточки «${targetCard.title || 'без названия'}».`);
+                        actionReplies.push(
+                          st(userLang, 'checklist.item_deleted', {
+                            text: foundItem.text,
+                            listTitle: itemGrp.title,
+                            cardTitle: targetCard.title || st(userLang, 'action.unnamed_card'),
+                          })
+                        );
                       }
                     } else {
                       // Fallback if item has no card_id (legacy checklist data)
@@ -5362,10 +5451,16 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                         p_log_room: roomId,
                       });
                       if (rpcErr) {
-                        actionReplies.push(`Не удалось удалить пункт: ${rpcErr.message}`);
+                        actionReplies.push(st(userLang, 'checklist.delete_failed', { message: rpcErr.message }));
                       } else {
                         anyCardUpdated = true;
-                        actionReplies.push(`Удалил пункт «${foundItem.text}» из списка «${itemGrp.title}» карточки «${targetCard.title || 'без названия'}».`);
+                        actionReplies.push(
+                          st(userLang, 'checklist.item_deleted', {
+                            text: foundItem.text,
+                            listTitle: itemGrp.title,
+                            cardTitle: targetCard.title || st(userLang, 'action.unnamed_card'),
+                          })
+                        );
                       }
                     }
                     continue;
@@ -5374,7 +5469,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                   // Resolve target group for add_item and set_items
                   let targetGroup: any = null;
                   if (args.new_list_title) {
-                    const reqTitle = String(args.new_list_title).trim() || 'Чек-лист 1';
+                    const reqTitle = String(args.new_list_title).trim() || st(userLang, 'format.checklist_1');
                     const { data: addListRes, error: addListErr } = await supabase.rpc('add_checklist_list', {
                       p_card: targetCard.id,
                       requesting_user_id: user.id,
@@ -5383,7 +5478,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                       p_log_room: roomId,
                     });
                     if (addListErr) {
-                      actionReplies.push(`Не удалось создать список «${reqTitle}»: ${addListErr.message}`);
+                      actionReplies.push(st(userLang, 'checklist.create_list_failed', { title: reqTitle, message: addListErr.message }));
                       continue;
                     }
                     targetGroup = { id: addListRes?.list_id, title: reqTitle, sticker_id: addListRes?.sticker_id, items: [] };
@@ -5400,14 +5495,14 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                         p_log_room: roomId,
                       });
                       if (addListErr) {
-                        actionReplies.push(`Не удалось создать список «${displayTitle}»: ${addListErr.message}`);
+                        actionReplies.push(st(userLang, 'checklist.create_list_failed', { title: displayTitle, message: addListErr.message }));
                         continue;
                       }
                       targetGroup = { id: addListRes?.list_id, title: displayTitle, sticker_id: addListRes?.sticker_id, items: [] };
                     }
                   } else {
                     if (currentChecklist.length === 0) {
-                      const displayTitle = 'Чек-лист 1';
+                      const displayTitle = st(userLang, 'format.checklist_1');
                       const { data: addListRes, error: addListErr } = await supabase.rpc('add_checklist_list', {
                         p_card: targetCard.id,
                         requesting_user_id: user.id,
@@ -5416,7 +5511,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                         p_log_room: roomId,
                       });
                       if (addListErr) {
-                        actionReplies.push(`Не удалось создать чек-лист: ${addListErr.message}`);
+                        actionReplies.push(st(userLang, 'checklist.create_checklist_failed', { message: addListErr.message }));
                         continue;
                       }
                       targetGroup = { id: addListRes?.list_id, title: displayTitle, sticker_id: addListRes?.sticker_id, items: [] };
@@ -5424,7 +5519,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                       targetGroup = currentChecklist[0];
                     } else {
                       const listNames = currentChecklist.map((g: any) => `«${g.title}»`).join(', ');
-                      actionReplies.push(`У карточки «${targetCard.title || 'без названия'}» несколько чек-листов: ${listNames}. В какой список внести изменения?`);
+                      actionReplies.push(st(userLang, 'checklist.multiple_lists_which', { title: targetCard.title || st(userLang, 'action.unnamed_card'), lists: listNames }));
                       continue;
                     }
                   }
@@ -5432,7 +5527,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                   if (actionType === 'add_item') {
                     const text = (args.item_text || '').trim();
                     if (!text) {
-                      actionReplies.push('Не указан текст нового пункта чек-листа.');
+                      actionReplies.push(st(userLang, 'checklist.item_text_required'));
                       continue;
                     }
 
@@ -5456,7 +5551,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
 
                     if (addItemErr) {
                       console.error('add_checklist_item RPC error:', addItemErr);
-                      actionReplies.push(`Не удалось добавить пункт в чек-лист: ${addItemErr.message}`);
+                      actionReplies.push(st(userLang, 'checklist.item_add_failed', { message: addItemErr.message }));
                       continue;
                     }
 
@@ -5498,7 +5593,13 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
 
                     anyCardUpdated = true;
                     await updateCardEmbedding(targetCard.id, { userId, roomId });
-                    actionReplies.push(`Добавил пункт «${text}» в список «${targetGroup.title}» карточки «${targetCard.title || 'без названия'}».`);
+                    actionReplies.push(
+                      st(userLang, 'checklist.item_added', {
+                        text,
+                        listTitle: targetGroup.title,
+                        cardTitle: targetCard.title || st(userLang, 'action.unnamed_card'),
+                      })
+                    );
                     continue;
                   }
 
@@ -5509,7 +5610,11 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                     if (activeExistingItems.length > 0) {
                       // Ask confirmation before replacing existing items
                       const count = activeExistingItems.length;
-                      const summary = `заменить ${count} ${count === 1 ? 'пункт' : count < 5 ? 'пункта' : 'пунктов'} списка «${targetGroup.title}» карточки «${targetCard.title || 'без названия'}»`;
+                      const summary = st(userLang, 'confirm.replace_checklist_items', {
+                        count,
+                        title: targetGroup.title,
+                        cardTitle: targetCard.title || st(userLang, 'action.unnamed_card'),
+                      });
                       pendingConfirmations.set(`${userId}:${roomId}`, {
                         toolName: 'set_checklist_items',
                         args: {
@@ -5522,7 +5627,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                         summary,
                         createdAt: Date.now(),
                       });
-                      actionReplies.push(`Вы действительно хотите ${summary}? Ответьте "да" для подтверждения или "нет" для отмены.`);
+                      actionReplies.push(st(userLang, 'confirm.question', { summary }));
                       continue;
                     }
 
@@ -5578,11 +5683,17 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
 
                     if (bulkErr) {
                       console.error('add_checklist_lists_bulk RPC error in set_items:', bulkErr);
-                      actionReplies.push(`Не удалось обновить список пунктов: ${bulkErr.message}`);
+                      actionReplies.push(st(userLang, 'checklist.set_items_failed', { message: bulkErr.message }));
                     } else {
                       anyCardUpdated = true;
                       await updateCardEmbedding(targetCard.id, { userId, roomId });
-                      actionReplies.push(`Обновил список «${targetGroup.title}» карточки «${targetCard.title || 'без названия'}» (${formattedItems.length} пунктов).`);
+                      actionReplies.push(
+                        st(userLang, 'checklist.set_items_success', {
+                          listTitle: targetGroup.title,
+                          cardTitle: targetCard.title || st(userLang, 'action.unnamed_card'),
+                          count: formattedItems.length,
+                        })
+                      );
                     }
                     continue;
                   }
@@ -5609,7 +5720,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                     'move_checklist_item'
                   );
                   if (!targetRes.cards || targetRes.cards.length === 0) {
-                    actionReplies.push(targetRes.errorReply || 'Целевая карточка не найдена.');
+                    actionReplies.push(targetRes.errorReply || st(userLang, 'card.target_not_found'));
                     continue;
                   }
                   targetCard = targetRes.cards[0];
@@ -5658,7 +5769,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
 
                 if (rpcErr) {
                   console.error('move_checklist_item RPC error:', rpcErr);
-                  actionReplies.push(`Не удалось переместить пункт чек-листа: ${rpcErr.message}`);
+                  actionReplies.push(st(userLang, 'checklist.move_failed', { message: rpcErr.message }));
                 } else {
                   anyCardUpdated = true;
                   lastTargetCardId = targetCard.id;
@@ -5671,17 +5782,30 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                   const resObj = (rpcRes || {}) as any;
                   const notes: string[] = [];
                   if (resObj.stripped) {
-                    notes.push('параметры подзадачи сброшены, так как целевая карточка является заметкой');
+                    notes.push(st(userLang, 'format.notes_stripped'));
                   }
                   if (resObj.clamped) {
-                    notes.push('позиция скорректирована по границам списка');
+                    notes.push(st(userLang, 'format.notes_clamped'));
                   }
 
                   const noteStr = notes.length > 0 ? ` (${notes.join(', ')})` : '';
                   if (targetCard.id === srcCard.id) {
-                    actionReplies.push(`Переместил пункт «${srcItem.text}» в карточке «${srcCard.title || 'без названия'}»${noteStr}.`);
+                    actionReplies.push(
+                      st(userLang, 'checklist.move_same_card', {
+                        text: srcItem.text,
+                        title: srcCard.title || st(userLang, 'action.unnamed_card'),
+                        notes: noteStr,
+                      })
+                    );
                   } else {
-                    actionReplies.push(`Перенёс пункт «${srcItem.text}» из карточки «${srcCard.title || 'без названия'}» в карточку «${targetCard.title || 'без названия'}»${noteStr}.`);
+                    actionReplies.push(
+                      st(userLang, 'checklist.move_different_card', {
+                        text: srcItem.text,
+                        srcTitle: srcCard.title || st(userLang, 'action.unnamed_card'),
+                        targetTitle: targetCard.title || st(userLang, 'action.unnamed_card'),
+                        notes: noteStr,
+                      })
+                    );
                   }
                 }
               }
@@ -5709,7 +5833,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
 
                 if (rpcErr) {
                   console.error('checklist_item_to_card RPC error:', rpcErr);
-                  actionReplies.push(`Не удалось создать карточку из пункта чек-листа: ${rpcErr.message}`);
+                  actionReplies.push(st(userLang, 'checklist.to_card_failed', { message: rpcErr.message }));
                 } else {
                   anyCardCreated = true;
                   anyCardUpdated = true;
@@ -5727,9 +5851,19 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                   }
 
                   if (mode === 'inside') {
-                    actionReplies.push(`Вынес пункт «${srcItem.text}» в отдельную карточку внутри комнаты «${srcCard.title || 'без названия'}».`);
+                    actionReplies.push(
+                      st(userLang, 'checklist.to_card_inside', {
+                        text: srcItem.text,
+                        title: srcCard.title || st(userLang, 'action.unnamed_card'),
+                      })
+                    );
                   } else {
-                    actionReplies.push(`Вынес пункт «${srcItem.text}» в отдельную карточку на холсте рядом с «${srcCard.title || 'без названия'}».`);
+                    actionReplies.push(
+                      st(userLang, 'checklist.to_card_canvas', {
+                        text: srcItem.text,
+                        title: srcCard.title || st(userLang, 'action.unnamed_card'),
+                      })
+                    );
                   }
                 }
               }
@@ -5739,7 +5873,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
             else if (funcName === 'cards_to_checklist') {
               const { cards: sourceCards, errorReply } = await resolveCardsForTool(args, 'cards_to_checklist');
               if (!sourceCards || sourceCards.length === 0) {
-                actionReplies.push(errorReply || 'Не указаны карточки для добавления в чек-лист.');
+                actionReplies.push(errorReply || st(userLang, 'checklist.cards_to_checklist_no_cards'));
               } else {
                 const targetRes = await resolveCardsForTool(
                   {
@@ -5751,15 +5885,18 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                 );
 
                 if (!targetRes.cards || targetRes.cards.length === 0) {
-                  actionReplies.push(targetRes.errorReply || 'Целевая карточка не найдена.');
+                  actionReplies.push(targetRes.errorReply || st(userLang, 'card.target_not_found'));
                 } else {
                   const targetCard = targetRes.cards[0];
                   const validSourceCards = sourceCards.filter((c) => c.id !== targetCard.id);
 
                   if (validSourceCards.length === 0) {
-                    actionReplies.push('Нельзя добавить целевую карточку в её собственный чек-лист.');
+                    actionReplies.push(st(userLang, 'checklist.cards_to_checklist_self'));
                   } else if (args.all_in_room === true || validSourceCards.length > 5) {
-                    const summary = `превратить ${validSourceCards.length} карточек в пункты чек-листа карточки «${targetCard.title || 'без названия'}»`;
+                    const summary = st(userLang, 'confirm.cards_to_checklist', {
+                      count: validSourceCards.length,
+                      title: targetCard.title || st(userLang, 'action.unnamed_card'),
+                    });
                     pendingConfirmations.set(`${userId}:${roomId}`, {
                       toolName: 'cards_to_checklist',
                       args: {
@@ -5770,9 +5907,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                       summary,
                       createdAt: Date.now(),
                     });
-                    actionReplies.push(
-                      `Вы действительно хотите ${summary}? Ответьте "да" для подтверждения или "нет" для отмены.`
-                    );
+                    actionReplies.push(st(userLang, 'confirm.question', { summary }));
                   } else {
                     let targetListId: string | null = null;
                     const targetGroups = Array.isArray(targetCard.checklist) ? targetCard.checklist : [];
@@ -5803,11 +5938,11 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                     if (rpcErr) {
                       console.error('cards_to_checklist_items RPC error:', rpcErr);
                       if (rpcErr.message && rpcErr.message.includes('NEEDS_CONFIRMATION')) {
-                        actionReplies.push('Не удалось превратить карточки в пункты чек-листа: карточки содержат вложенное содержимое и требуют подтверждения.');
-                      } else if (rpcErr.message && (rpcErr.message.includes('простые') || rpcErr.message.includes('simple') || rpcErr.message.includes('child_room'))) {
-                        actionReplies.push('Не удалось превратить карточки в пункты чек-листа: в чек-лист можно добавлять только простые карточки (без вложенных комнат и сложных связей).');
+                        actionReplies.push(st(userLang, 'checklist.cards_to_checklist_needs_confirm'));
+                      } else if (rpcErr.message && (rpcErr.message.includes('\u043F\u0440\u043E\u0441\u0442\u044B\u0435') || rpcErr.message.includes('simple') || rpcErr.message.includes('child_room'))) {
+                        actionReplies.push(st(userLang, 'checklist.cards_to_checklist_simple_only'));
                       } else {
-                        actionReplies.push(`Не удалось превратить карточки в пункты чек-листа: ${rpcErr.message}`);
+                        actionReplies.push(st(userLang, 'checklist.cards_to_checklist_failed', { message: rpcErr.message }));
                       }
                     } else {
                       anyCardUpdated = true;
@@ -5819,7 +5954,12 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                         room_id: roomId,
                         card_ids: [targetCard.id],
                       });
-                      actionReplies.push(`Превратил ${absorbedCount} карточек в пункты чек-листа карточки «${targetCard.title || 'без названия'}».`);
+                      actionReplies.push(
+                        st(userLang, 'checklist.cards_to_checklist_success', {
+                          count: absorbedCount,
+                          title: targetCard.title || st(userLang, 'action.unnamed_card'),
+                        })
+                      );
                     }
                   }
                 }
@@ -5830,7 +5970,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
             else if (funcName === 'move_cards_into_card') {
               const { cards: sourceCards, errorReply } = await resolveCardsForTool(args, 'move_cards_into_card');
               if (!sourceCards || sourceCards.length === 0) {
-                actionReplies.push(errorReply || 'Не указаны карточки для перемещения внутрь.');
+                actionReplies.push(errorReply || st(userLang, 'move_inside.no_cards'));
               } else {
                 const targetRes = await resolveCardsForTool(
                   {
@@ -5842,15 +5982,18 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                 );
 
                 if (!targetRes.cards || targetRes.cards.length === 0) {
-                  actionReplies.push(targetRes.errorReply || 'Целевая карточка не найдена.');
+                  actionReplies.push(targetRes.errorReply || st(userLang, 'card.target_not_found'));
                 } else {
                   const targetCard = targetRes.cards[0];
                   const validSourceCards = sourceCards.filter((c) => c.id !== targetCard.id);
 
                   if (validSourceCards.length === 0) {
-                    actionReplies.push('Нельзя переместить карточку саму в себя.');
+                    actionReplies.push(st(userLang, 'move_inside.self'));
                   } else if (args.all_in_room === true || validSourceCards.length > 5) {
-                    const summary = `переместить ${validSourceCards.length} карточек внутрь карточки «${targetCard.title || 'без названия'}»`;
+                    const summary = st(userLang, 'confirm.move_cards_into_card', {
+                      count: validSourceCards.length,
+                      title: targetCard.title || st(userLang, 'action.unnamed_card'),
+                    });
                     pendingConfirmations.set(`${userId}:${roomId}`, {
                       toolName: 'move_cards_into_card',
                       args: {
@@ -5861,9 +6004,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                       summary,
                       createdAt: Date.now(),
                     });
-                    actionReplies.push(
-                      `Вы действительно хотите ${summary}? Ответьте "да" для подтверждения или "нет" для отмены.`
-                    );
+                    actionReplies.push(st(userLang, 'confirm.question', { summary }));
                   } else {
                     const { data: rpcRes, error: rpcErr } = await supabase.rpc('move_cards_into_card', {
                       card_ids: validSourceCards.map((c) => c.id),
@@ -5873,7 +6014,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
 
                     if (rpcErr) {
                       console.error('move_cards_into_card RPC error:', rpcErr);
-                      actionReplies.push(`Не удалось переместить карточки внутрь карточки: ${rpcErr.message}`);
+                      actionReplies.push(st(userLang, 'move_inside.failed', { message: rpcErr.message }));
                     } else {
                       anyCardUpdated = true;
                       lastTargetCardId = targetCard.id;
@@ -5883,7 +6024,12 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                         room_id: roomId,
                         card_ids: [targetCard.id],
                       });
-                      actionReplies.push(`Переместил ${movedCount} карточек внутрь карточки «${targetCard.title || 'без названия'}».`);
+                      actionReplies.push(
+                        st(userLang, 'move_inside.success', {
+                          count: movedCount,
+                          title: targetCard.title || st(userLang, 'action.unnamed_card'),
+                        })
+                      );
                     }
                   }
                 }
@@ -5900,7 +6046,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                 }
               }
 
-              const title = (args.title || '').trim() || 'Стикер';
+              const title = (args.title || '').trim() || st(userLang, 'format.sticker');
 
               const { data: rpcRes, error: rpcErr } = await supabase.rpc('create_sticker', {
                 target_room_id: roomId,
@@ -5915,7 +6061,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
 
               if (rpcErr) {
                 console.error('create_sticker RPC error:', rpcErr);
-                actionReplies.push(`Не удалось создать стикер: ${rpcErr.message}`);
+                actionReplies.push(st(userLang, 'sticker.create_failed', { message: rpcErr.message }));
               } else {
                 anyCardCreated = true;
                 const resObj = (rpcRes || {}) as any;
@@ -5930,7 +6076,8 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                   });
                 }
 
-                actionReplies.push(`Создал стикер «${title}»${cardIds.length > 0 ? ` с ${cardIds.length} карточками` : ''}.`);
+                const countStr = cardIds.length > 0 ? st(userLang, 'sticker.cards_count', { count: cardIds.length }) : '';
+                actionReplies.push(st(userLang, 'sticker.created', { title, count: countStr }));
               }
             }
 
@@ -5985,10 +6132,10 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                       if (cardId && !seenCardIds.has(cardId)) {
                         seenCardIds.add(cardId);
                         const actualRoomId = card.room_id || rId;
-                        const roomLocation = formatRoomLocation(actualRoomId, roomId, visibleRoomChain, roomIdToTitle);
+                        const roomLocation = formatRoomLocation(actualRoomId, roomId, visibleRoomChain, roomIdToTitle, userLang);
                         const roomTitle =
                           roomIdToTitle.get(actualRoomId) ||
-                          (actualRoomId === roomId ? 'Текущая комната' : 'Родительская комната');
+                          (actualRoomId === roomId ? st(userLang, 'format.current_room') : st(userLang, 'format.parent_room'));
                         combinedCards.push({
                           ...card,
                           room_name: roomTitle,
@@ -6027,7 +6174,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
               });
 
               if (queryErrorOccurred && finalCards.length === 0) {
-                actionReplies.push('Не удалось выполнить поиск карточек.');
+                actionReplies.push(st(userLang, 'query.failed'));
               } else {
                 const followUpContents = [
                   ...formattedContents,
@@ -6079,12 +6226,12 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                 if (digitsMatch) {
                   chunkId =
                     memoryChunkLabelMap.get(digitsMatch[0]) ||
-                    memoryChunkLabelMap.get(`С${digitsMatch[0]}`) ||
+                    memoryChunkLabelMap.get(`\u0421${digitsMatch[0]}`) ||
                     memoryChunkLabelMap.get(`C${digitsMatch[0]}`);
                 }
               }
 
-              let expandedContent = 'такой сводки нет';
+              let expandedContent = st(userLang, 'memory.no_such_summary');
               if (chunkId) {
                 const { data: chunk } = await supabase
                   .from('memory_chunks')
@@ -6093,7 +6240,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                   .maybeSingle();
 
                 if (chunk && chunk.room_id && !visibleRoomChain.includes(chunk.room_id)) {
-                  expandedContent = 'нет доступа к данной сводке';
+                  expandedContent = st(userLang, 'memory.no_access');
                 } else if (chunk) {
                   if (chunk.level === 1) {
                     const childIds = Array.isArray(chunk.child_ids) ? chunk.child_ids : [];
@@ -6108,7 +6255,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                       if (msgList.length > 0) {
                         expandedContent = msgList
                           .map((m: any) => {
-                            const roleLabel = m.role === 'assistant' || m.role === 'model' ? 'Ассистент' : 'Пользователь';
+                            const roleLabel = m.role === 'assistant' || m.role === 'model' ? st(userLang, 'memory.role_assistant') : st(userLang, 'memory.role_user');
                             return `${roleLabel}: ${(m.content || '').trim()}`;
                           })
                           .join('\n');
@@ -6125,7 +6272,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
 
                       const cList = Array.isArray(childChunks) ? childChunks : [];
                       if (cList.length > 0) {
-                        const displayLabel = cleanLabel.startsWith('С') || cleanLabel.startsWith('C') ? cleanLabel : `С${cleanLabel}`;
+                        const displayLabel = cleanLabel.startsWith('\u0421') || cleanLabel.startsWith('C') ? cleanLabel : `\u0421${cleanLabel}`;
                         expandedContent = cList
                           .map((c: any, idx: number) => {
                             const subLabel = `${displayLabel}-${idx + 1}`;
@@ -6166,7 +6313,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                 usageMetadata: followUpResult.usageMetadata,
               });
 
-              actionReplies.push(followUpResult.text || 'Не удалось сформировать текстовый ответ.');
+              actionReplies.push(followUpResult.text || st(userLang, 'action.failed_text_reply'));
             }
 
             // M. group_cards_into_room
@@ -6174,16 +6321,19 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
               const { cards: targetCards, errorReply } = await resolveCardsForTool(args, 'group_cards_into_room');
               if (!targetCards || targetCards.length < 2) {
                 if (targetCards && targetCards.length === 1) {
-                  actionReplies.push('Для группировки в комнату нужно указать хотя бы две карточки.');
+                  actionReplies.push(st(userLang, 'group.min_two'));
                 } else {
-                  actionReplies.push(errorReply || 'Для группировки в комнату нужно указать хотя бы две карточки.');
+                  actionReplies.push(errorReply || st(userLang, 'group.min_two'));
                 }
               } else if (args.all_in_room === true || targetCards.length > 5) {
                 const newTitle =
                   args.new_room_title && typeof args.new_room_title === 'string'
                     ? args.new_room_title.trim()
                     : null;
-                const summary = `сгруппировать ${targetCards.length} карточек в новую комнату${newTitle ? ` «${newTitle}»` : ''}`;
+                const summary = st(userLang, 'confirm.group_cards', {
+                  count: targetCards.length,
+                  title: newTitle ? ` «${newTitle}»` : '',
+                });
                 pendingConfirmations.set(`${userId}:${roomId}`, {
                   toolName: 'group_cards_into_room',
                   args,
@@ -6191,9 +6341,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                   summary,
                   createdAt: Date.now(),
                 });
-                actionReplies.push(
-                  `Вы действительно хотите ${summary}? Ответьте "да" для подтверждения или "нет" для отмены.`
-                );
+                actionReplies.push(st(userLang, 'confirm.question', { summary }));
               } else {
                 const cardIds = targetCards.map((c) => c.id);
                 const newTitle =
@@ -6208,12 +6356,12 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
 
                 if (rpcErr) {
                   console.error('group_cards_into_room RPC error:', rpcErr);
-                  actionReplies.push(`Не удалось сгруппировать карточки: ${rpcErr.message}`);
+                  actionReplies.push(st(userLang, 'group.failed', { message: rpcErr.message }));
                 } else {
                   anyCardCreated = true;
                   anyCardUpdated = true;
                   const newCardId = (rpcRes as any)?.new_card_id;
-                  const roomTitle = (rpcRes as any)?.title || newTitle || 'Группа';
+                  const roomTitle = (rpcRes as any)?.title || newTitle || st(userLang, 'format.current_room');
                   const movedCount = (rpcRes as any)?.moved || targetCards.length;
 
                   if (newCardId) {
@@ -6225,7 +6373,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                     });
                   }
 
-                  actionReplies.push(`Сгруппировал ${movedCount} карточек в комнату «${roomTitle}».`);
+                  actionReplies.push(st(userLang, 'group.success', { count: movedCount, title: roomTitle }));
                 }
               }
             }
@@ -6266,9 +6414,9 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
               }
 
               if (resolvedCards.length < 2) {
-                actionReplies.push('Для объединения нужно указать минимум две различные существующие карточки.');
+                actionReplies.push(st(userLang, 'merge.min_two'));
               } else if (resolvedCards.length > 5) {
-                const summary = `объединить ${resolvedCards.length} карточек в одну`;
+                const summary = st(userLang, 'confirm.merge_cards', { count: resolvedCards.length });
                 pendingConfirmations.set(`${userId}:${roomId}`, {
                   toolName: 'merge_cards',
                   args,
@@ -6276,9 +6424,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                   summary,
                   createdAt: Date.now(),
                 });
-                actionReplies.push(
-                  `Вы действительно хотите ${summary}? Ответьте "да" для подтверждения или "нет" для отмены.`
-                );
+                actionReplies.push(st(userLang, 'confirm.question', { summary }));
               } else {
                 const cardIds = resolvedCards.map((c) => c.id);
                 const { data: mergeRes, error: mergeErr } = await supabase.rpc('merge_cards_into_one', {
@@ -6289,13 +6435,13 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
 
                 if (mergeErr) {
                   console.error('merge_cards_into_one RPC error:', mergeErr);
-                  actionReplies.push(`Не удалось объединить карточки: ${mergeErr.message}`);
+                  actionReplies.push(st(userLang, 'merge.failed', { message: mergeErr.message }));
                 } else {
                   anyCardCreated = true;
                   anyCardUpdated = true;
                   const newCardId = (mergeRes as any)?.new_card_id;
                   const newRoomId = (mergeRes as any)?.new_room_id;
-                  const mergedTitle = (mergeRes as any)?.title || 'Комната';
+                  const mergedTitle = (mergeRes as any)?.title || st(userLang, 'format.current_room');
                   const keptInside = Number((mergeRes as any)?.kept_inside || 0);
                   const assigneeDropped = Boolean((mergeRes as any)?.assignee_dropped);
 
@@ -6316,12 +6462,12 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                     }
                   }
 
-                  let msg = `Объединил карточки в «${mergedTitle}».`;
+                  let msg = st(userLang, 'merge.success', { title: mergedTitle });
                   if (keptInside > 0) {
-                    msg += ` Сохранено карточек внутри: ${keptInside}.`;
+                    msg += st(userLang, 'merge.kept_inside', { count: keptInside });
                   }
                   if (assigneeDropped) {
-                    msg += ` Исполнители были разные, поле очищено.`;
+                    msg += st(userLang, 'merge.assignees_cleared');
                   }
                   actionReplies.push(msg);
                 }
@@ -6332,12 +6478,12 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
             else if (funcName === 'set_card_label') {
               const { cards: targetCards, errorReply } = await resolveCardsForTool(args, 'set_card_label');
               if (!targetCards || targetCards.length === 0) {
-                actionReplies.push(errorReply || 'Карточки для установки метки не найдены.');
+                actionReplies.push(errorReply || st(userLang, 'label.no_cards'));
               } else if (args.all_in_room === true || targetCards.length > 5) {
                 const isRemove = args.remove === true || !args.label_name;
                 const summary = isRemove
-                  ? `снять цветовую метку с ${targetCards.length} карточек`
-                  : `установить метку «${args.label_name}» для ${targetCards.length} карточек`;
+                  ? st(userLang, 'confirm.remove_label', { count: targetCards.length })
+                  : st(userLang, 'confirm.set_label', { label: args.label_name, count: targetCards.length });
                 pendingConfirmations.set(`${userId}:${roomId}`, {
                   toolName: 'set_card_label',
                   args,
@@ -6345,9 +6491,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                   summary,
                   createdAt: Date.now(),
                 });
-                actionReplies.push(
-                  `Вы действительно хотите ${summary}? Ответьте "да" для подтверждения или "нет" для отмены.`
-                );
+                actionReplies.push(st(userLang, 'confirm.question', { summary }));
               } else {
                 const isRemove = args.remove === true || !args.label_name;
                 if (isRemove) {
@@ -6359,7 +6503,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
 
                   if (updErr) {
                     console.error('update_cards_fields error removing label:', updErr);
-                    actionReplies.push(`Не удалось снять цветовую метку: ${updErr.message}`);
+                    actionReplies.push(st(userLang, 'label.remove_failed', { message: updErr.message }));
                   } else {
                     anyCardUpdated = true;
                     lastTargetCardId = targetCards[0].id;
@@ -6370,9 +6514,13 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                       card_ids: targetCards.map((c: any) => c.id),
                     });
                     if (targetCards.length === 1) {
-                      actionReplies.push(`Снял цветовую метку с карточки «${targetCards[0].title || 'без названия'}».`);
+                      actionReplies.push(
+                        st(userLang, 'label.remove_single', {
+                          title: targetCards[0].title || st(userLang, 'action.unnamed_card'),
+                        })
+                      );
                     } else {
-                      actionReplies.push(`Снял цветовые метки с ${updatedCount} карточек.`);
+                      actionReplies.push(st(userLang, 'label.remove_multiple', { count: updatedCount }));
                     }
                   }
                 } else {
@@ -6389,7 +6537,12 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                       .select('name')
                       .or(`owner_id.is.null,owner_id.eq.${user.id}`);
                     const names = (availableLabels || []).map((l: any) => `«${l.name}»`).join(', ');
-                    actionReplies.push(`Метка «${reqLabelName}» не найдена. Доступные метки: ${names || 'нет доступных меток'}. Какую метку назначить?`);
+                    actionReplies.push(
+                      st(userLang, 'label.not_found', {
+                        label: reqLabelName,
+                        available: names || st(userLang, 'label.none_available'),
+                      })
+                    );
                   } else {
                     const matchedLabel = labelList[0];
                     const { data: updData, error: updErr } = await supabase.rpc('update_cards_fields', {
@@ -6400,7 +6553,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
 
                     if (updErr) {
                       console.error('update_cards_fields error setting label:', updErr);
-                      actionReplies.push(`Не удалось установить метку: ${updErr.message}`);
+                      actionReplies.push(st(userLang, 'label.set_failed', { message: updErr.message }));
                     } else {
                       anyCardUpdated = true;
                       lastTargetCardId = targetCards[0].id;
@@ -6411,9 +6564,19 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                         card_ids: targetCards.map((c: any) => c.id),
                       });
                       if (targetCards.length === 1) {
-                        actionReplies.push(`Установил метку «${matchedLabel.name}» для карточки «${targetCards[0].title || 'без названия'}».`);
+                        actionReplies.push(
+                          st(userLang, 'label.set_single', {
+                            label: matchedLabel.name,
+                            title: targetCards[0].title || st(userLang, 'action.unnamed_card'),
+                          })
+                        );
                       } else {
-                        actionReplies.push(`Установил метку «${matchedLabel.name}» для ${updatedCount} карточек.`);
+                        actionReplies.push(
+                          st(userLang, 'label.set_multiple', {
+                            label: matchedLabel.name,
+                            count: updatedCount,
+                          })
+                        );
                       }
                     }
                   }
@@ -6430,7 +6593,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                   card_ids: [],
                   mode: 'replace',
                 });
-                actionReplies.push('Снял выделение с карточек.');
+                actionReplies.push(st(userLang, 'select.cleared'));
               } else {
                 const mode: 'replace' | 'add' = args.mode === 'add' ? 'add' : 'replace';
 
@@ -6444,7 +6607,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
 
                 if (rcErr || !Array.isArray(dbRoomCards)) {
                   console.error('Error fetching cards for select_cards:', rcErr);
-                  actionReplies.push('Не удалось получить карточки для выделения.');
+                  actionReplies.push(st(userLang, 'select.fetch_failed'));
                 } else {
                   let matchedCards = [...dbRoomCards];
 
@@ -6587,7 +6750,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                   matchedCards = matchedCards.filter((c) => c.type !== 'sticker');
 
                   if (matchedCards.length === 0) {
-                    actionReplies.push('Подходящих карточек нет.');
+                    actionReplies.push(st(userLang, 'select.none_matched'));
                   } else {
                     const matchedIds = matchedCards.map((c) => c.id);
                     clientActions.push({
@@ -6597,22 +6760,25 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                       mode,
                     });
 
-                    const top5Titles = matchedCards.slice(0, 5).map((c) => `«${(c.title || 'Без названия').trim()}»`);
+                    const top5Titles = matchedCards
+                      .slice(0, 5)
+                      .map((c) => `«${(c.title || st(userLang, 'action.unnamed_card')).trim()}»`);
                     const count = matchedCards.length;
-                    const formatCardCount = (n: number): string => {
-                      const mod10 = n % 10;
-                      const mod100 = n % 100;
-                      if (mod100 >= 11 && mod100 <= 14) return `${n} карточек`;
-                      if (mod10 === 1) return `${n} карточку`;
-                      if (mod10 >= 2 && mod10 <= 4) return `${n} карточки`;
-                      return `${n} карточек`;
-                    };
+                    const countStr = st(userLang, 'select.cards_count', { count });
 
                     if (count <= 5) {
-                      actionReplies.push(`Выделил ${formatCardCount(count)}: ${top5Titles.join(', ')}.`);
+                      actionReplies.push(
+                        st(userLang, 'select.selected_top', { countStr, titles: top5Titles.join(', ') })
+                      );
                     } else {
                       const moreCount = count - 5;
-                      actionReplies.push(`Выделил ${formatCardCount(count)}: ${top5Titles.join(', ')} и ещё ${moreCount}.`);
+                      actionReplies.push(
+                        st(userLang, 'select.selected_more', {
+                          countStr,
+                          titles: top5Titles.join(', '),
+                          more: moreCount,
+                        })
+                      );
                     }
                   }
                 }
@@ -6623,7 +6789,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
             else if (funcName === 'read_table') {
               const cardRef = args.card_ref || args.card_title;
               if (!cardRef) {
-                actionReplies.push('Укажите номер или название карточки с таблицей.');
+                actionReplies.push(st(userLang, 'table.specify_card'));
               } else {
                 const resolvedRes = await resolveCardsForTool(
                   { card_ref: args.card_ref, card_title: args.card_title },
@@ -6631,7 +6797,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                 );
 
                 if (!resolvedRes.cards || resolvedRes.cards.length === 0) {
-                  actionReplies.push(resolvedRes.errorReply || `Карточка «${cardRef}» не найдена.`);
+                  actionReplies.push(resolvedRes.errorReply || st(userLang, 'card.not_found_ref', { ref: cardRef }));
                 } else {
                   const targetCard = resolvedRes.cards[0];
                   const { data: attList } = await supabase
@@ -6648,7 +6814,11 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                   );
 
                   if (!tableAtt) {
-                    actionReplies.push(`У карточки «${targetCard.title || 'Комната'}» нет прикреплённой таблицы.`);
+                    actionReplies.push(
+                      st(userLang, 'table.not_found_on_card', {
+                        title: targetCard.title || st(userLang, 'action.unnamed_card'),
+                      })
+                    );
                   } else {
                     let snapshot: TableSnapshot | null = tableAtt.table_snapshot;
                     let isStale =
@@ -6674,7 +6844,9 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
 
                     if (!snapshot || !snapshot.sheets || snapshot.sheets.length === 0) {
                       actionReplies.push(
-                        `Таблица «${targetCard.title || 'Комната'}» — данные недоступны.`
+                        st(userLang, 'table.data_unavailable', {
+                          title: targetCard.title || st(userLang, 'action.unnamed_card'),
+                        })
                       );
                     } else {
                       let selectedSheet = snapshot.sheets[0];
@@ -6774,10 +6946,13 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                       });
 
                       actionReplies.push(
-                        `Данные таблицы «${snapshot.title || targetCard.title}» (лист «${selectedSheet.name}», строки ${
-                          offset + 1
-                        }–${offset + slicedRows.length} из ${selectedSheet.total_rows}):\n` +
-                          formattedLines.join('\n')
+                        st(userLang, 'table.data_header', {
+                          title: snapshot.title || targetCard.title || '',
+                          sheet: selectedSheet.name,
+                          start: offset + 1,
+                          end: offset + slicedRows.length,
+                          total: selectedSheet.total_rows,
+                        }) + formattedLines.join('\n')
                       );
                     }
                   }
@@ -6789,14 +6964,18 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
             else if (funcName === 'attach_table_link') {
               const tableUrl = args.url ? String(args.url).trim() : '';
               if (!tableUrl) {
-                actionReplies.push('Укажите ссылку на Google Таблицу.');
+                actionReplies.push(st(userLang, 'table.specify_url'));
               } else {
                 const validation = validateAndParseGoogleSheetsUrl(tableUrl);
                 if (!validation.valid) {
-                  actionReplies.push(validation.errorMessage || 'Это не ссылка на Google Таблицу.');
+                  actionReplies.push(
+                    validation.errorMessage
+                      ? st(userLang, validation.errorMessage)
+                      : st(userLang, 'error.not_google_sheets_url')
+                  );
                 } else {
                   const sheetData = await fetchGoogleSheetData(validation);
-                  const title = sheetData.title || 'Google Таблица';
+                  const title = sheetData.title || st(userLang, 'table.default_title');
                   const snapshot = sheetData.snapshot;
                   const not_public = sheetData.not_public;
 
@@ -6833,8 +7012,8 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                       .maybeSingle();
 
                     let desc = not_public || !snapshot
-                      ? `Google Таблица «${title}». Данные недоступны: откройте доступ по ссылке`
-                      : await generateTableSummaryWithGemini(title, snapshot, geminiPost);
+                      ? st(userLang, 'table.not_public_desc', { title })
+                      : await generateTableSummaryWithGemini(title, snapshot, geminiPost, userLang);
 
                     if (attRow?.id) {
                       await supabase
@@ -6847,7 +7026,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                         .eq('id', attRow.id);
                     }
 
-                    actionReplies.push(`Прикрепил Google Таблицу «${title}» к карточке.`);
+                    actionReplies.push(st(userLang, 'table.attached_to_card', { title }));
                   } else {
                     const { data: rpcRes } = await supabase.rpc('create_media_cards', {
                       target_room_id: roomId,
@@ -6878,8 +7057,8 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                           .maybeSingle();
 
                         let desc = not_public || !snapshot
-                          ? `Google Таблица «${title}». Данные недоступны: откройте доступ по ссылке`
-                          : await generateTableSummaryWithGemini(title, snapshot, geminiPost);
+                          ? st(userLang, 'table.not_public_desc', { title })
+                          : await generateTableSummaryWithGemini(title, snapshot, geminiPost, userLang);
 
                         if (attRow?.id) {
                           await supabase
@@ -6894,7 +7073,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                       }
                     }
 
-                    actionReplies.push(`Создал новую карточку с Google Таблицей «${title}».`);
+                    actionReplies.push(st(userLang, 'table.created_card', { title }));
                   }
                 }
               }
@@ -6911,7 +7090,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                 if (targetRes.cards && targetRes.cards.length > 0) {
                   targetCard = targetRes.cards[0];
                 } else {
-                  actionReplies.push(targetRes.errorReply || 'Карточка для создания чек-листов не найдена.');
+                  actionReplies.push(targetRes.errorReply || st(userLang, 'checklist.target_not_found'));
                   continue;
                 }
               } else if (args.use_selection || (verifiedSelectedCards && verifiedSelectedCards.length > 0)) {
@@ -6922,7 +7101,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
               }
 
               if (!targetCard) {
-                actionReplies.push('Не указана карточка для создания чек-листов. Укажите номер карточки (например, K1) или выделите её на холсте.');
+                actionReplies.push(st(userLang, 'checklist.specify_card_for_create'));
                 continue;
               }
 
@@ -6935,13 +7114,13 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
 
               const rawLists = Array.isArray(args.lists) ? args.lists : [];
               if (rawLists.length === 0) {
-                actionReplies.push('Не указаны списки или пункты для создания.');
+                actionReplies.push(st(userLang, 'checklist.no_items_specified'));
                 continue;
               }
 
               let totalItemsCount = 0;
               const formattedLists = rawLists.map((l: any, lIdx: number) => {
-                const listTitle = String(l.title || `Чек-лист ${lIdx + 1}`).trim();
+                const listTitle = String(l.title || st(userLang, 'checklist.default_title', { index: lIdx + 1 })).trim();
                 const items = (Array.isArray(l.items) ? l.items : []).map((it: any) => {
                   totalItemsCount += 1;
                   const text = String(it.text || it || '').trim();
@@ -6984,7 +7163,11 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
               });
 
               if (totalItemsCount > 50) {
-                const summary = `создать ${totalItemsCount} пунктов в ${formattedLists.length} списках карточки «${targetCard.title || 'без названия'}»`;
+                const summary = st(userLang, 'confirm.create_checklists', {
+                  itemsCount: totalItemsCount,
+                  listsCount: formattedLists.length,
+                  title: targetCard.title || st(userLang, 'action.unnamed_card'),
+                });
                 pendingConfirmations.set(`${userId}:${roomId}`, {
                   toolName: 'create_checklists',
                   args: {
@@ -6995,7 +7178,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                   summary,
                   createdAt: Date.now(),
                 });
-                actionReplies.push(`Вы действительно хотите ${summary}? Ответьте "да" для подтверждения или "нет" для отмены.`);
+                actionReplies.push(st(userLang, 'confirm.question', { summary }));
                 continue;
               }
 
@@ -7008,13 +7191,19 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
 
               if (bulkErr) {
                 console.error('add_checklist_lists_bulk RPC error in create_checklists:', bulkErr);
-                actionReplies.push(`Не удалось создать чек-листы: ${bulkErr.message}`);
+                actionReplies.push(st(userLang, 'checklist.bulk_create_failed', { message: bulkErr.message }));
               } else {
                 anyCardUpdated = true;
                 await updateCardEmbedding(targetCard.id, { userId, roomId });
                 const createdLists = (bulkRes as any)?.lists_created || formattedLists.length;
                 const createdItems = (bulkRes as any)?.items_created || totalItemsCount;
-                actionReplies.push(`Создал ${createdItems} пунктов в ${createdLists} списках карточки «${targetCard.title || 'без названия'}».`);
+                actionReplies.push(
+                  st(userLang, 'checklist.bulk_create_success', {
+                    itemsCount: createdItems,
+                    listsCount: createdLists,
+                    title: targetCard.title || st(userLang, 'action.unnamed_card'),
+                  })
+                );
               }
             }
 
@@ -7022,7 +7211,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
             else if (funcName === 'update_checklist_items_bulk') {
               const { cards: targetCards, errorReply } = await resolveCardsForTool(args, 'update_checklist_items_bulk');
               if (!targetCards || targetCards.length === 0) {
-                actionReplies.push(errorReply || 'Карточки для обновления пунктов чек-листа не найдены.');
+                actionReplies.push(errorReply || st(userLang, 'checklist.cards_for_update_not_found'));
                 continue;
               }
 
@@ -7110,7 +7299,10 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
               }
 
               if (targetCards.length > 5 || totalAffectedItems > 50) {
-                const summary = `обновить пункты чек-листов (${totalAffectedItems} пунктов в ${targetCards.length} карточках)`;
+                const summary = st(userLang, 'confirm.update_checklist_items_bulk', {
+                  itemsCount: totalAffectedItems,
+                  cardsCount: targetCards.length,
+                });
                 pendingConfirmations.set(`${userId}:${roomId}`, {
                   toolName: 'update_checklist_items_bulk',
                   args,
@@ -7118,7 +7310,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                   summary,
                   createdAt: Date.now(),
                 });
-                actionReplies.push(`Вы действительно хотите ${summary}? Ответьте "да" для подтверждения или "нет" для отмены.`);
+                actionReplies.push(st(userLang, 'confirm.question', { summary }));
                 continue;
               }
 
@@ -7133,7 +7325,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
 
               if (updErr) {
                 console.error('update_checklist_items RPC error in bulk:', updErr);
-                actionReplies.push(`Не удалось массово обновить пункты: ${updErr.message}`);
+                actionReplies.push(st(userLang, 'checklist.bulk_update_failed', { message: updErr.message }));
               } else {
                 anyCardUpdated = true;
                 const updatedCount = (updRes as any)?.updated || totalAffectedItems;
@@ -7145,7 +7337,13 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                 for (const cid of cardIds) {
                   await updateCardEmbedding(cid, { userId, roomId });
                 }
-                actionReplies.push(`Обновил ${updatedCount} пунктов чек-листа в ${cardIds.length} ${cardIds.length === 1 ? 'карточке' : 'карточках'}.`);
+                actionReplies.push(
+                  st(userLang, 'checklist.bulk_update_success', {
+                    count: cardIds.length,
+                    itemsCount: updatedCount,
+                    cardsCount: cardIds.length,
+                  })
+                );
               }
             }
 
@@ -7153,7 +7351,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
             else if (funcName === 'rename_checklist') {
               const { cards: targetCards, errorReply } = await resolveCardsForTool(args, 'rename_checklist');
               if (!targetCards || targetCards.length === 0) {
-                actionReplies.push(errorReply || 'Карточка не найдена.');
+                actionReplies.push(errorReply || st(userLang, 'error.card_not_found'));
                 continue;
               }
               const targetCard = targetCards[0];
@@ -7161,7 +7359,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
               const newTitle = String(args.new_title || '').trim();
 
               if (!listTitle || !newTitle) {
-                actionReplies.push('Укажите текущее название списка и новое название.');
+                actionReplies.push(st(userLang, 'checklist.rename_list_empty'));
                 continue;
               }
 
@@ -7169,8 +7367,14 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
               const matchedGroup = groups.find((g: any) => (g.title || '').trim().toLowerCase() === listTitle);
 
               if (!matchedGroup) {
-                const available = groups.map((g: any) => `«${g.title || 'Чек-лист'}»`).join(', ');
-                actionReplies.push(`Список «${args.list_title}» не найден у карточки «${targetCard.title || 'без названия'}». Доступные списки: ${available}.`);
+                const available = groups.map((g: any) => `«${g.title || st(userLang, 'format.checklist')}»`).join(', ');
+                actionReplies.push(
+                  st(userLang, 'checklist.list_not_found', {
+                    title: args.list_title,
+                    cardTitle: targetCard.title || st(userLang, 'action.unnamed_card'),
+                    available,
+                  })
+                );
                 continue;
               }
 
@@ -7182,7 +7386,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
 
                 if (stickerUpdErr) {
                   console.error('Failed to update sticker title for checklist:', stickerUpdErr);
-                  actionReplies.push(`Не удалось переименовать список: ${stickerUpdErr.message}`);
+                  actionReplies.push(st(userLang, 'checklist.rename_list_failed', { message: stickerUpdErr.message }));
                   continue;
                 }
 
@@ -7208,7 +7412,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                 .eq('id', targetCard.id);
 
               if (chkErr) {
-                actionReplies.push(`Не удалось обновить название списка: ${chkErr.message}`);
+                actionReplies.push(st(userLang, 'checklist.rename_list_failed', { message: chkErr.message }));
               } else {
                 anyCardUpdated = true;
                 clientActions.push({
@@ -7216,7 +7420,13 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                   room_id: roomId,
                   card_ids: [targetCard.id],
                 });
-                actionReplies.push(`Переименовал список «${args.list_title}» в «${newTitle}» карточки «${targetCard.title || 'без названия'}».`);
+                actionReplies.push(
+                  st(userLang, 'checklist.rename_list_success', {
+                    oldTitle: args.list_title,
+                    newTitle,
+                    cardTitle: targetCard.title || st(userLang, 'action.unnamed_card'),
+                  })
+                );
               }
             }
 
@@ -7224,7 +7434,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
             else if (funcName === 'delete_checklist') {
               const { cards: targetCards, errorReply } = await resolveCardsForTool(args, 'delete_checklist');
               if (!targetCards || targetCards.length === 0) {
-                actionReplies.push(errorReply || 'Карточка не найдена.');
+                actionReplies.push(errorReply || st(userLang, 'error.card_not_found'));
                 continue;
               }
               const targetCard = targetCards[0];
@@ -7234,15 +7444,25 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
               const matchedGroup = groups.find((g: any) => (g.title || '').trim().toLowerCase() === listTitle);
 
               if (!matchedGroup) {
-                const available = groups.map((g: any) => `«${g.title || 'Чек-лист'}»`).join(', ');
-                actionReplies.push(`Список «${args.list_title}» не найден у карточки «${targetCard.title || 'без названия'}». Доступные списки: ${available}.`);
+                const available = groups.map((g: any) => `«${g.title || st(userLang, 'format.checklist')}»`).join(', ');
+                actionReplies.push(
+                  st(userLang, 'checklist.list_not_found', {
+                    title: args.list_title,
+                    cardTitle: targetCard.title || st(userLang, 'action.unnamed_card'),
+                    available,
+                  })
+                );
                 continue;
               }
 
               const activeItems = (matchedGroup.items || []).filter((it: any) => !it.hidden);
               if (activeItems.length > 0) {
                 const count = activeItems.length;
-                const summary = `удалить список «${matchedGroup.title}» и ${count} ${count === 1 ? 'пункт' : count < 5 ? 'пункта' : 'пунктов'} карточки «${targetCard.title || 'без названия'}»`;
+                const summary = st(userLang, 'confirm.delete_checklist', {
+                  count,
+                  title: matchedGroup.title,
+                  cardTitle: targetCard.title || st(userLang, 'action.unnamed_card'),
+                });
                 pendingConfirmations.set(`${userId}:${roomId}`, {
                   toolName: 'delete_checklist',
                   args: {
@@ -7255,7 +7475,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                   summary,
                   createdAt: Date.now(),
                 });
-                actionReplies.push(`Вы действительно хотите ${summary}? Ответьте "да" для подтверждения или "нет" для отмены.`);
+                actionReplies.push(st(userLang, 'confirm.question', { summary }));
                 continue;
               }
 
@@ -7268,7 +7488,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
 
               if (delErr) {
                 console.error('delete_checklist_list RPC error:', delErr);
-                actionReplies.push(`Не удалось удалить список: ${delErr.message}`);
+                actionReplies.push(st(userLang, 'checklist.delete_list_failed', { message: delErr.message }));
               } else {
                 anyCardUpdated = true;
                 clientActions.push({
@@ -7276,7 +7496,12 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                   room_id: roomId,
                   card_ids: [targetCard.id],
                 });
-                actionReplies.push(`Удалил список «${matchedGroup.title}» карточки «${targetCard.title || 'без названия'}».`);
+                actionReplies.push(
+                  st(userLang, 'checklist.delete_list_success', {
+                    title: matchedGroup.title,
+                    cardTitle: targetCard.title || st(userLang, 'action.unnamed_card'),
+                  })
+                );
               }
             }
 
@@ -7289,7 +7514,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
               );
 
               if (!targetCards || targetCards.length === 0) {
-                actionReplies.push(errorReply || `Карточка «${cardRef || ''}» не найдена.`);
+                actionReplies.push(errorReply || st(userLang, 'card.not_found_ref', { ref: cardRef || '' }));
                 continue;
               }
 
@@ -7303,7 +7528,11 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
 
               const activeAtts = Array.isArray(attList) ? attList : [];
               if (activeAtts.length === 0) {
-                actionReplies.push(`У карточки «${targetCard.title || 'без названия'}» нет прикреплённых файлов.`);
+                actionReplies.push(
+                  st(userLang, 'file.no_attachments', {
+                    title: targetCard.title || st(userLang, 'action.unnamed_card'),
+                  })
+                );
                 continue;
               }
 
@@ -7382,13 +7611,18 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
               }
 
               if (!fileContent) {
-                actionReplies.push(`Не удалось прочитать содержимое файла карточки «${targetCard.title || 'без названия'}».`);
+                actionReplies.push(
+                  st(userLang, 'file.read_failed', {
+                    title: targetCard.title || st(userLang, 'action.unnamed_card'),
+                  })
+                );
                 continue;
               }
 
               let replyContent = fileContent;
               if (fileContent.length > 40000) {
-                replyContent = fileContent.slice(0, 40000) + `\n... (текст обрезан, показано 40 000 символов из ${fileContent.length})`;
+                replyContent =
+                  fileContent.slice(0, 40000) + st(userLang, 'file.truncated_note', { length: fileContent.length });
               }
 
               const followUpContents = [
@@ -7428,19 +7662,24 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
               if (followUpResult.text) {
                 actionReplies.push(followUpResult.text);
               } else {
-                actionReplies.push(`Прочитал файл карточки «${targetCard.title}»:\n\n${replyContent}`);
+                actionReplies.push(
+                  st(userLang, 'file.read_success', {
+                    title: targetCard.title || st(userLang, 'action.unnamed_card'),
+                    content: replyContent,
+                  })
+                );
               }
             }
           }
 
-          const combinedReply = actionReplies.join('\n\n') || 'Действие выполнено.';
+          const combinedReply = actionReplies.join('\n\n') || st(userLang, 'action.done');
 
           await supabase.from('agent_messages').insert([
             {
               room_id: roomId,
               user_id: user.id,
               role: 'user',
-              content: message || '📎 [Вложение]',
+              content: message || st(userLang, 'action.empty_attachment'),
               attachment_url: attachment_url || null,
               attachment_content_type: attachment_content_type || null,
               attachment_description: attachment_description || null,
@@ -7472,7 +7711,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
         }
 
         // 7. Normal text response without function calling
-        const replyText = agentResult.text || 'Не удалось сформировать текстовый ответ.';
+        const replyText = agentResult.text || st(userLang, 'action.failed_text_reply');
 
         // Save two new rows in agent_messages: user message and agent answer
         const { error: insertError } = await supabase.from('agent_messages').insert([
@@ -7480,7 +7719,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
             room_id: roomId,
             user_id: user.id,
             role: 'user',
-            content: message || '📎 [Вложение]',
+            content: message || st(userLang, 'action.empty_attachment'),
             attachment_url: attachment_url || null,
             attachment_content_type: attachment_content_type || null,
             attachment_description: attachment_description || null,
@@ -7515,13 +7754,12 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
         err instanceof GeminiRateLimitError ||
         err?.status === 429 ||
         err?.message?.includes('429') ||
-        err?.message?.includes('Превышен лимит запросов к ИИ') ||
-        err?.message?.includes('RESOURCE_EXHAUSTED');
+        /RESOURCE_EXHAUSTED/i.test(err?.message || '');
 
       const statusCode = isRateLimit ? 429 : 502;
       const errorMessage = isRateLimit
-        ? 'Превышен лимит запросов к ИИ, попробуйте через минуту'
-        : (err?.message || 'Не удалось получить ответ, попробуйте ещё раз');
+        ? st(userLang, 'error.rate_limit_exceeded')
+        : (err?.message || st(userLang, 'error.failed_to_get_reply'));
 
       return res.status(statusCode).json({
         error: errorMessage,
@@ -7727,6 +7965,8 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
     }
   ): Promise<string | null> => {
     if (!base64 || !contentType) return null;
+    const attLang: ServerLang = logContext?.userId ? await getUserLang(logContext.userId) : 'en';
+    const langDirective = attLang === 'ru' ? 'Пиши по-русски.' : 'Write in English.';
     const cleanBase64 = base64.includes(',') ? base64.split(',')[1] : base64;
     const cleanMime = contentType.split(';')[0].trim().toLowerCase();
 
@@ -7744,7 +7984,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
       const sizeBytes = logContext?.fileSize || fileBuffer.length;
 
       if (sizeBytes > 10 * 1024 * 1024) {
-        const descText = 'Таблица слишком большая для предпросмотра';
+        const descText = st(attLang, 'table.too_large');
         if (logContext?.attachmentId) {
           const supabase = getSupabaseAdmin();
           await supabase
@@ -7759,7 +7999,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
         return descText;
       }
 
-      let title = 'Таблица';
+      let title = st(attLang, 'table.default_file_title');
       if (fileName) {
         const lastDot = fileName.lastIndexOf('.');
         title = lastDot !== -1 ? fileName.slice(0, lastDot) : fileName;
@@ -7767,7 +8007,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
 
       try {
         const snapshot = parseBufferToTableSnapshot(fileBuffer, title, 'file');
-        const descText = await generateTableSummaryWithGemini(title, snapshot, geminiPost);
+        const descText = await generateTableSummaryWithGemini(title, snapshot, geminiPost, attLang);
 
         if (logContext?.attachmentId) {
           const supabase = getSupabaseAdmin();
@@ -7783,7 +8023,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
         return descText;
       } catch (err) {
         console.warn('Spreadsheet Processing failed:', err);
-        const descText = `Таблица «${title}».`;
+        const descText = st(attLang, 'table.file_desc', { title });
         if (logContext?.attachmentId) {
           const supabase = getSupabaseAdmin();
           await supabase
@@ -7816,9 +8056,9 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
     let prompt: string | null = null;
     if (normalizedMime.startsWith('image/')) {
       prompt =
-        'Кратко, в 1-3 предложениях, опиши по-русски, что изображено на этой картинке или скетче — для использования как текстовый контекст в базе знаний команды. Если это диаграмма, схема или текст на изображении — перескажи суть содержания, а не оформление.';
+        `Кратко, в 1-3 предложениях, опиши, что изображено на этой картинке или скетче — для использования как текстовый контекст в базе знаний команды. Если это диаграмма, схема или текст на изображении — перескажи суть содержания, а не оформление. ${langDirective}`;
     } else if (normalizedMime === 'application/pdf') {
-      prompt = 'Кратко перескажи суть содержимого этого документа для базы знаний команды.';
+      prompt = `Кратко перескажи суть содержимого этого документа для базы знаний команды. ${langDirective}`;
     } else if (
       normalizedMime === 'text/plain' ||
       normalizedMime === 'text/markdown' ||
@@ -7837,7 +8077,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
       const textSample = decodedText ? decodedText.slice(0, 30000) : '';
 
       if (textSample) {
-        const promptText = `Кратко опиши, о чём этот документ: 1–3 предложения на языке документа. Назови главное. Не пересказывай целиком и не цитируй длинные куски.\n\n${textSample}`;
+        const promptText = `Кратко опиши, о чём этот документ: 1–3 предложения. Назови главное. Не пересказывай целиком и не цитируй длинные куски. ${langDirective}\n\n${textSample}`;
         const payload = {
           contents: [
             {
@@ -8062,6 +8302,10 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
           ? attachmentDescriptions.join('\n')
           : 'отсутствуют';
 
+      const mergeLang: ServerLang = await getUserLang(userId);
+      const mergeLangDirective = mergeLang === 'ru' ? 'Пиши по-русски.' : 'Write in English.';
+      const combinedPrefix = mergeLang === 'ru' ? 'Объединённые материалы:' : 'Combined materials:';
+
       const promptText = `Вот содержимое нескольких карточек, которые объединили в одну. Каждая карточка начинается со своего заголовка (Карточек: ${cardCount} — все должны быть отражены в ответе):
 
 ${bodyFormatted}
@@ -8074,11 +8318,11 @@ ${bodyFormatted}
 
 Если есть — опиши её одним текстом, упомянув вклад каждой карточки, убрав дословные повторы.
 
-Если общей темы нет — начни строкой 'Объединённые материалы:' и дай по одному короткому пункту на каждую карточку, в том же порядке. Не связывай их между собой, не описывай как одну сцену, не ищи между ними отношений.
+Если общей темы нет — начни строкой '${combinedPrefix}' и дай по одному короткому пункту на каждую карточку, в том же порядке. Не связывай их между собой, не описывай как одну сцену, не ищи между ними отношений.
 
 Строго запрещено: выдумывать связи и контекст, опускать любую из карточек, описывать материалы как расположенные вместе, если об этом не сказано прямо.
 
-На русском, до 8 предложений.`;
+До 8 предложений. ${mergeLangDirective}`;
 
       const systemInstruction =
         'Ты — помощник базы знаний. Твоя задача — составить точное, ёмкое и правдивое описание для объединённой карточки строго по правилам из запроса пользователя. Обязательно упомяни каждую исходную карточку. Не используй вводных фраз вроде «Вот описание». Пиши сразу результат.';
@@ -8147,16 +8391,18 @@ ${bodyFormatted}
   const generateTableSummaryWithGemini = async (
     title: string,
     snapshot: TableSnapshot,
-    geminiPostFn: Function
+    geminiPostFn: Function,
+    lang: ServerLang = 'en'
   ): Promise<string> => {
     const sheet = snapshot.sheets?.[0];
     const sheetsSummary = (snapshot.sheets || [])
       .map((s) => `Лист "${s.name}": ${s.total_rows} строк, ${s.total_cols} столбцов, столбцы: ${s.columns.join(', ')}`)
       .join('; ');
+    const langDirective = lang === 'ru' ? 'Пиши по-русски.' : 'Write in English.';
     const prompt = `Создай короткое описание (1-2 предложения) для прикреплённой Google Таблицы:
 Название: "${title}"
 Структура: ${sheetsSummary}
-Напиши кратко, о чём таблица, какие основные столбцы и сколько строк. НЕ пересказывай конкретные данные из строк.`;
+Напиши кратко, о чём таблица, какие основные столбцы и сколько строк. НЕ пересказывай конкретные данные из строк. ${langDirective}`;
 
     try {
       const res = await geminiPostFn(
@@ -8172,7 +8418,10 @@ ${bodyFormatted}
       console.warn('Gemini Table Summary failed:', err);
     }
 
-    return `Google Таблица «${title}»${sheet ? ` (${sheet.total_rows} строк × ${sheet.total_cols} столбцов)` : ''}.`;
+    const dims = sheet
+      ? st(lang, 'table.summary_dims', { rows: sheet.total_rows, cols: sheet.total_cols })
+      : '';
+    return st(lang, 'table.summary_fallback', { title, dims });
   };
 
   // API Endpoint: POST /api/tables/google
@@ -8198,11 +8447,12 @@ ${bodyFormatted}
         return res.status(401).json({ error: 'Unauthorized: invalid token' });
       }
 
+      const reqLang = await getUserLang(user.id);
       const { url, card_id, room_id, pos_x, pos_y, sticker_id, mode } = req.body || {};
 
       const validation = validateAndParseGoogleSheetsUrl(url);
       if (!validation.valid) {
-        return res.status(400).json({ error: validation.errorMessage || 'Это не ссылка на Google Таблицу' });
+        return res.status(400).json({ error: validation.errorMessage ? st(reqLang, validation.errorMessage) : st(reqLang, 'error.not_google_sheets_url') });
       }
 
       let targetRoomId: string | null = null;
@@ -8215,7 +8465,7 @@ ${bodyFormatted}
           .maybeSingle();
 
         if (cardErr || !targetCard) {
-          return res.status(404).json({ error: 'Карточка не найдена' });
+          return res.status(404).json({ error: st(reqLang, 'error.card_not_found') });
         }
         targetRoomId = targetCard.room_id;
       } else if (room_id) {
@@ -8231,12 +8481,12 @@ ${bodyFormatted}
       });
 
       if (permErr || canEdit === false) {
-        return res.status(403).json({ error: 'У вас нет прав на редактирование этой комнаты' });
+        return res.status(403).json({ error: st(reqLang, 'error.forbidden_room_edit') });
       }
 
       // Fetch title and CSV snapshot from Google Sheets
       const sheetData = await fetchGoogleSheetData(validation);
-      const title = sheetData.title || 'Google Таблица';
+      const title = sheetData.title || st(reqLang, 'table.default_title');
       const snapshot = sheetData.snapshot;
       const not_public = sheetData.not_public;
 
@@ -8327,9 +8577,9 @@ ${bodyFormatted}
       // Generate description
       let description = '';
       if (not_public || !snapshot) {
-        description = `Google Таблица «${title}». Данные недоступны: откройте доступ по ссылке`;
+        description = st(reqLang, 'table.not_public_desc', { title });
       } else {
-        description = await generateTableSummaryWithGemini(title, snapshot, geminiPost);
+        description = await generateTableSummaryWithGemini(title, snapshot, geminiPost, reqLang);
       }
 
       if (attachment_id) {
@@ -8378,6 +8628,7 @@ ${bodyFormatted}
         return res.status(401).json({ error: 'Unauthorized: invalid token' });
       }
 
+      const reqLang = await getUserLang(user.id);
       const { attachment_id } = req.body || {};
       if (!attachment_id) {
         return res.status(400).json({ error: 'attachment_id is required' });
@@ -8391,7 +8642,7 @@ ${bodyFormatted}
         .maybeSingle();
 
       if (attErr || !att) {
-        return res.status(404).json({ error: 'Вложение не найдено' });
+        return res.status(404).json({ error: st(reqLang, 'error.attachment_not_found') });
       }
 
       const { data: cardRow } = await supabase
@@ -8406,25 +8657,25 @@ ${bodyFormatted}
           uid: user.id,
         });
         if (!hasAccess) {
-          return res.status(403).json({ error: 'Нет доступа к этой комнате' });
+          return res.status(403).json({ error: st(reqLang, 'error.forbidden_room') });
         }
       }
 
       const validation = validateAndParseGoogleSheetsUrl(att.url);
       if (!validation.valid) {
-        return res.status(400).json({ error: 'Вложение не содержит действительную ссылку на Google Таблицу' });
+        return res.status(400).json({ error: st(reqLang, 'error.attachment_not_google_sheet') });
       }
 
       const sheetData = await fetchGoogleSheetData(validation);
-      const title = sheetData.title || 'Google Таблица';
+      const title = sheetData.title || st(reqLang, 'table.default_title');
       const snapshot = sheetData.snapshot;
       const not_public = sheetData.not_public;
 
       let description = att.description || '';
       if (not_public || !snapshot) {
-        description = `Google Таблица «${title}». Данные недоступны: откройте доступ по ссылке`;
+        description = st(reqLang, 'table.not_public_desc', { title });
       } else {
-        description = await generateTableSummaryWithGemini(title, snapshot, geminiPost);
+        description = await generateTableSummaryWithGemini(title, snapshot, geminiPost, reqLang);
       }
 
       const snapshot_at = snapshot ? snapshot.fetched_at : new Date().toISOString();
@@ -8474,6 +8725,7 @@ ${bodyFormatted}
         return res.status(401).json({ error: 'Unauthorized: invalid token' });
       }
 
+      const reqLang = await getUserLang(user.id);
       const { cardId, roomId } = req.body || {};
       if (!cardId) {
         return res.status(400).json({ error: 'cardId is required' });
@@ -8488,7 +8740,7 @@ ${bodyFormatted}
         .maybeSingle();
 
       if (cardErr || !targetCard) {
-        return res.status(404).json({ error: 'Карточка не найдена' });
+        return res.status(404).json({ error: st(reqLang, 'error.card_not_found') });
       }
 
       const targetRoomId = roomId || targetCard.room_id;
@@ -8498,7 +8750,7 @@ ${bodyFormatted}
           uid: user.id,
         });
         if (!hasAccess) {
-          return res.status(403).json({ error: 'Нет доступа к этой комнате' });
+          return res.status(403).json({ error: st(reqLang, 'error.forbidden_room') });
         }
       }
 
@@ -8522,7 +8774,8 @@ ${bodyFormatted}
       })();
     } catch (err: any) {
       console.error('/api/cards/summarize-merge handler error:', err);
-      return res.status(500).json({ error: err.message || 'Ошибка обработки объединения' });
+      const errLang = await getUserLang(req.body?.userId);
+      return res.status(500).json({ error: err.message || st(errLang, 'error.merge_processing_failed') });
     }
   });
 
@@ -8995,6 +9248,8 @@ ${bodyFormatted}
         return res.status(400).json({ error: 'attachmentId is required' });
       }
 
+      const reqAuthHeader = req.headers.authorization;
+
       // Respond immediately to the client
       res.json({ success: true, message: 'Processing started', attachmentId });
 
@@ -9021,6 +9276,15 @@ ${bodyFormatted}
           }
 
           let uploadUserId = clientUserId || null;
+          if (!uploadUserId && reqAuthHeader && typeof reqAuthHeader === 'string' && reqAuthHeader.startsWith('Bearer ')) {
+            const token = reqAuthHeader.slice(7).trim();
+            if (token) {
+              try {
+                const { data: { user: tokenUser } } = await adminSb.auth.getUser(token);
+                if (tokenUser?.id) uploadUserId = tokenUser.id;
+              } catch {}
+            }
+          }
           if (!uploadUserId && cardId) {
             const { data: cRow } = await adminSb.from('cards').select('created_by').eq('id', cardId).maybeSingle();
             uploadUserId = cRow?.created_by || null;
@@ -9129,6 +9393,271 @@ ${bodyFormatted}
     }
   });
 
+  // API Endpoint: POST /api/translate
+  app.post('/api/translate', async (req, res) => {
+    let reqLang: ServerLang = 'en';
+    try {
+      const authHeader = req.headers.authorization;
+      if (!authHeader || typeof authHeader !== 'string' || !authHeader.startsWith('Bearer ')) {
+        return res.status(401).json({ error: st('en', 'error.unauthorized_missing_token') });
+      }
+
+      const token = authHeader.slice(7).trim();
+      if (!token) {
+        return res.status(401).json({ error: st('en', 'error.unauthorized_empty_token') });
+      }
+
+      const supabase = getSupabaseAdmin();
+      const {
+        data: { user },
+        error: authError,
+      } = await supabase.auth.getUser(token);
+
+      if (authError || !user || !user.id) {
+        return res.status(401).json({ error: st('en', 'error.unauthorized_invalid_token') });
+      }
+
+      reqLang = await getUserLang(user.id);
+
+      const { kind, id, target } = req.body || {};
+      const validKinds = ['card_body', 'attachment', 'message', 'message_transcript', 'memory'] as const;
+      if (
+        typeof kind !== 'string' ||
+        !validKinds.includes(kind as any) ||
+        typeof id !== 'string' ||
+        !id.trim() ||
+        (target !== 'en' && target !== 'ru')
+      ) {
+        return res.status(400).json({ error: st(reqLang, 'error.translate_invalid_params') });
+      }
+
+      const cleanId = id.trim();
+      const targetLang: ServerLang = target;
+
+      const hasAnyRoomAccess = async (roomIds: Array<string | null | undefined>): Promise<boolean> => {
+        const uniqueRoomIds = Array.from(new Set(roomIds.filter((r): r is string => Boolean(r))));
+        for (const rId of uniqueRoomIds) {
+          const { data: ok } = await supabase.rpc('user_has_room_access', {
+            target_room_id: rId,
+            uid: user.id,
+          });
+          if (ok) return true;
+        }
+        return false;
+      };
+
+      let tableName: 'cards' | 'attachments' | 'agent_messages' | 'memory_chunks' = 'cards';
+      let transCol: 'body_translations' | 'description_translations' | 'translations' | 'summary_translations' =
+        'body_translations';
+      let transKey: string = targetLang;
+      let sourceText = '';
+      let existingTranslations: Record<string, string> = {};
+      let roomIdForLog: string | null = null;
+
+      if (kind === 'card_body') {
+        tableName = 'cards';
+        transCol = 'body_translations';
+        transKey = targetLang;
+
+        const { data: card, error: cardErr } = await supabase
+          .from('cards')
+          .select('id, room_id, child_room_id, body, body_translations, deleted_at')
+          .eq('id', cleanId)
+          .maybeSingle();
+
+        if (cardErr || !card || card.deleted_at) {
+          return res.status(404).json({ error: st(reqLang, 'error.card_not_found') });
+        }
+
+        const allowed = await hasAnyRoomAccess([card.room_id, card.child_room_id]);
+        if (!allowed) {
+          return res.status(403).json({ error: st(reqLang, 'error.forbidden_room') });
+        }
+
+        roomIdForLog = card.room_id || card.child_room_id || null;
+        sourceText = card.body || '';
+        existingTranslations =
+          card.body_translations && typeof card.body_translations === 'object' ? card.body_translations : {};
+      } else if (kind === 'attachment') {
+        tableName = 'attachments';
+        transCol = 'description_translations';
+        transKey = targetLang;
+
+        const { data: att, error: attErr } = await supabase
+          .from('attachments')
+          .select('id, card_id, description, description_translations, deleted_at')
+          .eq('id', cleanId)
+          .maybeSingle();
+
+        if (attErr || !att || att.deleted_at) {
+          return res.status(404).json({ error: st(reqLang, 'error.attachment_not_found') });
+        }
+
+        const { data: card, error: cardErr } = await supabase
+          .from('cards')
+          .select('id, room_id, child_room_id, deleted_at')
+          .eq('id', att.card_id)
+          .maybeSingle();
+
+        if (cardErr || !card || card.deleted_at) {
+          return res.status(404).json({ error: st(reqLang, 'error.card_not_found') });
+        }
+
+        const allowed = await hasAnyRoomAccess([card.room_id, card.child_room_id]);
+        if (!allowed) {
+          return res.status(403).json({ error: st(reqLang, 'error.forbidden_room') });
+        }
+
+        roomIdForLog = card.room_id || card.child_room_id || null;
+        sourceText = att.description || '';
+        existingTranslations =
+          att.description_translations && typeof att.description_translations === 'object'
+            ? att.description_translations
+            : {};
+      } else if (kind === 'message' || kind === 'message_transcript') {
+        tableName = 'agent_messages';
+        transCol = 'translations';
+        transKey = kind === 'message_transcript' ? `transcript_${targetLang}` : targetLang;
+
+        const { data: msg, error: msgErr } = await supabase
+          .from('agent_messages')
+          .select('id, room_id, content, attachment_description, translations')
+          .eq('id', cleanId)
+          .maybeSingle();
+
+        if (msgErr || !msg) {
+          return res.status(404).json({ error: st(reqLang, 'error.translate_not_found') });
+        }
+
+        const allowed = await hasAnyRoomAccess([msg.room_id]);
+        if (!allowed) {
+          return res.status(403).json({ error: st(reqLang, 'error.forbidden_room') });
+        }
+
+        roomIdForLog = msg.room_id || null;
+        sourceText = kind === 'message_transcript' ? msg.attachment_description || '' : msg.content || '';
+        existingTranslations =
+          msg.translations && typeof msg.translations === 'object' ? msg.translations : {};
+      } else if (kind === 'memory') {
+        tableName = 'memory_chunks';
+        transCol = 'summary_translations';
+        transKey = targetLang;
+
+        const { data: chunk, error: chunkErr } = await supabase
+          .from('memory_chunks')
+          .select('id, room_id, summary, summary_translations')
+          .eq('id', cleanId)
+          .maybeSingle();
+
+        if (chunkErr || !chunk) {
+          return res.status(404).json({ error: st(reqLang, 'error.translate_not_found') });
+        }
+
+        const allowed = await hasAnyRoomAccess([chunk.room_id]);
+        if (!allowed) {
+          return res.status(403).json({ error: st(reqLang, 'error.forbidden_room') });
+        }
+
+        roomIdForLog = chunk.room_id || null;
+        sourceText = chunk.summary || '';
+        existingTranslations =
+          chunk.summary_translations && typeof chunk.summary_translations === 'object'
+            ? chunk.summary_translations
+            : {};
+      }
+
+      const cachedValue = existingTranslations[transKey];
+      if (typeof cachedValue === 'string' && cachedValue.trim().length > 0) {
+        return res.json({ text: cachedValue, cached: true });
+      }
+
+      if (!sourceText || !String(sourceText).trim()) {
+        return res.json({ text: '', cached: true });
+      }
+
+      const targetLangName = targetLang === 'ru' ? 'Russian' : 'English';
+      const translateSystemPrompt = `Translate the text into ${targetLangName}. Keep markdown, line breaks, names, numbers, links and code unchanged. Output only the translation.`;
+      const model = 'gemini-3.5-flash-lite';
+      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+
+      const geminiData = await geminiPost(
+        endpoint,
+        {
+          systemInstruction: {
+            parts: [{ text: translateSystemPrompt }],
+          },
+          contents: [
+            {
+              role: 'user',
+              parts: [{ text: String(sourceText) }],
+            },
+          ],
+          generationConfig: {
+            temperature: 0.2,
+          },
+        },
+        'translate'
+      );
+
+      logAiUsage({
+        userId: user.id,
+        roomId: roomIdForLog,
+        actionType: 'translate',
+        model,
+        usageMetadata: geminiData?.usageMetadata,
+      });
+
+      const translatedText = (geminiData?.candidates?.[0]?.content?.parts || [])
+        .map((p: any) => (typeof p.text === 'string' ? p.text : ''))
+        .join('')
+        .trim();
+
+      if (!translatedText) {
+        return res.status(502).json({ error: st(reqLang, 'error.failed_to_get_reply') });
+      }
+
+      // Re-read latest translations column to avoid overwriting concurrent translations without touching updated_at
+      const { data: freshRow } = await supabase
+        .from(tableName)
+        .select(transCol)
+        .eq('id', cleanId)
+        .maybeSingle();
+
+      const freshTranslations =
+        freshRow && (freshRow as any)[transCol] && typeof (freshRow as any)[transCol] === 'object'
+          ? (freshRow as any)[transCol]
+          : existingTranslations;
+
+      const updatedTranslations = {
+        ...freshTranslations,
+        [transKey]: translatedText,
+      };
+
+      const { error: saveErr } = await supabase
+        .from(tableName)
+        .update({ [transCol]: updatedTranslations })
+        .eq('id', cleanId);
+
+      if (saveErr) {
+        console.warn(`Failed to save translation (${tableName}.${transCol}) for ${cleanId}:`, saveErr.message);
+      }
+
+      return res.json({ text: translatedText, cached: false });
+    } catch (err: any) {
+      console.error('API /api/translate error:', err);
+      const isRateLimit =
+        err instanceof GeminiRateLimitError ||
+        err?.status === 429 ||
+        err?.message?.includes('429') ||
+        /RESOURCE_EXHAUSTED/i.test(err?.message || '');
+
+      if (isRateLimit) {
+        return res.status(429).json({ error: st(reqLang, 'error.rate_limit_exceeded') });
+      }
+      return res.status(500).json({ error: st(reqLang, 'error.translate_failed') });
+    }
+  });
+
   // API Endpoint: /api/storage/delete
   app.post('/api/storage/delete', async (req, res) => {
     try {
@@ -9208,6 +9737,8 @@ ${bodyFormatted}
         return res.status(401).json({ error: 'Unauthorized: invalid token' });
       }
 
+      const reqLang = await getUserLang(user.id);
+
       // 2. Authorize: check profile role === 'owner' AND email === 'ivemaker@gmail.com'
       const { data: profile, error: profileErr } = await supabaseAdmin
         .from('profiles')
@@ -9217,7 +9748,7 @@ ${bodyFormatted}
 
       if (profileErr) {
         console.error('Error fetching admin profile:', profileErr);
-        return res.status(500).json({ error: 'Failed to verify admin profile' });
+        return res.status(500).json({ error: st(reqLang, 'error.admin_verify_failed') });
       }
 
       const userEmail = (profile?.email || user.email || '').toLowerCase().trim();
@@ -9225,7 +9756,7 @@ ${bodyFormatted}
 
       if (userRole !== 'owner' || userEmail !== 'ivemaker@gmail.com') {
         return res.status(403).json({
-          error: 'Доступ запрещён: требуется роль владельца (ivemaker@gmail.com)',
+          error: st(reqLang, 'error.admin_only'),
         });
       }
 
@@ -9238,7 +9769,7 @@ ${bodyFormatted}
 
       if (findErr) {
         console.error('Error finding cards without embedding:', findErr);
-        return res.status(500).json({ error: 'Ошибка поиска карточек без эмбеддингов: ' + findErr.message });
+        return res.status(500).json({ error: st(reqLang, 'error.admin_reindex_find_failed', { message: findErr.message }) });
       }
 
       const cardsToProcess = missingCards || [];
@@ -9291,7 +9822,8 @@ ${bodyFormatted}
       });
     } catch (err: any) {
       console.error('Admin reindex error:', err);
-      return res.status(500).json({ error: err.message || 'Ошибка выполнения переиндексации' });
+      const errLang = await getUserLang((req as any).user?.id);
+      return res.status(500).json({ error: err.message || st(errLang, 'error.admin_reindex_failed') });
     }
   });
 
@@ -9319,6 +9851,8 @@ ${bodyFormatted}
         return res.status(401).json({ error: 'Unauthorized: invalid token' });
       }
 
+      const reqLang = await getUserLang(user.id);
+
       // 2. Authorize: check profile role === 'owner' AND email === 'ivemaker@gmail.com'
       const { data: profile, error: profileErr } = await supabaseAdmin
         .from('profiles')
@@ -9328,7 +9862,7 @@ ${bodyFormatted}
 
       if (profileErr) {
         console.error('Error fetching admin profile:', profileErr);
-        return res.status(500).json({ error: 'Failed to verify admin profile' });
+        return res.status(500).json({ error: st(reqLang, 'error.admin_verify_failed') });
       }
 
       const userEmail = (profile?.email || user.email || '').toLowerCase().trim();
@@ -9336,7 +9870,7 @@ ${bodyFormatted}
 
       if (userRole !== 'owner' || userEmail !== 'ivemaker@gmail.com') {
         return res.status(403).json({
-          error: 'Доступ запрещён: требуется роль владельца (ivemaker@gmail.com)',
+          error: st(reqLang, 'error.admin_only'),
         });
       }
 
@@ -9344,7 +9878,7 @@ ${bodyFormatted}
       const { confirm, keepUsageLog } = req.body || {};
       if (confirm !== 'RESET') {
         return res.status(400).json({
-          error: 'Для подтверждения сброса необходимо передать { confirm: "RESET" }',
+          error: st(reqLang, 'error.admin_reset_confirm_required'),
         });
       }
 
@@ -9404,7 +9938,7 @@ ${bodyFormatted}
 
       if (resetErr) {
         console.error('admin_reset_all_data RPC error:', resetErr);
-        return res.status(500).json({ error: resetErr.message || 'Ошибка сброса данных в базе' });
+        return res.status(500).json({ error: resetErr.message || st(reqLang, 'error.admin_reset_db_failed') });
       }
 
       // 6. Step 3: Delete other auth users except requesting user
@@ -9463,7 +9997,8 @@ ${bodyFormatted}
       });
     } catch (err: any) {
       console.error('Admin reset server error:', err);
-      return res.status(500).json({ error: err.message || 'Ошибка выполнения сброса' });
+      const errLang = await getUserLang((req as any).user?.id);
+      return res.status(500).json({ error: err.message || st(errLang, 'error.admin_reset_failed') });
     }
   });
 

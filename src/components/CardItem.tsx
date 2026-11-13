@@ -139,6 +139,7 @@ import { DateTimePickerPopover } from './DateTimePickerPopover';
 import { CardPopover } from './CardPopover';
 import { RescheduleModal, RescheduleMode } from './RescheduleModal';
 import { ChecklistItemRow } from './ChecklistItemRow';
+import { TranslatableText } from './TranslatableText';
 import {
   formatCardDateRange,
   computeEffectiveDue,
@@ -2608,7 +2609,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
     try {
       const { data, error } = await supabase
         .from('attachments')
-        .select('id, card_id, url, storage_path, content_type, description, table_snapshot, snapshot_at, is_processing, created_at')
+        .select('id, card_id, url, storage_path, content_type, description, description_translations, table_snapshot, snapshot_at, is_processing, created_at')
         .eq('card_id', card.id)
         .is('deleted_at', null)
         .order('created_at', { ascending: true });
@@ -2644,6 +2645,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
             storagePath: row.storage_path,
             type: row.content_type || 'application/octet-stream',
             description: row.description || null,
+            description_translations: row.description_translations || null,
             table_snapshot: row.table_snapshot || null,
             snapshot_at: row.snapshot_at || null,
             is_processing: Boolean(row.is_processing),
@@ -4087,8 +4089,17 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                 </div>
               ) : processingFailed && !body ? (
                 <span className="text-neutral-400 italic select-none">{t("card.couldNotParseFile")}</span>
+              ) : body ? (
+                <TranslatableText
+                  kind="card_body"
+                  id={isOfflineDemo ? null : ((card as { source_card_id?: string | null }).source_card_id || card.id)}
+                  text={body}
+                  translations={card.body_translations}
+                  stopPropagation={true}
+                  renderText={(displayText) => parseCardContent(displayText).cleanBody}
+                />
               ) : (
-                body || <span className="text-neutral-300 select-none">{t("card.noDescription")}</span>
+                <span className="text-neutral-300 select-none">{t("card.noDescription")}</span>
               )}
             </div>
           ) : !isBodyFocused ? (
@@ -4148,8 +4159,17 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                 </div>
               ) : processingFailed && !body ? (
                 <span className="text-neutral-400 italic select-none">{t("card.couldNotParseFile")}</span>
+              ) : body ? (
+                <TranslatableText
+                  kind="card_body"
+                  id={isOfflineDemo ? null : ((card as { source_card_id?: string | null }).source_card_id || card.id)}
+                  text={body}
+                  translations={card.body_translations}
+                  stopPropagation={true}
+                  renderText={(displayText) => parseCardContent(displayText).cleanBody}
+                />
               ) : (
-                body || <span className="text-neutral-300 select-none">{t("card.descriptionPlaceholder")}</span>
+                <span className="text-neutral-300 select-none">{t("card.descriptionPlaceholder")}</span>
               )}
             </div>
           ) : (

@@ -6,6 +6,7 @@ import { CardAttachment } from '../types';
 import { isImageAttachment, isVideoAttachment, isAudioAttachment } from '../utils/cardMetadata';
 import { getSupabase } from '../lib/supabase';
 import { formatRelativeTime } from '../lib/dateUtils';
+import { TranslatableText } from './TranslatableText';
 
 interface MediaPreviewModalProps {
   isOpen: boolean;
@@ -90,6 +91,7 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
           table_snapshot: data.table_snapshot,
           snapshot_at: data.snapshot_at,
           description: data.description,
+          description_translations: data.description_translations ?? null,
         };
         setActiveAtt(updated);
         onRefreshTable?.(updated);
@@ -351,7 +353,14 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
             {activeAtt.description && (
               <div className="w-full text-xs text-neutral-300 my-3 px-3 py-2.5 text-left bg-neutral-800/80 rounded-lg border border-neutral-700/60 leading-relaxed">
                 <span className="text-amber-400 font-medium block mb-1">{t('mediaPreview.aiTranscription')}</span>
-                {activeAtt.description}
+                <TranslatableText
+                  kind="attachment"
+                  id={activeAtt.id}
+                  text={activeAtt.description}
+                  translations={activeAtt.description_translations}
+                  theme="dark"
+                  className="whitespace-pre-wrap select-text"
+                />
               </div>
             )}
             <audio
@@ -368,7 +377,13 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
             {activeAtt.description ? (
               <div className="w-full text-xs text-neutral-300 my-3 px-3.5 py-3 text-left bg-neutral-850 rounded-lg border border-neutral-750 leading-relaxed font-sans whitespace-pre-wrap max-h-64 overflow-y-auto select-text">
                 <span className="text-neutral-400 font-medium block mb-1 text-[11px] uppercase tracking-wider">{t('mediaPreview.content')}</span>
-                {activeAtt.description}
+                <TranslatableText
+                  kind="attachment"
+                  id={activeAtt.id}
+                  text={activeAtt.description}
+                  translations={activeAtt.description_translations}
+                  theme="dark"
+                />
               </div>
             ) : (
               <p className="text-xs text-neutral-400 mb-4">

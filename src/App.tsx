@@ -12,6 +12,7 @@ import { MemoryMapView } from './components/MemoryMapView';
 import { AdminDashboardView } from './components/AdminDashboardView';
 import type { Session } from '@supabase/supabase-js';
 import { initUserLanguageAfterLogin } from './i18n';
+import { GlobalToast } from './components/GlobalToast';
 
 export default function App() {
   const [session, setSession] = useState<Session | null>(null);
@@ -72,79 +73,88 @@ export default function App() {
     setInitialFocusTarget(null);
   };
 
-  if (loading) {
-    return (
-      <div className="min-h-screen w-full bg-[#fbfbf9] flex items-center justify-center">
-        <div className="flex items-center gap-2 text-neutral-400 text-xs font-light">
-          <div className="w-1.5 h-1.5 rounded-full bg-neutral-400 animate-pulse" />
-          <span>SimpleTeam</span>
+  const renderMainView = () => {
+    if (loading) {
+      return (
+        <div className="min-h-screen w-full bg-[#fbfbf9] flex items-center justify-center">
+          <div className="flex items-center gap-2 text-neutral-400 text-xs font-light">
+            <div className="w-1.5 h-1.5 rounded-full bg-neutral-400 animate-pulse" />
+            <span>SimpleTeam</span>
+          </div>
         </div>
-      </div>
-    );
-  }
+      );
+    }
 
-  // Admin Dashboard view: Canvas is completely unmounted
-  if (showAdminScreen && session?.user) {
-    return (
-      <AdminDashboardView
-        userEmail={session.user.email}
-        userId={session.user.id}
-        sessionToken={session.access_token}
-        onClose={() => setShowAdminScreen(false)}
-      />
-    );
-  }
-
-  // Memory Map view: Canvas is completely unmounted
-  if (memoryMapRoom) {
-    return (
-      <MemoryMapView
-        initialRoomId={memoryMapRoom.roomId}
-        initialRoomTitle={memoryMapRoom.roomTitle}
-        userId={session?.user?.id}
-        isOfflineDemo={offlineDemo}
-        onClose={() => setMemoryMapRoom(null)}
-        onNavigateToCanvasCard={(cardId, roomId) => {
-          setInitialFocusTarget({ cardId, roomId });
-          setMemoryMapRoom(null);
-        }}
-      />
-    );
-  }
-
-  // If user is authenticated with Supabase
-  if (session && session.user) {
-    return (
-      <CanvasErrorBoundary>
-        <Canvas
+    // Admin Dashboard view: Canvas is completely unmounted
+    if (showAdminScreen && session?.user) {
+      return (
+        <AdminDashboardView
           userEmail={session.user.email}
           userId={session.user.id}
-          onSignOut={handleSignOut}
-          onOpenMemoryMap={(roomId, roomTitle) => setMemoryMapRoom({ roomId, roomTitle })}
-          onOpenAdmin={() => setShowAdminScreen(true)}
-          initialFocusTarget={initialFocusTarget}
-          onClearInitialFocusTarget={() => setInitialFocusTarget(null)}
+          sessionToken={session.access_token}
+          onClose={() => setShowAdminScreen(false)}
         />
-      </CanvasErrorBoundary>
-    );
-  }
+      );
+    }
 
-  // If running in local offline demo mode
-  if (offlineDemo) {
-    return (
-      <CanvasErrorBoundary>
-        <Canvas
-          isOfflineDemo={true}
-          userEmail="demo-mode"
-          onSignOut={() => setOfflineDemo(false)}
-          onOpenMemoryMap={(roomId, roomTitle) => setMemoryMapRoom({ roomId, roomTitle })}
-          initialFocusTarget={initialFocusTarget}
-          onClearInitialFocusTarget={() => setInitialFocusTarget(null)}
+    // Memory Map view: Canvas is completely unmounted
+    if (memoryMapRoom) {
+      return (
+        <MemoryMapView
+          initialRoomId={memoryMapRoom.roomId}
+          initialRoomTitle={memoryMapRoom.roomTitle}
+          userId={session?.user?.id}
+          isOfflineDemo={offlineDemo}
+          onClose={() => setMemoryMapRoom(null)}
+          onNavigateToCanvasCard={(cardId, roomId) => {
+            setInitialFocusTarget({ cardId, roomId });
+            setMemoryMapRoom(null);
+          }}
         />
-      </CanvasErrorBoundary>
-    );
-  }
+      );
+    }
 
-  // Otherwise show the login view
-  return <LoginView onEnterOfflineDemo={() => setOfflineDemo(true)} />;
+    // If user is authenticated with Supabase
+    if (session && session.user) {
+      return (
+        <CanvasErrorBoundary>
+          <Canvas
+            userEmail={session.user.email}
+            userId={session.user.id}
+            onSignOut={handleSignOut}
+            onOpenMemoryMap={(roomId, roomTitle) => setMemoryMapRoom({ roomId, roomTitle })}
+            onOpenAdmin={() => setShowAdminScreen(true)}
+            initialFocusTarget={initialFocusTarget}
+            onClearInitialFocusTarget={() => setInitialFocusTarget(null)}
+          />
+        </CanvasErrorBoundary>
+      );
+    }
+
+    // If running in local offline demo mode
+    if (offlineDemo) {
+      return (
+        <CanvasErrorBoundary>
+          <Canvas
+            isOfflineDemo={true}
+            userEmail="demo-mode"
+            onSignOut={() => setOfflineDemo(false)}
+            onOpenMemoryMap={(roomId, roomTitle) => setMemoryMapRoom({ roomId, roomTitle })}
+            initialFocusTarget={initialFocusTarget}
+            onClearInitialFocusTarget={() => setInitialFocusTarget(null)}
+          />
+        </CanvasErrorBoundary>
+      );
+    }
+
+    // Otherwise show the login view
+    return <LoginView onEnterOfflineDemo={() => setOfflineDemo(true)} />;
+  };
+
+  return (
+    <>
+      {renderMainView()}
+      <GlobalToast />
+    </>
+  );
 }

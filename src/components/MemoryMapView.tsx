@@ -6,6 +6,7 @@ import { displayRootTitle } from '../utils/displayRootTitle';
 import { Card, MemoryChunk, AgentMessage, TaskStatus } from '../types';
 import { getSupabase } from '../lib/supabase';
 import { formatMskDate } from '../lib/dateUtils';
+import { TranslatableText } from './TranslatableText';
 import {
   ArrowLeft,
   ChevronRight,
@@ -34,6 +35,7 @@ export interface MemoryMapCard {
   room_id: string;
   title: string;
   body?: string;
+  body_translations?: Record<string, string> | null;
   type?: 'note' | 'task';
   status?: TaskStatus | null;
   assignee_id?: string | null;
@@ -1144,8 +1146,23 @@ export const MemoryMapView: React.FC<MemoryMapViewProps> = ({
                   {selectedCard.body && (
                     <div className="pt-2 border-t border-neutral-100">
                       <div className="text-neutral-700 leading-relaxed whitespace-pre-wrap break-words bg-neutral-50/70 p-3 rounded-lg border border-neutral-200/60 max-h-60 overflow-y-auto">
-                        {selectedCard.body.replace(/<!--card_meta:[\s\S]*?-->/g, '').trim() ||
-                          '—'}
+                        {(() => {
+                          const cleanCardBody = selectedCard.body
+                            .replace(/<!--card_meta:[\s\S]*?-->/g, '')
+                            .trim();
+                          if (!cleanCardBody) return '—';
+                          return (
+                            <TranslatableText
+                              kind="card_body"
+                              id={isOfflineDemo ? null : selectedCard.id}
+                              text={cleanCardBody}
+                              translations={selectedCard.body_translations}
+                              renderText={(displayText) =>
+                                displayText.replace(/<!--card_meta:[\s\S]*?-->/g, '').trim() || '—'
+                              }
+                            />
+                          );
+                        })()}
                       </div>
                     </div>
                   )}
@@ -1283,7 +1300,7 @@ const MemoryChunkDrawerContent: React.FC<MemoryChunkDrawerContentProps> = ({
         if (chunk.level === 1) {
           const { data, error: msgErr } = await supabase
             .from('agent_messages')
-            .select('id, room_id, role, content, created_at')
+            .select('id, room_id, role, content, translations, created_at')
             .in('id', childIds)
             .order('created_at', { ascending: true });
 
@@ -1333,7 +1350,16 @@ const MemoryChunkDrawerContent: React.FC<MemoryChunkDrawerContentProps> = ({
 
       {/* Summary Text */}
       <div className="p-3 bg-neutral-50 rounded-lg border border-neutral-200/70 text-neutral-800 leading-relaxed">
-        {chunk.summary || '—'}
+        {(chunk.summary || '').trim() ? (
+          <TranslatableText
+            kind="memory"
+            id={isOfflineDemo ? null : chunk.id}
+            text={chunk.summary.trim()}
+            translations={chunk.summary_translations}
+          />
+        ) : (
+          '—'
+        )}
       </div>
 
       {/* Expand / Collapse Button */}
@@ -1387,9 +1413,13 @@ const MemoryChunkDrawerContent: React.FC<MemoryChunkDrawerContentProps> = ({
                     <div className="font-semibold text-neutral-600 text-[10px]">
                       {msg.role === 'user' ? t('memoryMap.roleUser') : t('memoryMap.roleAgent')}
                     </div>
-                    <p className="text-neutral-800 leading-relaxed whitespace-pre-wrap">
-                      {msg.content}
-                    </p>
+                    <TranslatableText
+                      kind="message"
+                      id={isOfflineDemo ? null : msg.id}
+                      text={msg.content}
+                      translations={msg.translations}
+                      className="text-neutral-800 leading-relaxed whitespace-pre-wrap"
+                    />
                   </div>
                 ))
               )}

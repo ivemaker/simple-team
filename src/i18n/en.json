@@ -1087,5 +1087,11 @@
     "confirmResetText": "All rooms, cards, Storage files and other users will be permanently deleted. The system will be restored to a clean initial state for account {{email}}.",
     "resetting": "Resetting…",
     "confirmDeleteAll": "Yes, delete everything"
+  },
+  "translate": {
+    "button": "Translate",
+    "showOriginal": "Show original",
+    "loading": "Translating…",
+    "error": "Failed to translate"
   }
 }

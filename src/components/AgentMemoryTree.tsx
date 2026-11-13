@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { MemoryChunk, AgentMessage } from '../types';
 import { getSupabase } from '../lib/supabase';
 import { ChevronRight, ChevronDown, Loader2, RefreshCw, Layers, MessageSquare } from 'lucide-react';
+import { TranslatableText } from './TranslatableText';
 
 interface AgentMemoryTreeProps {
   currentRoomId: string | null;
@@ -61,7 +62,7 @@ const ChunkNode: React.FC<ChunkNodeProps> = ({ chunk, label, isOfflineDemo }) =>
           // Level 1: fetch agent_messages where id in child_ids, order by created_at asc
           const { data, error } = await supabase
             .from('agent_messages')
-            .select('id, room_id, role, content, created_at')
+            .select('id, room_id, role, content, translations, created_at')
             .in('id', childIds)
             .order('created_at', { ascending: true });
 
@@ -75,7 +76,7 @@ const ChunkNode: React.FC<ChunkNodeProps> = ({ chunk, label, isOfflineDemo }) =>
           // Level > 1: fetch memory_chunks where id in child_ids, order by covers_until asc
           const { data, error } = await supabase
             .from('memory_chunks')
-            .select('id, room_id, level, summary, child_ids, covers_from, covers_until, is_top, created_at')
+            .select('id, room_id, level, summary, summary_translations, child_ids, covers_from, covers_until, is_top, created_at')
             .in('id', childIds)
             .order('covers_until', { ascending: true });
 
@@ -101,7 +102,7 @@ const ChunkNode: React.FC<ChunkNodeProps> = ({ chunk, label, isOfflineDemo }) =>
       <button
         type="button"
         onClick={handleToggle}
-        className="w-full text-left p-3 flex items-start gap-2 hover:bg-neutral-50/80 transition-colors cursor-pointer select-none group"
+        className="w-full text-left p-3 pb-1.5 flex items-start gap-2 hover:bg-neutral-50/80 transition-colors cursor-pointer select-none group"
       >
         <span className="mt-0.5 text-neutral-400 group-hover:text-neutral-700 transition-colors shrink-0">
           {isExpanded ? (
@@ -112,7 +113,7 @@ const ChunkNode: React.FC<ChunkNodeProps> = ({ chunk, label, isOfflineDemo }) =>
         </span>
 
         <div className="flex-1 min-w-0">
-          <div className="flex items-center gap-1.5 mb-1.5 flex-wrap">
+          <div className="flex items-center gap-1.5 flex-wrap">
             <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-bold bg-neutral-900 text-white tracking-wide">
               {label}
             </span>
@@ -128,12 +129,21 @@ const ChunkNode: React.FC<ChunkNodeProps> = ({ chunk, label, isOfflineDemo }) =>
               </span>
             )}
           </div>
-
-          <p className="text-xs text-neutral-700 leading-relaxed break-words font-normal">
-            {(chunk.summary || '').trim() || '—'}
-          </p>
         </div>
       </button>
+
+      <div className="px-3 pb-3 pl-9 text-xs text-neutral-700 leading-relaxed break-words font-normal select-text">
+        {(chunk.summary || '').trim() ? (
+          <TranslatableText
+            kind="memory"
+            id={isOfflineDemo ? null : chunk.id}
+            text={chunk.summary.trim()}
+            translations={chunk.summary_translations}
+          />
+        ) : (
+          '—'
+        )}
+      </div>
 
       {/* Expanded Content Area */}
       {isExpanded && (
@@ -187,9 +197,13 @@ const ChunkNode: React.FC<ChunkNodeProps> = ({ chunk, label, isOfflineDemo }) =>
                           </span>
                         )}
                       </div>
-                      <p className="text-neutral-700 whitespace-pre-wrap select-text">
-                        {msg.content}
-                      </p>
+                      <TranslatableText
+                        kind="message"
+                        id={isOfflineDemo ? null : msg.id}
+                        text={msg.content}
+                        translations={msg.translations}
+                        className="text-neutral-700 whitespace-pre-wrap select-text"
+                      />
                     </div>
                   );
                 })

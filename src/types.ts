@@ -57,6 +57,7 @@ export interface CardAttachment {
   type: string;
   size?: number;
   description?: string | null;
+  description_translations?: Record<string, string> | null;
   table_snapshot?: TableSnapshot | null;
   snapshot_at?: string | null;
   is_processing?: boolean;
@@ -140,6 +141,7 @@ export interface Card {
   child_room_id?: string | null;
   title: string;
   body: string;
+  body_translations?: Record<string, string> | null;
   pos_x: number;
   pos_y: number;
   width: number;
@@ -196,6 +198,7 @@ export interface AgentMessage {
   attachment_url?: string | null;
   attachment_content_type?: string | null;
   attachment_description?: string | null;
+  translations?: Record<string, string> | null;
   usedCardIds?: string[];
   usedMemoryChunkLabels?: string[];
   usedCardsInfo?: Array<{ id: string; title: string; roomId: string }>;
@@ -207,6 +210,7 @@ export interface MemoryChunk {
   room_id: string;
   level: number;
   summary: string;
+  summary_translations?: Record<string, string> | null;
   child_ids: string[];
   covers_from?: string | null;
   covers_until?: string | null;

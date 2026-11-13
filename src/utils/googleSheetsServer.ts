@@ -22,7 +22,7 @@ export interface GoogleSheetsFetchResult {
  */
 export function validateAndParseGoogleSheetsUrl(rawUrl: string): GoogleSheetsValidationResult {
   if (!rawUrl || typeof rawUrl !== 'string') {
-    return { valid: false, errorMessage: 'Это не ссылка на Google Таблицу' };
+    return { valid: false, errorMessage: 'error.not_google_sheets_url' };
   }
 
   const trimmed = rawUrl.trim();
@@ -31,7 +31,7 @@ export function validateAndParseGoogleSheetsUrl(rawUrl: string): GoogleSheetsVal
   const pubMatch = trimmed.match(/^https:\/\/docs\.google\.com\/spreadsheets\/d\/e\/([a-zA-Z0-9_-]+)/);
 
   if (!stdMatch && !pubMatch) {
-    return { valid: false, errorMessage: 'Это не ссылка на Google Таблицу' };
+    return { valid: false, errorMessage: 'error.not_google_sheets_url' };
   }
 
   const isPublished = !!pubMatch;
@@ -178,10 +178,10 @@ export async function safeFetchGoogleUrl(
  */
 export async function fetchGoogleSheetData(validation: GoogleSheetsValidationResult): Promise<GoogleSheetsFetchResult> {
   if (!validation.valid || !validation.exportCsvUrl || !validation.titleUrl) {
-    return { title: 'Google Таблица', snapshot: null, not_public: true };
+    return { title: 'Google Sheet', snapshot: null, not_public: true };
   }
 
-  let title = 'Google Таблица';
+  let title = 'Google Sheet';
 
   // 1. Fetch title best-effort
   try {
@@ -190,7 +190,7 @@ export async function fetchGoogleSheetData(validation: GoogleSheetsValidationRes
       const match = titleRes.text.match(/<title[^>]*>([^<]+)<\/title>/i);
       if (match && match[1]) {
         let rawTitle = match[1].trim();
-        rawTitle = rawTitle.replace(/\s*-\s*Google\s*(Таблицы|Sheets)$/i, '').trim();
+        rawTitle = rawTitle.replace(/\s*-\s*Google\s*([\u0422\u0430\u0431\u043B\u0438\u0446\u044B]|Sheets)$/i, '').trim();
         if (rawTitle) {
           title = rawTitle;
         }
