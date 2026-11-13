@@ -644,6 +644,7 @@
     "changeCardUndone": "Card changes undone",
     "moveCardUndone": "Card movement undone",
     "changeCardsUndone": "Cards changes undone",
+    "undone": "Undone",
     "resizeCardUndone": "Card resizing undone",
     "mergeCardsUndone": "Card merge undone",
     "groupCardsUndone": "Card grouping undone",

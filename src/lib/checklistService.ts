@@ -3,6 +3,65 @@ import { ChecklistGroup, ChecklistItem, SerializedChecklistItem, SerializedCheck
 import i18n from '../i18n';
 export type { SerializedChecklistItem, SerializedChecklistGroup };
 
+const COLLAPSED_STORAGE_PREFIX = 'simpleteam.collapsed.';
+export const COLLAPSED_CHANGE_EVENT = 'simpleteam:collapsed-changed';
+
+export function getCollapsedStorageKey(userId?: string | null): string {
+  return `${COLLAPSED_STORAGE_PREFIX}${userId || 'anon'}`;
+}
+
+export function loadCollapsedMap(userId?: string | null): Record<string, true> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(getCollapsedStorageKey(userId));
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const clean: Record<string, true> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (v === true) clean[k] = true;
+    }
+    return clean;
+  } catch {
+    return {};
+  }
+}
+
+export function saveCollapsedMap(userId: string | null | undefined, map: Record<string, true>): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const clean: Record<string, true> = {};
+    for (const [k, v] of Object.entries(map)) {
+      if (v === true) clean[k] = true;
+    }
+    window.localStorage.setItem(getCollapsedStorageKey(userId), JSON.stringify(clean));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function setChecklistCollapsedLocal(
+  userId: string | null | undefined,
+  listId: string,
+  collapsed: boolean
+): Record<string, true> {
+  const current = loadCollapsedMap(userId);
+  if (collapsed) {
+    current[listId] = true;
+  } else {
+    delete current[listId];
+  }
+  saveCollapsedMap(userId, current);
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(
+      new CustomEvent(COLLAPSED_CHANGE_EVENT, {
+        detail: { userId: userId || 'anon', map: current },
+      })
+    );
+  }
+  return current;
+}
+
 export function normalizeChecklist(data: any): ChecklistGroup[] {
   if (!data) return [];
   let parsed = data;
@@ -19,7 +78,6 @@ export function normalizeChecklist(data: any): ChecklistGroup[] {
       id: g.id,
       title: g.title ?? '',
       items: g.items || [],
-      collapsed: Boolean(g.collapsed),
       sticker_id: g.sticker_id ?? null,
     })) as ChecklistGroup[];
   }
@@ -36,7 +94,7 @@ export function normalizeChecklist(data: any): ChecklistGroup[] {
 /**
  * Serialize checklist structure for client writes.
  * Items contain ONLY { id, card_id }.
- * Lists contain { id, title, collapsed, sticker_id, items }.
+ * Lists contain { id, title, sticker_id, items }.
  */
 export function serializeChecklistStructure(checklist: ChecklistGroup[] | any[]): SerializedChecklistGroup[] {
   if (!Array.isArray(checklist) || checklist.length === 0) return [];
@@ -44,7 +102,6 @@ export function serializeChecklistStructure(checklist: ChecklistGroup[] | any[])
   return groups.map((g) => ({
     id: g.id,
     title: g.title ?? '',
-    collapsed: Boolean(g.collapsed),
     sticker_id: g.sticker_id ?? null,
     items: (g.items || []).map((it) => ({
       id: it.id,

@@ -4349,7 +4349,7 @@ export const Canvas: React.FC<CanvasProps> = ({
               msg = t('toasts.moveCardUndone');
               break;
             case 'batch_update':
-              msg = restoredCount > 0 ? t('toasts.deleteUndone') : t('toasts.changeCardsUndone');
+              msg = restoredCount > 0 ? t('toasts.deleteUndone') : t('toasts.undone');
               break;
             case 'resize':
               msg = t('toasts.resizeCardUndone');

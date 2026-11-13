@@ -650,6 +650,7 @@
     "changeCardUndone": "Изменение карточки отменено",
     "moveCardUndone": "Перемещение карточки отменено",
     "changeCardsUndone": "Изменение карточек отменено",
+    "undone": "Отменено",
     "resizeCardUndone": "Изменение размера карточки отменено",
     "mergeCardsUndone": "Объединение карточек отменено",
     "groupCardsUndone": "Группировка карточек отменена",

@@ -100,7 +100,6 @@ export interface ChecklistGroup {
   id: string;
   title: string;
   items: ChecklistItem[];
-  collapsed?: boolean;
   sticker_id?: string | null;
 }
 
@@ -112,7 +111,6 @@ export interface SerializedChecklistItem {
 export interface SerializedChecklistGroup {
   id: string;
   title: string;
-  collapsed: boolean;
   sticker_id?: string | null;
   items: SerializedChecklistItem[];
 }

@@ -327,18 +327,19 @@ export const ShareRoomModal: React.FC<ShareRoomModalProps> = ({
         return;
       }
 
-      // 2. Check if this room has agent chat history
+      // 2. Check if this room or its subtree has agent chat history
       let hasChatHistory = false;
       try {
-        const { count, error: countErr } = await supabase
-          .from('agent_messages')
-          .select('id', { count: 'exact', head: true })
-          .eq('room_id', currentRoomId);
-        if (!countErr && typeof count === 'number' && count > 0) {
+        const { data: subtreeHasChat, error: chatCheckErr } = await supabase.rpc('room_subtree_has_chat', {
+          p_room: currentRoomId,
+        });
+        if (chatCheckErr) {
+          console.error('Failed to check room subtree chat history:', chatCheckErr);
+        } else if (subtreeHasChat) {
           hasChatHistory = true;
         }
-      } catch {
-        // ignore
+      } catch (chatErr) {
+        console.error('Unexpected error checking room subtree chat history:', chatErr);
       }
 
       // If there is chat history, show warning confirmation step

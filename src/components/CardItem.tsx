@@ -58,6 +58,11 @@ import {
   rescheduleCardDates,
   serializeChecklistStructure,
   visibleToRawPosition,
+  normalizeChecklist,
+  getCollapsedStorageKey,
+  loadCollapsedMap,
+  setChecklistCollapsedLocal,
+  COLLAPSED_CHANGE_EVENT,
 } from '../lib/checklistService';
 
 const FALLBACK_PROCESSING_PHRASES = {
@@ -148,28 +153,7 @@ import {
   getAllChecklistItems,
 } from '../lib/dateUtils';
 
-export function normalizeChecklist(data: any): ChecklistGroup[] {
-  if (!data) return [];
-  let parsed = data;
-  if (typeof parsed === 'string') {
-    try {
-      parsed = JSON.parse(parsed);
-    } catch {
-      return [];
-    }
-  }
-  if (!Array.isArray(parsed) || parsed.length === 0) return [];
-  if (parsed[0] && typeof parsed[0] === 'object' && 'items' in parsed[0] && Array.isArray(parsed[0].items)) {
-    return parsed as ChecklistGroup[];
-  }
-  return [
-    {
-      id: typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `group-${Date.now()}`,
-      title: i18n.t("checklist.defaultTitle", "Checklist 1"),
-      items: parsed as ChecklistItem[],
-    },
-  ];
-}
+export { normalizeChecklist };
 import {
   parseCardContent,
   serializeCardContent,
@@ -448,15 +432,12 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
   const checklistBeforeBlurRef = useRef<ChecklistGroup[]>(
     normalizeChecklist(card.checklist)
   );
-  // Viewer-only local collapse overrides (canEditContent = false)
-  const [viewerCollapsedOverrides, setViewerCollapsedOverrides] = useState<Record<string, boolean>>({});
-  // Local display-only expansion (e.g. from My Tasks view without DB write)
-  const [localExpandedGroupIds, setLocalExpandedGroupIds] = useState<Set<string>>(new Set());
+  // Personal checklist collapse state stored locally per userId
+  const [collapsedMap, setCollapsedMap] = useState<Record<string, true>>(() => loadCollapsedMap(userId));
   // Highlighted checklist item ID for temporary glow (1.5s)
   const [highlightedItemId, setHighlightedItemId] = useState<string | null>(null);
   // Local height dirty flag: only local user actions raise this flag so Realtime updates never trigger DB writes
   const localHeightDirtyRef = useRef(false);
-  const pendingCollapseRef = useRef<{ beforeHeight: number } | null>(null);
   const pendingDeletedItemIdsRef = useRef<Map<string, number>>(new Map());
   // 1. ЗАЩИТА ОЖИДАЮЩИХ ПРАВОК ПУНКТОВ (CardItem): Map<itemId, { fields, expiresAt }> (6s)
   const pendingItemsRef = useRef<Map<string, { fields: Partial<ChecklistItem>; expiresAt: number }>>(new Map());
@@ -884,20 +865,31 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
     return 54 + metaH;
   }, [cardMedia, isMediaImage, isMediaVideo, isMediaAudio, clampedRatio, currentSize.width]);
 
+  useEffect(() => {
+    setCollapsedMap(loadCollapsedMap(userId));
+    const expectedUserKey = userId || 'anon';
+    const expectedStorageKey = getCollapsedStorageKey(userId);
+    const handleCollapsedChange = (e: CustomEvent<{ userId: string; map: Record<string, true> }>) => {
+      if (e.detail?.userId === expectedUserKey && e.detail.map) {
+        setCollapsedMap(e.detail.map);
+      }
+    };
+    const handleStorage = (e: StorageEvent) => {
+      if (e.key === expectedStorageKey) {
+        setCollapsedMap(loadCollapsedMap(userId));
+      }
+    };
+    window.addEventListener(COLLAPSED_CHANGE_EVENT as any, handleCollapsedChange);
+    window.addEventListener('storage', handleStorage);
+    return () => {
+      window.removeEventListener(COLLAPSED_CHANGE_EVENT as any, handleCollapsedChange);
+      window.removeEventListener('storage', handleStorage);
+    };
+  }, [userId]);
+
   const isGroupCollapsed = useCallback(
-    (group: ChecklistGroup) => {
-      // Local display-only expansion overrides collapsed state without DB write
-      if (localExpandedGroupIds.has(group.id)) {
-        return false;
-      }
-      if (canEditContent) {
-        return Boolean(group.collapsed);
-      }
-      return viewerCollapsedOverrides[group.id] !== undefined
-        ? viewerCollapsedOverrides[group.id]
-        : Boolean(group.collapsed);
-    },
-    [canEditContent, viewerCollapsedOverrides, localExpandedGroupIds]
+    (group: ChecklistGroup) => Boolean(collapsedMap[group.id]),
+    [collapsedMap]
   );
 
   const totalMeasured = (measuredTopHeight !== null || measuredFooterHeight !== null)
@@ -929,24 +921,6 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
   // Auto-adapt card height in both directions and sync manual height changes
   useEffect(() => {
     if (isResizing) return;
-
-    // Rule 3b: ЛОКАЛЬНОЕ сворачивание списка в ручном режиме
-    if (pendingCollapseRef.current) {
-      const beforeH = pendingCollapseRef.current.beforeHeight;
-      pendingCollapseRef.current = null;
-      if (neededHeight < beforeH) {
-        const diff = beforeH - neededHeight;
-        if (card.auto_height === false) {
-          const currentH = card.height || beforeH;
-          const newManualH = Math.max(neededHeight, currentH - diff);
-          localHeightDirtyRef.current = false;
-          if (Math.abs(newManualH - currentH) > 1) {
-            onUpdateCardFieldsRef.current?.(effectiveCardId, { height: newManualH, auto_height: false });
-          }
-          return;
-        }
-      }
-    }
 
     if (isAutoHeight) {
       setCurrentSize((prev) => (prev.height === neededHeight ? prev : { ...prev, height: neededHeight }));
@@ -1162,16 +1136,13 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
   useEffect(() => {
     const handleExpand = (e: CustomEvent<{ cardId: string; listId: string; itemId?: string }>) => {
       if (e.detail?.cardId === card.id && e.detail?.listId) {
-        setLocalExpandedGroupIds((prev) => {
-          const next = new Set(prev);
-          next.add(e.detail.listId);
-          return next;
-        });
+        const updated = setChecklistCollapsedLocal(userId, e.detail.listId, false);
+        setCollapsedMap(updated);
       }
     };
     window.addEventListener('expand-checklist-group' as any, handleExpand);
     return () => window.removeEventListener('expand-checklist-group' as any, handleExpand);
-  }, [card.id]);
+  }, [card.id, userId]);
 
   // Listen for highlight of a checklist item (1.5s glow)
   useEffect(() => {
@@ -1628,55 +1599,11 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
     }
   };
 
-  const handleToggleChecklistGroupCollapse = async (groupId: string) => {
-    const group = checklist.find((g) => g.id === groupId);
-    if (!group) return;
-
-    if (!canEditContent) {
-      const currentCollapsed = isGroupCollapsed(group);
-      setViewerCollapsedOverrides((prev) => ({
-        ...prev,
-        [groupId]: !currentCollapsed,
-      }));
-      return;
-    }
-
-    const prevCollapsed = Boolean(group.collapsed);
-    const nextCollapsed = !prevCollapsed;
-
-    if (nextCollapsed && card.auto_height === false) {
-      pendingCollapseRef.current = { beforeHeight: neededHeight };
-    }
-
-    const prevList = checklist;
-    const nextList = checklist.map((g) =>
-      g.id === groupId ? { ...g, collapsed: nextCollapsed } : g
-    );
-
-    setChecklist(nextList);
-    checklistBeforeBlurRef.current = nextList;
-    localHeightDirtyRef.current = true;
-
-    try {
-      const supabase = getSupabase();
-      if (!supabase) return;
-      const { error } = await supabase.rpc('set_checklist_collapsed', {
-        target_card_id: effectiveCardId,
-        list_id: groupId,
-        p_collapsed: nextCollapsed,
-      });
-      if (error) {
-        console.error('Failed to set checklist collapsed:', error);
-        setChecklist(prevList);
-        checklistBeforeBlurRef.current = prevList;
-        localHeightDirtyRef.current = true;
-      }
-    } catch (err) {
-      console.error('Error setting checklist collapsed:', err);
-      setChecklist(prevList);
-      checklistBeforeBlurRef.current = prevList;
-      localHeightDirtyRef.current = true;
-    }
+  const handleToggleChecklistGroupCollapse = (groupId: string) => {
+    const current = loadCollapsedMap(userId);
+    const nextCollapsed = !current[groupId];
+    const updated = setChecklistCollapsedLocal(userId, groupId, nextCollapsed);
+    setCollapsedMap(updated);
   };
 
   const handleToggleChecklistItem = (groupId: string, itemId: string) => {
