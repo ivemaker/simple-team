@@ -8,7 +8,10 @@ export interface ConfirmDialogProps {
   confirmLabel?: string;
   cancelLabel?: string;
   isDestructive?: boolean;
+  secondaryLabel?: string;
+  secondaryIsDestructive?: boolean;
   onConfirm: () => void;
+  onSecondary?: () => void;
   onCancel: () => void;
 }
 
@@ -19,12 +22,17 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
   confirmLabel,
   cancelLabel,
   isDestructive = true,
+  secondaryLabel,
+  secondaryIsDestructive = false,
   onConfirm,
+  onSecondary,
   onCancel,
 }) => {
   const { t } = useTranslation();
   const effectiveConfirmLabel = confirmLabel || t('common.delete', 'Delete');
   const effectiveCancelLabel = cancelLabel || t('common.cancel', 'Cancel');
+  const hasSecondary = Boolean(secondaryLabel && onSecondary);
+
   useEffect(() => {
     if (!isOpen) return;
 
@@ -33,7 +41,7 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
         e.preventDefault();
         e.stopPropagation();
         onCancel();
-      } else if (e.key === 'Enter') {
+      } else if (e.key === 'Enter' && !hasSecondary) {
         e.preventDefault();
         e.stopPropagation();
         onConfirm();
@@ -44,7 +52,7 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
     return () => {
       window.removeEventListener('keydown', handleKeyDown, true);
     };
-  }, [isOpen, onConfirm, onCancel]);
+  }, [isOpen, onConfirm, onCancel, hasSecondary]);
 
   if (!isOpen) return null;
 
@@ -55,7 +63,7 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
       data-confirm-dialog="true"
     >
       <div
-        className="w-full max-w-sm rounded-2xl bg-white border border-neutral-200/80 shadow-2xl p-5 flex flex-col gap-4 animate-in fade-in zoom-in-95 duration-150"
+        className={`w-full ${hasSecondary ? 'max-w-md' : 'max-w-sm'} rounded-2xl bg-white border border-neutral-200/80 shadow-2xl p-5 flex flex-col gap-4 animate-in fade-in zoom-in-95 duration-150`}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex flex-col gap-1.5">
@@ -69,7 +77,7 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
           )}
         </div>
 
-        <div className="flex items-center justify-end gap-2 pt-1">
+        <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
           <button
             type="button"
             onClick={onCancel}
@@ -77,9 +85,22 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
           >
             {effectiveCancelLabel}
           </button>
+          {hasSecondary && (
+            <button
+              type="button"
+              onClick={onSecondary}
+              className={`px-3.5 py-1.5 text-xs font-medium rounded-xl transition-colors cursor-pointer shadow-xs ${
+                secondaryIsDestructive
+                  ? 'bg-rose-600 hover:bg-rose-700 text-white'
+                  : 'bg-neutral-900 hover:bg-black text-white'
+              }`}
+            >
+              {secondaryLabel}
+            </button>
+          )}
           <button
             type="button"
-            autoFocus
+            autoFocus={!hasSecondary}
             onClick={onConfirm}
             className={`px-3.5 py-1.5 text-xs font-medium text-white rounded-xl transition-colors cursor-pointer shadow-xs ${
               isDestructive

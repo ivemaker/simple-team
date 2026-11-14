@@ -211,6 +211,8 @@ export async function checklistItemToCard(params: {
   posY?: number | null;
   stickerId?: string | null;
   logRoomId?: string | null;
+  width?: number | null;
+  height?: number | null;
 }): Promise<ChecklistItemToCardResult> {
   const supabase = getSupabase();
   if (!supabase) throw new Error('Supabase client not available');
@@ -232,6 +234,8 @@ export async function checklistItemToCard(params: {
     p_y: params.posY !== undefined ? params.posY : null,
     p_sticker_id: params.stickerId ?? null,
     p_log_room: params.logRoomId ?? null,
+    p_width: params.width !== undefined ? params.width : null,
+    p_height: params.height !== undefined ? params.height : null,
   });
 
   if (error) {
@@ -240,6 +244,90 @@ export async function checklistItemToCard(params: {
   }
 
   return (data || {}) as ChecklistItemToCardResult;
+}
+
+export interface AttachCardsToListResult {
+  attached?: number;
+}
+
+/**
+ * Attach normal cards of the current room to a checklist list sticker at raw position p_position.
+ * Calls SQL function attach_cards_to_list.
+ */
+export async function attachCardsToList(params: {
+  cardIds: string[];
+  listStickerId: string;
+  userId?: string | null;
+  position: number;
+  logRoomId?: string | null;
+}): Promise<AttachCardsToListResult> {
+  const supabase = getSupabase();
+  if (!supabase) throw new Error('Supabase client not available');
+
+  let requestingUserId = params.userId;
+  if (!requestingUserId) {
+    try {
+      const { data: { session } } = await supabase.auth.getSession();
+      requestingUserId = session?.user?.id;
+    } catch {}
+  }
+
+  const { data, error } = await supabase.rpc('attach_cards_to_list', {
+    p_card_ids: params.cardIds,
+    p_list_sticker: params.listStickerId,
+    requesting_user_id: requestingUserId,
+    p_position: params.position,
+    p_log_room: params.logRoomId ?? null,
+  });
+
+  if (error) {
+    console.error('attach_cards_to_list RPC error:', error);
+    throw error;
+  }
+
+  return (data || {}) as AttachCardsToListResult;
+}
+
+export interface DeleteStickerResult {
+  members?: number;
+  list_removed?: boolean;
+}
+
+/**
+ * Delete any sticker keeping its member cards in place using visible effective geometry p_moves.
+ * If the sticker belongs to a checklist list, detaches the list and leaves items as regular cards.
+ * Calls SQL function delete_sticker.
+ */
+export async function deleteStickerRpc(params: {
+  stickerId: string;
+  userId?: string | null;
+  moves: Array<{ id: string; pos_x: number; pos_y: number; width: number; height: number }>;
+  logRoomId?: string | null;
+}): Promise<DeleteStickerResult> {
+  const supabase = getSupabase();
+  if (!supabase) throw new Error('Supabase client not available');
+
+  let requestingUserId = params.userId;
+  if (!requestingUserId) {
+    try {
+      const { data: { session } } = await supabase.auth.getSession();
+      requestingUserId = session?.user?.id;
+    } catch {}
+  }
+
+  const { data, error } = await supabase.rpc('delete_sticker', {
+    p_sticker: params.stickerId,
+    requesting_user_id: requestingUserId,
+    p_moves: params.moves,
+    p_log_room: params.logRoomId ?? null,
+  });
+
+  if (error) {
+    console.error('delete_sticker RPC error:', error);
+    throw error;
+  }
+
+  return (data || {}) as DeleteStickerResult;
 }
 
 export interface MoveCardsIntoCardResult {

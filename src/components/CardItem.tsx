@@ -260,6 +260,8 @@ interface CardItemProps {
   }) => void;
   currentRoomId?: string | null;
   onPreloadRoom?: (roomId: string) => void;
+  columnWidth?: number;
+  onColumnHeight?: (cardId: string, height: number) => void;
 }
 
 const MAX_FILE_SIZE = 50 * 1024 * 1024; // 50MB
@@ -322,6 +324,8 @@ const CardItemComponent: React.FC<CardItemProps> = ({
   onChecklistOperationComplete,
   currentRoomId,
   onPreloadRoom,
+  columnWidth,
+  onColumnHeight,
 }) => {
   const { t, i18n: i18nInstance } = useTranslation();
   const effectiveScale = scaleRef?.current ?? scale ?? 1;
@@ -390,6 +394,8 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
     width: card.width || 240,
     height: card.height || (card.type === 'task' ? 110 : 80),
   });
+  const isColumnMember = columnWidth !== undefined && columnWidth > 0;
+  const effectiveWidth = isColumnMember ? columnWidth : Math.max(currentSize.width, 180);
   const [isDragging, setIsDragging] = useState(false);
   const [isResizing, setIsResizing] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
@@ -717,7 +723,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
       const fh = footerEl.offsetHeight || footerEl.scrollHeight || 0;
       setMeasuredFooterHeight((prev) => (prev === fh ? prev : fh));
     }
-  }, [checklist, body, cardMedia, isTask, card.type, currentSize.width, roomPreview?.totalCount, card.status, card.assignee_id, card.due_at, card.start_at]);
+  }, [checklist, body, cardMedia, isTask, card.type, effectiveWidth, roomPreview?.totalCount, card.status, card.assignee_id, card.due_at, card.start_at]);
 
   // ResizeObserver to track topRef and footerRef heights continuously
   useEffect(() => {
@@ -764,7 +770,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
     if (textareaRef.current) {
       adjustTextareaHeight(textareaRef.current);
     }
-  }, [body, isBodyFocused, cardMedia, checklist.length, isTask, currentSize.width, adjustTextareaHeight]);
+  }, [body, isBodyFocused, cardMedia, checklist.length, isTask, effectiveWidth, adjustTextareaHeight]);
 
   // Ref callback to fit textarea height immediately upon DOM mounting in the very first frame
   const setTextareaRef = useCallback((el: HTMLTextAreaElement | null) => {
@@ -853,17 +859,17 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
     if (!cardMedia) return 0;
     const metaH = 24;
     if (isMediaImage) {
-      return Math.round(currentSize.width * clampedRatio) + metaH;
+      return Math.round(effectiveWidth * clampedRatio) + metaH;
     }
     if (isMediaVideo) {
-      return Math.round((currentSize.width * 9) / 16) + metaH;
+      return Math.round((effectiveWidth * 9) / 16) + metaH;
     }
     if (isMediaAudio) {
       return 50 + metaH;
     }
     // PDF / document
     return 54 + metaH;
-  }, [cardMedia, isMediaImage, isMediaVideo, isMediaAudio, clampedRatio, currentSize.width]);
+  }, [cardMedia, isMediaImage, isMediaVideo, isMediaAudio, clampedRatio, effectiveWidth]);
 
   useEffect(() => {
     setCollapsedMap(loadCollapsedMap(userId));
@@ -900,11 +906,28 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
     ? Math.max(60, totalMeasured)
     : Math.max(60, card.height || 60);
 
-  const effectiveHeight = isResizing
+  const effectiveHeight = isColumnMember
+    ? neededHeight
+    : isResizing
     ? Math.max(neededHeight, currentSize.height)
     : card.auto_height === false
     ? Math.max(card.height || 60, neededHeight)
     : neededHeight;
+
+  const lastReportedColumnHeightRef = useRef<number | null>(null);
+  useLayoutEffect(() => {
+    if (!isColumnMember) {
+      lastReportedColumnHeightRef.current = null;
+      return;
+    }
+    if (totalMeasured !== null) {
+      const reportedH = Math.max(60, totalMeasured);
+      if (lastReportedColumnHeightRef.current !== reportedH) {
+        lastReportedColumnHeightRef.current = reportedH;
+        onColumnHeight?.(card.id, reportedH);
+      }
+    }
+  }, [isColumnMember, card.id, totalMeasured, onColumnHeight]);
 
   const isAutoHeight = card.auto_height !== false;
   const [isLabelPickerOpen, setIsLabelPickerOpen] = useState(false);
@@ -920,6 +943,10 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
 
   // Auto-adapt card height in both directions and sync manual height changes
   useEffect(() => {
+    if (isColumnMember) {
+      localHeightDirtyRef.current = false;
+      return;
+    }
     if (isResizing) return;
 
     if (isAutoHeight) {
@@ -977,7 +1004,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
         window.clearTimeout(autoHeightSyncTimeoutRef.current);
       }
     };
-  }, [neededHeight, isAutoHeight, isResizing, card.height, canEditContent, effectiveCardId]);
+  }, [neededHeight, isAutoHeight, isResizing, isColumnMember, card.height, canEditContent, effectiveCardId]);
 
   // Close attach menu on click outside
   useEffect(() => {
@@ -2664,7 +2691,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
 
     const titleChanged = userInputTitle !== initialContentRef.current.title.trim() || userInputTitle === '';
     const bodyChanged = body !== initialContentRef.current.body;
-    const widthChanged = currentSize.width !== (card.width || 240);
+    const widthChanged = !isColumnMember && currentSize.width !== (card.width || 240);
 
     if (titleChanged) {
       finalTitle = await getNextAvailableCardTitle(
@@ -3331,7 +3358,6 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
     );
   };
 
-  const effectiveWidth = Math.max(currentSize.width, 180);
   const activeIsDragging = isDraggingProp ?? isDragging;
 
   const prefersReducedMotion =
@@ -3508,7 +3534,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
             >
               {isMediaImage ? (
                 <div
-                  style={{ height: `${Math.round(currentSize.width * clampedRatio)}px` }}
+                  style={{ height: `${Math.round(effectiveWidth * clampedRatio)}px` }}
                   className="w-full relative overflow-hidden bg-neutral-100"
                 >
                   <img
@@ -3795,7 +3821,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                   const newTitle = e.target.value;
                   setTitle(newTitle);
                   const neededW = measureTitleWidth(newTitle, otherMembers.length > 0);
-                  if (neededW > currentSize.width) {
+                  if (!isColumnMember && neededW > currentSize.width) {
                     localHeightDirtyRef.current = true;
                     setCurrentSize((prev) => ({ ...prev, width: neededW }));
                   }
@@ -4296,7 +4322,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                               canEditContent={canEditContent}
                               isEditable={isEditable}
                               variant={variant}
-                              cardWidth={currentSize.width}
+                              cardWidth={effectiveWidth}
                               cardTitle={card.title || t("card.cardFallback")}
                               cardDueAt={card.due_at}
                               effectiveDue={computeEffectiveDue(card.due_at, checklist).effectiveDue}
@@ -4460,7 +4486,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
             {/* Status pill: cycling on click for normal cards, read-only for shared */}
             <TaskStatusPill
               status={card.status}
-              compact={currentSize.width < 380}
+              compact={effectiveWidth < 380}
               interactive={isEditable}
               onChange={
                 !isEditable
@@ -4506,18 +4532,18 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                         ? 'border-neutral-200 bg-white text-neutral-800 shadow-2xs'
                         : 'border-neutral-200/90 bg-neutral-50 hover:bg-neutral-100 text-neutral-500'
                     } ${
-                      currentSize.width < 380
+                      effectiveWidth < 380
                         ? 'p-0.5 rounded-full border'
                         : 'px-1.5 py-0.5 rounded border max-w-[120px]'
                     }`}
                     title={assignedEmail ? t("card.assigneeTooltip", { name: assignedEmail }) : t("card.assignTooltip")}
                   >
                     {card.assignee_id ? (
-                      <UserAvatar userId={card.assignee_id} email={assignedEmail} size={currentSize.width < 380 ? 16 : 14} />
+                      <UserAvatar userId={card.assignee_id} email={assignedEmail} size={effectiveWidth < 380 ? 16 : 14} />
                     ) : (
-                      <User className={`${currentSize.width < 380 ? 'w-3.5 h-3.5 m-0.5' : 'w-3 h-3'} text-neutral-400 shrink-0`} />
+                      <User className={`${effectiveWidth < 380 ? 'w-3.5 h-3.5 m-0.5' : 'w-3 h-3'} text-neutral-400 shrink-0`} />
                     )}
-                    {currentSize.width >= 380 && (
+                    {effectiveWidth >= 380 && (
                       <span className="text-[11px] font-medium truncate">
                         {assignedName || t("card.assignTooltip")}
                       </span>
@@ -4624,7 +4650,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                   }`}
                 >
                   <Calendar className="w-3 h-3" />
-                  {currentSize.width >= 380 && (
+                  {effectiveWidth >= 380 && (
                     <span>{cardDateInfo.display || t("card.due")}</span>
                   )}
                 </button>
@@ -4767,7 +4793,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
             )}
 
             {/* Resize handle at bottom right */}
-            {isEditable && (
+            {isEditable && !isColumnMember && (
               <div
                 data-drag-ignore="true"
                 onPointerDown={handlePointerDownResize}
@@ -4783,7 +4809,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
         </div>
 
         {/* Bottom fade gradient for manual height when content exceeds card bounds */}
-        {card.auto_height === false && neededHeight > effectiveHeight && (
+        {!isColumnMember && card.auto_height === false && neededHeight > effectiveHeight && (
           <div
             className="pointer-events-none absolute bottom-0 left-0 right-0 h-6 bg-gradient-to-t from-white to-transparent z-10"
             aria-hidden="true"

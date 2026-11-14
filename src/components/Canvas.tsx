@@ -2,7 +2,7 @@ import { useTranslation } from "react-i18next";
 import i18n, { translateDbError } from "../i18n";
 import { LanguageSwitch } from "./LanguageSwitch";
 import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
-import { Card, Room, BreadcrumbItem, CanvasTransform, Profile, SharedPinCard, CardAttachment, Label, TaskStatus, RoomPreview, RoomMemberInfo, ChecklistItem } from '../types';
+import { Card, Room, BreadcrumbItem, CanvasTransform, Profile, SharedPinCard, CardAttachment, Label, TaskStatus, RoomPreview, RoomMemberInfo, ChecklistItem, ChecklistGroup, StickerLayout } from '../types';
 import { CardItem } from './CardItem';
 import { MediaPreviewModal } from './MediaPreviewModal';
 import { FloatingSelectionMenu } from './FloatingSelectionMenu';
@@ -17,14 +17,38 @@ import { displayRootTitle } from '../utils/displayRootTitle';
 import { calculateHomeView } from '../utils/canvasMath';
 import { cameraController } from '../utils/cameraController';
 import { computeArrangedPositions, ArrangeMode, CardPositionItem } from '../utils/arrangeCards';
-import { buildArrangeUnits, computeExpandedStickerBounds } from '../utils/arrangeUnits';
+import {
+  buildArrangeUnits,
+  computeExpandedStickerBounds,
+  computeEffectiveLayout,
+  sortColumnMembers,
+  sortChecklistAwareMembers,
+  STICKER_HEADER_HEIGHT,
+  STICKER_PADDING,
+  COLUMN_CARD_GAP,
+  COLUMN_FOOTER_HEIGHT,
+  COLUMN_MIN_WIDTH,
+  COLUMN_MIN_HEIGHT,
+  DragLayoutLock,
+} from '../utils/arrangeUnits';
 import { parseCardContent } from '../utils/cardMetadata';
 import { getSupabase } from '../lib/supabase';
 import { getNextAvailableCardTitle } from '../lib/cardTitleService';
 import { deleteCardAttachmentsFolder, uploadRawMedia, triggerAttachmentProcess, uploadCardAttachment, RawMediaUploadResult } from '../lib/storageService';
 import { fetchRoomsPreview, fetchRoomsMembers } from '../lib/cardMediaService';
 import { fetchSingleRoomMembers } from '../lib/roomMembersService';
-import { moveChecklistItem, checklistItemToCard, moveCardsIntoCard, cardsToChecklistItems, normalizeChecklist, visibleToRawPosition } from '../lib/checklistService';
+import {
+  moveChecklistItem,
+  checklistItemToCard,
+  attachCardsToList,
+  addChecklistItem,
+  deleteStickerRpc,
+  deleteChecklistList,
+  moveCardsIntoCard,
+  cardsToChecklistItems,
+  normalizeChecklist,
+  visibleToRawPosition,
+} from '../lib/checklistService';
 
 import * as htmlToImage from 'html-to-image';
 import { SKETCH_ASPECT_RATIO } from './AppleDrawingModal';
@@ -211,36 +235,159 @@ export const Canvas: React.FC<CanvasProps> = ({
     currentY: number;
   } | null>(null);
   const [highlightedStickerId, setHighlightedStickerId] = useState<string | null>(null);
+  const [hoveredStickerId, setHoveredStickerId] = useState<string | null>(null);
+  const hoveredStickerIdRef = useRef<string | null>(null);
+  hoveredStickerIdRef.current = hoveredStickerId;
   const multiDragStartPosRef = useRef<Map<string, { x: number; y: number }> | null>(null);
 
-  // Separate normal cards and stickers
-  const stickerCards = useMemo(() => cards.filter((c) => c.type === 'sticker'), [cards]);
-  const normalCards = useMemo(() => cards.filter((c) => c.type !== 'sticker'), [cards]);
+  // Measured card heights for client-side column sticker layout (throttled to <= 1 rAF per frame)
+  const measuredHeightsRef = useRef<Map<string, number>>(new Map());
+  const [heightsVersion, setHeightsVersion] = useState(0);
+  const heightsRafRef = useRef<number | null>(null);
 
-  // Projected bounds for sticker highlighted as drag target
+  useEffect(() => {
+    return () => {
+      if (heightsRafRef.current !== null) {
+        cancelAnimationFrame(heightsRafRef.current);
+        heightsRafRef.current = null;
+      }
+    };
+  }, []);
+
+  const handleColumnHeight = useCallback((cardId: string, height: number) => {
+    if (measuredHeightsRef.current.get(cardId) === height) return;
+    measuredHeightsRef.current.set(cardId, height);
+    if (heightsRafRef.current === null) {
+      heightsRafRef.current = requestAnimationFrame(() => {
+        heightsRafRef.current = null;
+        setHeightsVersion((v) => v + 1);
+      });
+    }
+  }, []);
+
+  const dragLayoutLockRef = useRef<DragLayoutLock | null>(null);
+  const [columnDropIndicator, setColumnDropIndicator] = useState<{
+    stickerId: string;
+    insertIndex: number;
+    lineX: number;
+    lineY: number;
+    lineWidth: number;
+    isEndOfColumn?: boolean;
+  } | null>(null);
+
+  // Parent card checklist data for list stickers in the current room
+  const [parentCardId, setParentCardId] = useState<string | null>(null);
+  const [parentChecklistGroups, setParentChecklistGroups] = useState<ChecklistGroup[]>([]);
+  const parentCardIdRef = useRef<string | null>(parentCardId);
+  parentCardIdRef.current = parentCardId;
+  const parentChecklistGroupsRef = useRef<ChecklistGroup[]>(parentChecklistGroups);
+  parentChecklistGroupsRef.current = parentChecklistGroups;
+
+  const checklistStickerMap = useMemo(() => {
+    const map = new Map<string, { parentCardId: string; listId: string; group: ChecklistGroup }>();
+    if (!parentCardId) return map;
+    for (const g of parentChecklistGroups) {
+      if (g.sticker_id) {
+        map.set(g.sticker_id, { parentCardId, listId: g.id, group: g });
+      }
+    }
+    return map;
+  }, [parentCardId, parentChecklistGroups]);
+
+  const checklistStickerMapRef = useRef(checklistStickerMap);
+  checklistStickerMapRef.current = checklistStickerMap;
+
+  const parentChecklistStickerIds = useMemo(() => {
+    return new Set<string>(checklistStickerMap.keys());
+  }, [checklistStickerMap]);
+
+  const checklistCardToItemMap = useMemo(() => {
+    const map = new Map<string, { itemId: string; listId: string; parentCardId: string; index: number }>();
+    if (!parentCardId) return map;
+    for (const g of parentChecklistGroups) {
+      const items = g.items || [];
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        if (it.card_id) {
+          map.set(it.card_id, { itemId: it.id, listId: g.id, parentCardId, index: i });
+        }
+      }
+    }
+    return map;
+  }, [parentCardId, parentChecklistGroups]);
+
+  const checklistCardToItemMapRef = useRef(checklistCardToItemMap);
+  checklistCardToItemMapRef.current = checklistCardToItemMap;
+
+  const checklistOrderBySticker = useMemo(() => {
+    const map = new Map<string, Map<string, number>>();
+    for (const g of parentChecklistGroups) {
+      if (!g.sticker_id) continue;
+      const itemOrder = new Map<string, number>();
+      const items = g.items || [];
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        if (it.card_id) {
+          itemOrder.set(it.card_id, i);
+        }
+      }
+      map.set(g.sticker_id, itemOrder);
+    }
+    return map;
+  }, [parentChecklistGroups]);
+
+  const checklistOrderByStickerRef = useRef(checklistOrderBySticker);
+  checklistOrderByStickerRef.current = checklistOrderBySticker;
+
+  // Effective layout layer: applies client-side column sticker stacking without mutating raw DB cards
+  const effectiveCards = useMemo(() => {
+    void heightsVersion;
+    return computeEffectiveLayout(
+      cards,
+      measuredHeightsRef.current,
+      dragLayoutLockRef.current,
+      checklistOrderBySticker
+    );
+  }, [cards, heightsVersion, checklistOrderBySticker]);
+
+  const effectiveCardsRef = useRef<Card[]>(effectiveCards);
+  effectiveCardsRef.current = effectiveCards;
+
+  // Separate normal cards and stickers (using effective layout)
+  const stickerCards = useMemo(() => effectiveCards.filter((c) => c.type === 'sticker'), [effectiveCards]);
+  const normalCards = useMemo(() => effectiveCards.filter((c) => c.type !== 'sticker'), [effectiveCards]);
+  const stickerById = useMemo(() => {
+    const map = new Map<string, Card>();
+    for (const s of stickerCards) {
+      map.set(s.id, s);
+    }
+    return map;
+  }, [stickerCards]);
+
+  // Projected bounds for sticker highlighted as drag target (only for freeform stickers)
   const projectedStickerBounds = useMemo(() => {
     if (!highlightedStickerId) return null;
-    const sticker = cards.find((c) => c.id === highlightedStickerId);
-    if (!sticker) return null;
+    const sticker = effectiveCards.find((c) => c.id === highlightedStickerId);
+    if (!sticker || sticker.sticker_layout === 'column') return null;
     const draggedNormalCardIds = Array.from(draggingCardIds).filter((id) =>
-      cards.some((c) => c.id === id && c.type !== 'sticker')
+      effectiveCards.some((c) => c.id === id && c.type !== 'sticker')
     );
     if (draggedNormalCardIds.length === 0) return null;
 
     const tempPosMap = new Map<string, { pos_x: number; pos_y: number; width?: number; height?: number }>();
     draggedNormalCardIds.forEach((id) => {
-      const c = cards.find((card) => card.id === id);
+      const c = effectiveCards.find((card) => card.id === id);
       if (c) {
         tempPosMap.set(id, { pos_x: c.pos_x, pos_y: c.pos_y, width: c.width, height: c.height });
       }
     });
-    return computeExpandedStickerBounds(sticker, cards, tempPosMap, draggedNormalCardIds);
-  }, [highlightedStickerId, cards, draggingCardIds]);
+    return computeExpandedStickerBounds(sticker, effectiveCards, tempPosMap, draggedNormalCardIds);
+  }, [highlightedStickerId, effectiveCards, draggingCardIds]);
 
   // Helper to find the smallest live sticker covering a canvas point
   const findStickerAtCanvasCoords = useCallback(
     (cx: number, cy: number, tempMovedPositions?: Map<string, { pos_x: number; pos_y: number }>): string | null => {
-      const aliveStickers = cardsRef.current.filter((s) => s.type === 'sticker' && !s.deleted_at);
+      const aliveStickers = effectiveCardsRef.current.filter((s) => s.type === 'sticker' && !s.deleted_at);
       const candidates: Card[] = [];
       for (const s of aliveStickers) {
         const sPos = (tempMovedPositions && tempMovedPositions.get(s.id)) || { pos_x: s.pos_x, pos_y: s.pos_y };
@@ -299,14 +446,19 @@ export const Canvas: React.FC<CanvasProps> = ({
 
   const showToast = useCallback((msg: string, onUndo?: () => void, undoLabel?: string) => {
     let cleanMsg = msg;
-    cleanMsg = translateDbError(msg);
-    if (
-      msg.toLowerCase().includes("\u043d\u0435\u0442 \u043f\u0440\u0430\u0432") ||
-      msg.includes("permission denied") ||
-      msg.includes("row-level security") ||
-      msg.includes("42501")
-    ) {
-      cleanMsg = i18n.t("toasts.viewOnlyRejected", "View only: action rejected");
+    if (!onUndo) {
+      const msgWithoutQuotes = msg.replace(/«[^»]*»|"[^"]*"/g, "");
+      const lower = msgWithoutQuotes.toLowerCase();
+      if (
+        lower.includes("\u043d\u0435\u0442 \u043f\u0440\u0430\u0432") ||
+        lower.includes("permission denied") ||
+        lower.includes("row-level security") ||
+        lower.includes("42501") ||
+        lower.includes("no edit permission") ||
+        lower.includes("no permission")
+      ) {
+        cleanMsg = i18n.t("toasts.viewOnlyRejected", "View only: action rejected");
+      }
     }
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     setToastState({ text: cleanMsg, onUndo, undoLabel });
@@ -376,7 +528,10 @@ export const Canvas: React.FC<CanvasProps> = ({
     confirmLabel?: string;
     cancelLabel?: string;
     isDestructive?: boolean;
+    secondaryLabel?: string;
+    secondaryIsDestructive?: boolean;
     onConfirm: () => void;
+    onSecondary?: () => void;
     onCancel?: () => void;
   } | null>(null);
 
@@ -803,7 +958,7 @@ export const Canvas: React.FC<CanvasProps> = ({
       setTransform: (next) => {
         setTransform(next);
       },
-      getCards: () => cardsRef.current,
+      getCards: () => [...effectiveCardsRef.current, ...sharedPinsRef.current],
       getRoomId: () => currentRoomIdRef.current,
       persistCamera: (roomId, cam) => {
         persistCamera(roomId, cam);
@@ -888,12 +1043,13 @@ export const Canvas: React.FC<CanvasProps> = ({
     }
 
     // First time entering this room: compute Home view
-    const roomCards =
+    const rawRoomCards =
       preloadedCards ??
       (isOfflineDemo
         ? offlineRoomsRef.current ? offlineCardsRef.current.filter((c) => c.room_id === targetRoomId) : []
         : cardsRef.current.filter((c) => c.room_id === targetRoomId));
 
+    const roomCards = computeEffectiveLayout(rawRoomCards, measuredHeightsRef.current);
     const homeCam = calculateHomeView(roomCards);
     setTransform(homeCam);
   }, [isOfflineDemo]);
@@ -1882,7 +2038,7 @@ export const Canvas: React.FC<CanvasProps> = ({
           handleFocusOnCard(target);
         }, 80);
       } else if (!loadSavedCamera(targetRoomId)) {
-        setTransform(calculateHomeView(roomCards));
+        setTransform(calculateHomeView(computeEffectiveLayout(roomCards, measuredHeightsRef.current)));
       }
       return;
     }
@@ -1948,10 +2104,11 @@ export const Canvas: React.FC<CanvasProps> = ({
             pendingCardFocusRef.current = null;
             setSelectedCardId(target.id);
             setTimeout(() => {
-              handleFocusOnCard(target);
+              const effectiveTarget = effectiveCardsRef.current.find((c) => c.id === target.id) || target;
+              handleFocusOnCard(effectiveTarget);
             }, 80);
           } else if (!loadSavedCamera(targetRoomId)) {
-            setTransform(calculateHomeView(data));
+            setTransform(calculateHomeView(computeEffectiveLayout(data, measuredHeightsRef.current)));
           }
         }
       } catch (err) {
@@ -2183,32 +2340,28 @@ export const Canvas: React.FC<CanvasProps> = ({
     };
   }, [currentRoomId, isOfflineDemo]);
 
-  // Sticker IDs that belong to the checklist of the current room's parent card
-  const [parentChecklistStickerIds, setParentChecklistStickerIds] = useState<Set<string>>(new Set());
-
   const updateParentChecklistStickerIds = useCallback(async () => {
     if (!currentRoomId) {
-      setParentChecklistStickerIds(new Set());
+      setParentCardId(null);
+      setParentChecklistGroups([]);
       return;
     }
 
     if (isOfflineDemo) {
       const room = offlineRoomsRef.current.find((r) => r.id === currentRoomId);
       if (!room || !room.parent_card_id) {
-        setParentChecklistStickerIds(new Set());
+        setParentCardId(null);
+        setParentChecklistGroups([]);
         return;
       }
       const parentCard = offlineCardsRef.current.find((c) => c.id === room.parent_card_id);
       if (!parentCard) {
-        setParentChecklistStickerIds(new Set());
+        setParentCardId(room.parent_card_id);
+        setParentChecklistGroups([]);
         return;
       }
-      const groups = normalizeChecklist(parentCard.checklist);
-      const sIds = new Set<string>();
-      groups.forEach((g) => {
-        if (g.sticker_id) sIds.add(g.sticker_id);
-      });
-      setParentChecklistStickerIds(sIds);
+      setParentCardId(room.parent_card_id);
+      setParentChecklistGroups(normalizeChecklist(parentCard.checklist));
       return;
     }
 
@@ -2216,41 +2369,72 @@ export const Canvas: React.FC<CanvasProps> = ({
     if (!supabase) return;
 
     try {
-      let parentCardId = roomsCache[currentRoomId]?.parent_card_id;
-      if (parentCardId === undefined) {
+      let resolvedParentCardId = roomsCache[currentRoomId]?.parent_card_id;
+      if (resolvedParentCardId === undefined) {
         const { data: roomData } = await supabase
           .from('rooms')
           .select('parent_card_id')
           .eq('id', currentRoomId)
           .maybeSingle();
-        parentCardId = roomData?.parent_card_id || null;
+        resolvedParentCardId = roomData?.parent_card_id || null;
       }
 
-      if (!parentCardId) {
-        setParentChecklistStickerIds(new Set());
+      if (!resolvedParentCardId) {
+        setParentCardId(null);
+        setParentChecklistGroups([]);
         return;
       }
 
       const { data: parentCardData } = await supabase
         .from('cards')
         .select('checklist')
-        .eq('id', parentCardId)
+        .eq('id', resolvedParentCardId)
         .maybeSingle();
 
-      const groups = normalizeChecklist(parentCardData?.checklist);
-      const sIds = new Set<string>();
-      groups.forEach((g) => {
-        if (g.sticker_id) sIds.add(g.sticker_id);
-      });
-      setParentChecklistStickerIds(sIds);
+      setParentCardId(resolvedParentCardId);
+      setParentChecklistGroups(normalizeChecklist(parentCardData?.checklist));
     } catch (err) {
       console.warn('Failed to update parent checklist sticker IDs:', err);
     }
   }, [currentRoomId, isOfflineDemo, roomsCache]);
 
+  const updateParentChecklistStickerIdsRef = useRef(updateParentChecklistStickerIds);
+  updateParentChecklistStickerIdsRef.current = updateParentChecklistStickerIds;
+
   useEffect(() => {
     updateParentChecklistStickerIds();
   }, [updateParentChecklistStickerIds]);
+
+  // Keep parent card checklist live-synced for checklist column stickers in this child room
+  useEffect(() => {
+    if (!parentCardId || isOfflineDemo) return;
+    const supabase = getSupabase();
+    if (!supabase) return;
+
+    const channel = supabase
+      .channel(`public:parent-checklist:${parentCardId}`)
+      .on(
+        'postgres_changes',
+        {
+          event: 'UPDATE',
+          schema: 'public',
+          table: 'cards',
+          filter: `id=eq.${parentCardId}`,
+        },
+        (payload) => {
+          if (pendingCardsRef.current.has(parentCardId)) return;
+          const updated = payload.new as any;
+          if (updated && 'checklist' in updated) {
+            setParentChecklistGroups(normalizeChecklist(updated.checklist));
+          }
+        }
+      )
+      .subscribe();
+
+    return () => {
+      supabase.removeChannel(channel);
+    };
+  }, [parentCardId, isOfflineDemo]);
 
 
   // ----------------------------------------------------
@@ -2761,7 +2945,7 @@ export const Canvas: React.FC<CanvasProps> = ({
   const [canRedo, setCanRedo] = useState(false);
 
   const checkActionLogState = useCallback(async () => {
-    if (isOfflineDemo || !currentRoomId || !userId) {
+    if (isOfflineDemo || !userId) {
       setCanUndo(false);
       setCanRedo(false);
       return;
@@ -2770,29 +2954,18 @@ export const Canvas: React.FC<CanvasProps> = ({
     if (!supabase) return;
 
     try {
-      const [undoRes, redoRes] = await Promise.all([
-        supabase
-          .from('action_log')
-          .select('id')
-          .eq('room_id', currentRoomId)
-          .eq('user_id', userId)
-          .eq('undone', false)
-          .limit(1),
-        supabase
-          .from('action_log')
-          .select('id')
-          .eq('room_id', currentRoomId)
-          .eq('user_id', userId)
-          .eq('undone', true)
-          .limit(1),
-      ]);
-
-      setCanUndo(Boolean(undoRes.data && undoRes.data.length > 0));
-      setCanRedo(Boolean(redoRes.data && redoRes.data.length > 0));
+      const { data, error } = await supabase.rpc('get_my_undo_state');
+      if (error) {
+        console.warn('Error checking get_my_undo_state:', error);
+        return;
+      }
+      const stateRow = Array.isArray(data) ? data[0] : data;
+      setCanUndo(Boolean(stateRow?.can_undo));
+      setCanRedo(Boolean(stateRow?.can_redo));
     } catch (err) {
       console.warn('Error checking action_log state:', err);
     }
-  }, [currentRoomId, isOfflineDemo, userId]);
+  }, [isOfflineDemo, userId]);
 
   useEffect(() => {
     checkActionLogState();
@@ -2828,6 +3001,106 @@ export const Canvas: React.FC<CanvasProps> = ({
       }
     },
     [currentRoomId, isOfflineDemo, checkActionLogState]
+  );
+
+  // ----------------------------------------------------
+  // Shared helper to create a note card (used by double-click & column "+ Add card")
+  // ----------------------------------------------------
+  const createNoteCardAt = useCallback(
+    async (worldX: number, worldY: number, stickerId: string | null = null) => {
+      if (!currentRoomId || !canEditRoom) return;
+
+      const tempId =
+        typeof crypto !== 'undefined' && crypto.randomUUID
+          ? crypto.randomUUID()
+          : `card-${Date.now()}`;
+      const defaultTitle = await getNextAvailableCardTitle(
+        currentRoomId,
+        null,
+        null,
+        cardsRef.current
+      );
+
+      const newCard: Card = {
+        id: tempId,
+        room_id: currentRoomId,
+        child_room_id: null,
+        title: defaultTitle,
+        body: '',
+        pos_x: worldX,
+        pos_y: worldY,
+        width: 240,
+        height: 72,
+        type: 'note',
+        status: null,
+        assignee_id: null,
+        sticker_id: stickerId,
+        start_at: new Date().toISOString(),
+        due_at: null,
+        has_start_time: false,
+        has_due_time: false,
+        created_by: userId || null,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      };
+
+      // Optimistically add to state
+      setCards((prev) => [...prev, newCard]);
+      setSelectedCardId(tempId);
+      setSelectedCardIds(new Set([tempId]));
+      setNewlyCreatedCardId(tempId);
+
+      if (isOfflineDemo) {
+        offlineCardsRef.current.push(newCard);
+        return;
+      }
+
+      const supabase = getSupabase();
+      if (!supabase) return;
+
+      setSyncStatus('saving');
+      try {
+        const { data, error } = await supabase
+          .from('cards')
+          .insert({
+            room_id: currentRoomId,
+            title: defaultTitle,
+            body: '',
+            pos_x: worldX,
+            pos_y: worldY,
+            width: 240,
+            height: 72,
+            type: 'note',
+            sticker_id: stickerId,
+            created_by: userId || null,
+          })
+          .select()
+          .single();
+
+        if (error) {
+          console.error('Error inserting card:', error);
+        } else if (data) {
+          setCards((prev) => {
+            const alreadyHasReal = prev.some((c) => c.id === data.id);
+            if (alreadyHasReal) return prev.filter((c) => c.id !== tempId);
+            return prev.map((c) => (c.id === tempId ? data : c));
+          });
+          setSelectedCardId((prev) => (prev === tempId ? data.id : prev));
+          setSelectedCardIds((prev) =>
+            prev.has(tempId)
+              ? new Set([...prev].map((id) => (id === tempId ? data.id : id)))
+              : prev
+          );
+          setNewlyCreatedCardId((prev) => (prev === tempId ? data.id : prev));
+          logCardAction('create', data.id, null, null);
+        }
+      } catch (err) {
+        console.error('Insert error:', err);
+      } finally {
+        setSyncStatus('synced');
+      }
+    },
+    [currentRoomId, canEditRoom, userId, isOfflineDemo, logCardAction]
   );
 
   // ----------------------------------------------------
@@ -2883,74 +3156,7 @@ export const Canvas: React.FC<CanvasProps> = ({
     const worldX = Math.round((clickScreenX - transform.x) / transform.scale);
     const worldY = Math.round((clickScreenY - transform.y) / transform.scale);
 
-    const tempId = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `card-${Date.now()}`;
-    const defaultTitle = await getNextAvailableCardTitle(currentRoomId, null, null, cards);
-
-    const newCard: Card = {
-      id: tempId,
-      room_id: currentRoomId,
-      child_room_id: null,
-      title: defaultTitle,
-      body: '',
-      pos_x: worldX,
-      pos_y: worldY,
-      width: 240,
-      height: 72,
-      type: 'note',
-      status: null,
-      assignee_id: null,
-      start_at: new Date().toISOString(),
-      due_at: null,
-      has_start_time: false,
-      has_due_time: false,
-      created_by: userId || null,
-      created_at: new Date().toISOString(),
-      updated_at: new Date().toISOString(),
-    };
-
-    // Optimistically add to state
-    setCards((prev) => [...prev, newCard]);
-    setSelectedCardId(tempId);
-    setNewlyCreatedCardId(tempId);
-
-    if (isOfflineDemo) {
-      offlineCardsRef.current.push(newCard);
-      return;
-    }
-
-    const supabase = getSupabase();
-    if (!supabase) return;
-
-    setSyncStatus('saving');
-    try {
-      const { data, error } = await supabase
-        .from('cards')
-        .insert({
-          room_id: currentRoomId,
-          title: defaultTitle,
-          body: '',
-          pos_x: worldX,
-          pos_y: worldY,
-          width: 240,
-          height: 72,
-          type: 'note',
-          created_by: userId || null,
-        })
-        .select()
-        .single();
-
-      if (error) {
-        console.error('Error inserting card:', error);
-      } else if (data) {
-        setCards((prev) => prev.map((c) => (c.id === tempId ? data : c)));
-        setNewlyCreatedCardId(data.id);
-        logCardAction('create', data.id, null, null);
-      }
-    } catch (err) {
-      console.error('Insert error:', err);
-    } finally {
-      setSyncStatus('synced');
-    }
+    await createNoteCardAt(worldX, worldY, null);
   };
 
   // Create Sticker (empty bounding box or around selected normal cards)
@@ -3068,17 +3274,29 @@ export const Canvas: React.FC<CanvasProps> = ({
     beforeSize?: { width: number; height: number; auto_height?: boolean },
     extraFields?: { auto_height?: boolean }
   ) => {
+    const existingTarget = cardsRef.current.find((c) => c.id === id);
+    const isColumnStickerResize = Boolean(
+      existingTarget && existingTarget.type === 'sticker' && existingTarget.sticker_layout === 'column'
+    );
+    const finalWidth = isColumnStickerResize ? Math.max(COLUMN_MIN_WIDTH, width) : width;
     const autoHeightValue = extraFields?.auto_height !== undefined ? extraFields.auto_height : false;
+
     setCards((prev) =>
       prev.map((c) =>
         c.id === id
-          ? {
-              ...c,
-              width,
-              height,
-              auto_height: autoHeightValue,
-              updated_at: new Date().toISOString(),
-            }
+          ? isColumnStickerResize
+            ? {
+                ...c,
+                width: finalWidth,
+                updated_at: new Date().toISOString(),
+              }
+            : {
+                ...c,
+                width: finalWidth,
+                height,
+                auto_height: autoHeightValue,
+                updated_at: new Date().toISOString(),
+              }
           : c
       )
     );
@@ -3086,9 +3304,11 @@ export const Canvas: React.FC<CanvasProps> = ({
     if (isOfflineDemo) {
       const card = offlineCardsRef.current.find((c) => c.id === id);
       if (card) {
-        card.width = width;
-        card.height = height;
-        card.auto_height = autoHeightValue;
+        card.width = finalWidth;
+        if (!isColumnStickerResize) {
+          card.height = height;
+          card.auto_height = autoHeightValue;
+        }
       }
       return;
     }
@@ -3098,44 +3318,57 @@ export const Canvas: React.FC<CanvasProps> = ({
 
     setSyncStatus('saving');
     try {
+      const updatePayload = isColumnStickerResize
+        ? {
+            width: finalWidth,
+            updated_at: new Date().toISOString(),
+          }
+        : {
+            width: finalWidth,
+            height,
+            auto_height: autoHeightValue,
+            updated_at: new Date().toISOString(),
+          };
       const { error } = await supabase
         .from('cards')
-        .update({
-          width,
-          height,
-          auto_height: autoHeightValue,
-          updated_at: new Date().toISOString(),
-        })
+        .update(updatePayload)
         .eq('id', id);
 
       if (error) {
         console.error('Error updating size:', error);
       } else if (
         beforeSize &&
-        (beforeSize.width !== width ||
-          beforeSize.height !== height ||
-          beforeSize.auto_height !== autoHeightValue)
+        (isColumnStickerResize
+          ? beforeSize.width !== finalWidth
+          : beforeSize.width !== finalWidth ||
+            beforeSize.height !== height ||
+            beforeSize.auto_height !== autoHeightValue)
       ) {
         logCardAction(
           'resize',
           id,
-          {
-            width: beforeSize.width,
-            height: beforeSize.height,
-            auto_height: beforeSize.auto_height,
-          },
-          { width, height, auto_height: autoHeightValue }
+          isColumnStickerResize
+            ? { width: beforeSize.width, height: beforeSize.height }
+            : {
+                width: beforeSize.width,
+                height: beforeSize.height,
+                auto_height: beforeSize.auto_height,
+              },
+          isColumnStickerResize
+            ? { width: finalWidth, height: beforeSize.height }
+            : { width: finalWidth, height, auto_height: autoHeightValue }
         );
       }
 
-      // Check if resized card belongs to a sticker and if the sticker needs to expand to fit it
-      const resizedCard = cardsRef.current.find((c) => c.id === id);
+      // Check if resized card belongs to a freeform sticker and if the sticker needs to expand to fit it
+      const effCardsSnapshot = effectiveCardsRef.current;
+      const resizedCard = effCardsSnapshot.find((c) => c.id === id) || cardsRef.current.find((c) => c.id === id);
       if (resizedCard && resizedCard.sticker_id) {
-        const parentSticker = cardsRef.current.find((s) => s.id === resizedCard.sticker_id);
-        if (parentSticker) {
+        const parentSticker = effCardsSnapshot.find((s) => s.id === resizedCard.sticker_id) || cardsRef.current.find((s) => s.id === resizedCard.sticker_id);
+        if (parentSticker && parentSticker.sticker_layout !== 'column') {
           const tempPosMap = new Map<string, { pos_x: number; pos_y: number; width?: number; height?: number }>();
-          tempPosMap.set(id, { pos_x: resizedCard.pos_x, pos_y: resizedCard.pos_y, width, height });
-          const bounds = computeExpandedStickerBounds(parentSticker, cardsRef.current, tempPosMap);
+          tempPosMap.set(id, { pos_x: resizedCard.pos_x, pos_y: resizedCard.pos_y, width: finalWidth, height });
+          const bounds = computeExpandedStickerBounds(parentSticker, effCardsSnapshot, tempPosMap);
           if (bounds.changed) {
             setCards((prev) =>
               prev.map((c) =>
@@ -3428,6 +3661,7 @@ export const Canvas: React.FC<CanvasProps> = ({
         'sticker_id',
         'sticker_color',
         'sticker_opacity',
+        'sticker_layout',
       ]);
 
       const dbPayload: Record<string, any> = {
@@ -3660,7 +3894,7 @@ export const Canvas: React.FC<CanvasProps> = ({
         const canvasBottom = (bottom - curY) / curScale;
 
         const intersectingIds = new Set<string>();
-        cardsRef.current.forEach((card) => {
+        effectiveCardsRef.current.forEach((card) => {
           const cardW = card.width || 240;
           const cardH = card.height || 72;
           const cardLeft = card.pos_x;
@@ -3765,6 +3999,43 @@ export const Canvas: React.FC<CanvasProps> = ({
     window.addEventListener('pointerup', handlePointerUp);
     window.addEventListener('pointercancel', handlePointerUp);
   };
+
+  const handleCanvasPointerMove = useCallback(
+    (e: React.PointerEvent) => {
+      if (draggingCardIdsRef.current.size > 0 || panStartRef.current) {
+        if (hoveredStickerIdRef.current !== null) {
+          setHoveredStickerId(null);
+        }
+        return;
+      }
+      const targetEl = e.target as HTMLElement | null;
+      const isOnCanvasSurface = Boolean(
+        targetEl === containerRef.current ||
+          targetEl?.dataset?.canvasBg === 'true' ||
+          cardsContainerRef.current?.contains(targetEl)
+      );
+      if (!isOnCanvasSurface) {
+        if (hoveredStickerIdRef.current !== null) {
+          setHoveredStickerId(null);
+        }
+        return;
+      }
+      const tr = transformRef.current;
+      const canvasX = (e.clientX - tr.x) / tr.scale;
+      const canvasY = (e.clientY - tr.y) / tr.scale;
+      const nextId = findStickerAtCanvasCoords(canvasX, canvasY);
+      if (nextId !== hoveredStickerIdRef.current) {
+        setHoveredStickerId(nextId);
+      }
+    },
+    [findStickerAtCanvasCoords]
+  );
+
+  const handleCanvasPointerLeave = useCallback(() => {
+    if (hoveredStickerIdRef.current !== null) {
+      setHoveredStickerId(null);
+    }
+  }, []);
 
   const handleTouchStart = (e: React.TouchEvent) => {
     cameraController.cancel();
@@ -3892,10 +4163,10 @@ export const Canvas: React.FC<CanvasProps> = ({
 
   // Key H - "Show All" (Fit all cards in current room with ~10% margin)
   const handleShowAllCards = useCallback(() => {
-    if (cards.length === 0) return;
-    const homeCam = calculateHomeView(cards);
+    if (effectiveCards.length === 0) return;
+    const homeCam = calculateHomeView(effectiveCards);
     animateCameraTo(homeCam);
-  }, [cards, animateCameraTo]);
+  }, [effectiveCards, animateCameraTo]);
 
   // Minimap Navigation: smoothly center camera on clicked world coordinate without changing zoom
   const handleMinimapNavigate = useCallback(
@@ -3924,7 +4195,7 @@ export const Canvas: React.FC<CanvasProps> = ({
     (specificCard?: Card) => {
       const target =
         specificCard ||
-        (selectedCardId ? cards.find((c) => c.id === selectedCardId) : undefined);
+        (selectedCardId ? effectiveCards.find((c) => c.id === selectedCardId) : undefined);
       if (!target) return;
 
       const cardWidth = target.width || 240;
@@ -3946,19 +4217,19 @@ export const Canvas: React.FC<CanvasProps> = ({
         scale: targetScale,
       });
     },
-    [selectedCardId, cards, animateCameraTo]
+    [selectedCardId, effectiveCards, animateCameraTo]
   );
 
   // Focus on a card by ID when clicked in Agent Chat sources
   const handleFocusCardById = useCallback(
     (cardId: string) => {
-      const targetCard = cards.find((c) => c.id === cardId);
+      const targetCard = effectiveCards.find((c) => c.id === cardId);
       if (targetCard) {
         setSelectedCardId(targetCard.id);
         handleFocusOnCard(targetCard);
       }
     },
-    [cards, handleFocusOnCard]
+    [effectiveCards, handleFocusOnCard]
   );
 
   // Effective selected card IDs in current room (excluding shared pins and stickers)
@@ -3989,7 +4260,7 @@ export const Canvas: React.FC<CanvasProps> = ({
           }
 
           const rawCardIds = Array.isArray(act.card_ids) ? act.card_ids : [];
-          const currentRoomCards = cardsRef.current;
+          const currentRoomCards = effectiveCardsRef.current;
           const validCardIds = rawCardIds.filter((id) => currentRoomCards.some((c) => c.id === id));
 
           if (rawCardIds.length === 0) {
@@ -4139,8 +4410,8 @@ export const Canvas: React.FC<CanvasProps> = ({
 
   // Reload cards for current room (e.g. after AI agent creates a card) and focus camera on newly created card
   const reloadCurrentRoomCards = useCallback(
-    async (newCardId?: string | null) => {
-      if (!currentRoomId) return;
+    async (newCardId?: string | null): Promise<Card[] | undefined> => {
+      if (!currentRoomId) return undefined;
 
       const seq = ++reloadSeqRef.current;
 
@@ -4156,11 +4427,11 @@ export const Canvas: React.FC<CanvasProps> = ({
             handleFocusOnCard(target);
           }
         }
-        return;
+        return roomCards;
       }
 
       const supabase = getSupabase();
-      if (!supabase) return;
+      if (!supabase) return undefined;
 
       try {
         const { data, error } = await supabase
@@ -4172,14 +4443,15 @@ export const Canvas: React.FC<CanvasProps> = ({
 
         // Task 3b: Discard stale race responses
         if (seq !== reloadSeqRef.current) {
-          return;
+          return undefined;
         }
 
         if (error) {
           console.error('Error reloading cards for room:', error);
+          return undefined;
         } else if (data) {
           // Task 2a: Filter out tombstones
-          const filteredData = data.filter((c: any) => !isRecentlyDeleted(c.id));
+          const filteredData = data.filter((c: any) => !isRecentlyDeleted(c.id)) as Card[];
 
           // Task 3a: Preserve media and attachments from previous state for cards with same id
           setCards((prev) => {
@@ -4240,6 +4512,7 @@ export const Canvas: React.FC<CanvasProps> = ({
           existingEntry.cards = filteredData;
           existingEntry.savedAt = Date.now();
           setRoomMemoryCache(currentRoomId, existingEntry);
+          return filteredData;
         }
       } catch (err) {
         console.error('Unexpected error reloading cards:', err);
@@ -4247,53 +4520,287 @@ export const Canvas: React.FC<CanvasProps> = ({
         updateParentChecklistStickerIds();
         checkActionLogState();
       }
+      return undefined;
     },
     [currentRoomId, isOfflineDemo, handleFocusOnCard, checkActionLogState, isRecentlyDeleted, userId, updateParentChecklistStickerIds]
   );
 
+  // Add a card directly inside a column sticker via its footer "+" button
+  const handleAddCardToColumn = useCallback(
+    async (stickerId: string) => {
+      if (!currentRoomId || !canEditRoom) return;
+      const sticker = effectiveCardsRef.current.find(
+        (c) => c.id === stickerId && c.type === 'sticker' && !c.deleted_at
+      );
+      if (!sticker) return;
+
+      const listMeta = checklistStickerMapRef.current.get(stickerId);
+      if (listMeta) {
+        if (isOfflineDemo) {
+          const columnMembers = sortChecklistAwareMembers(
+            effectiveCardsRef.current.filter(
+              (m) => m.type !== 'sticker' && !m.deleted_at && m.sticker_id === stickerId
+            ),
+            checklistOrderByStickerRef.current.get(stickerId)
+          );
+          const posX = Math.round(sticker.pos_x + STICKER_PADDING);
+          const posY =
+            columnMembers.length > 0
+              ? (() => {
+                  const last = columnMembers[columnMembers.length - 1];
+                  const measuredH = measuredHeightsRef.current.get(last.id);
+                  const lastH =
+                    measuredH && measuredH > 0
+                      ? measuredH
+                      : last.height || (last.type === 'task' ? 110 : 80);
+                  return Math.round(last.pos_y + lastH + COLUMN_CARD_GAP);
+                })()
+              : Math.round(sticker.pos_y + STICKER_HEADER_HEIGHT + STICKER_PADDING);
+          await createNoteCardAt(posX, posY, stickerId);
+          return;
+        }
+
+        setSyncStatus('saving');
+        try {
+          const res = await addChecklistItem({
+            cardId: listMeta.parentCardId,
+            userId,
+            listId: listMeta.listId,
+            text: '',
+            position: null,
+            isTask: false,
+            logRoomId: currentRoomId,
+          });
+          if (res?.card_id) {
+            setNewlyCreatedCardId(res.card_id);
+            setSelectedCardId(res.card_id);
+            setSelectedCardIds(new Set([res.card_id]));
+          }
+          await reloadCurrentRoomCards();
+        } catch (err: any) {
+          console.error('Failed to add card to checklist column:', err);
+          showToast(translateDbError(err));
+        } finally {
+          setSyncStatus('synced');
+          checkActionLogState();
+        }
+        return;
+      }
+
+      const columnMembers = sortChecklistAwareMembers(
+        effectiveCardsRef.current.filter(
+          (m) => m.type !== 'sticker' && !m.deleted_at && m.sticker_id === stickerId
+        ),
+        checklistOrderByStickerRef.current.get(stickerId)
+      );
+      const posX = Math.round(sticker.pos_x + STICKER_PADDING);
+      const posY =
+        columnMembers.length > 0
+          ? (() => {
+              const last = columnMembers[columnMembers.length - 1];
+              const measuredH = measuredHeightsRef.current.get(last.id);
+              const lastH =
+                measuredH && measuredH > 0
+                  ? measuredH
+                  : last.height || (last.type === 'task' ? 110 : 80);
+              return Math.round(last.pos_y + lastH + COLUMN_CARD_GAP);
+            })()
+          : Math.round(sticker.pos_y + STICKER_HEADER_HEIGHT + STICKER_PADDING);
+
+      await createNoteCardAt(posX, posY, stickerId);
+    },
+    [
+      currentRoomId,
+      canEditRoom,
+      isOfflineDemo,
+      userId,
+      createNoteCardAt,
+      reloadCurrentRoomCards,
+      showToast,
+      checkActionLogState,
+    ]
+  );
+
   // ----------------------------------------------------
-  // Undo / Redo Actions
+  // Undo / Redo Actions (Global User History)
   // ----------------------------------------------------
-  const handleUndo = useCallback(async () => {
-    if (isOfflineDemo || !currentRoomId) return;
-    const supabase = getSupabase();
-    if (!supabase) return;
+  const highlightDoorForMs = useCallback((doorId: string, durationMs = 1500) => {
+    setHighlightedCardIds(new Set([doorId]));
+    if (highlightTimerRef.current) {
+      window.clearTimeout(highlightTimerRef.current);
+    }
+    highlightTimerRef.current = window.setTimeout(() => {
+      setHighlightedCardIds(new Set());
+      highlightTimerRef.current = null;
+    }, durationMs);
+  }, []);
 
-    const prevCardIds = new Set(cardsRef.current.map((c) => c.id));
+  const formatUndoRedoToast = useCallback(
+    (
+      mode: 'undo' | 'redo',
+      result: any,
+      counts: { restoredCount?: number; removedCount?: number }
+    ): string => {
+      const actionType = typeof result === 'object' ? result.action_type : null;
+      const targetCard = typeof result === 'object' ? (result.target_card || result.card) : null;
+      const cardType = result?.card_type || result?.type || targetCard?.type;
 
-    try {
-      const { data, error } = await supabase.rpc('undo_last_action', {
-        target_room_id: currentRoomId,
-        p_user_id: userId,
-      });
-      if (error) {
-        console.warn('undo_last_action error:', error);
-        showToast(t("toasts.undoError"));
-      } else if (!data || (typeof data === 'object' && (data as any).success === false)) {
-        showToast(t("toasts.nothingToUndo"));
-      } else {
-        const actionType = typeof data === 'object' ? (data as any).action_type : null;
-        const targetCard = typeof data === 'object' ? ((data as any).target_card || (data as any).card) : null;
-        const cardType = (data as any)?.card_type || (data as any)?.type || targetCard?.type;
+      if (mode === 'undo') {
+        if (actionType) {
+          switch (actionType) {
+            case 'create':
+              return cardType === 'sticker' ? t('toasts.createStickerUndone') : t('toasts.createCardUndone');
+            case 'batch_create':
+              return t('toasts.createCardsUndone');
+            case 'delete':
+              return cardType === 'sticker' ? t('toasts.deleteStickerUndone') : t('toasts.deleteCardUndone');
+            case 'batch_delete':
+              return t('toasts.deleteUndone');
+            case 'update':
+              return t('toasts.changeCardUndone');
+            case 'move':
+              return t('toasts.moveCardUndone');
+            case 'batch_update':
+              return (counts.restoredCount || 0) > 0 ? t('toasts.deleteUndone') : t('toasts.undone');
+            case 'resize':
+              return t('toasts.resizeCardUndone');
+            case 'merge':
+              return t('toasts.mergeCardsUndone');
+            case 'group':
+              return t('toasts.groupCardsUndone');
+            case 'duplicate':
+              return t('toasts.duplicateCardsUndone');
+            case 'attachment_delete':
+              return t('toasts.deleteAttachmentUndone');
+            case 'cover_replace':
+              return t('toasts.replaceCoverUndone');
+            case 'cover_recrop':
+              return t('toasts.cropUndone');
+            case 'item_extract':
+              return t('toasts.extractItemUndone');
+            case 'item_absorb':
+              return t('toasts.convertCardsToItemsUndone');
+            case 'item_move':
+            case 'checklist_move':
+            case 'move_checklist_item':
+              return t('toasts.moveItemUndone');
+            case 'delete_checklist_list':
+            case 'delete_list':
+            case 'checklist_list_delete':
+            case 'checklist_delete':
+              return t('toasts.deleteUndone');
+            case 'add_checklist_list':
+            case 'add_list':
+            case 'checklist_list_add':
+              return t('toasts.createListUndone');
+            default:
+              return t('toasts.actionUndoneNamed', { type: actionType });
+          }
+        }
+        if (typeof result === 'object' && result.message) return result.message;
+        if (typeof result === 'string' && result.trim()) return result;
+        return t('toasts.actionUndone');
+      }
 
-        // If duplicate was undone: immediately remove duplicated cards from local state and selection
-        if (actionType === 'duplicate') {
+      if (actionType) {
+        switch (actionType) {
+          case 'create':
+            return cardType === 'sticker' ? t('toasts.createStickerRedone') : t('toasts.createCardRedone');
+          case 'batch_create':
+            return t('toasts.createCardsRedone');
+          case 'delete':
+            return cardType === 'sticker' ? t('toasts.deleteStickerRedone') : t('toasts.deleteCardRedone');
+          case 'batch_delete':
+            return t('toasts.deleteRedone');
+          case 'update':
+            return t('toasts.changeCardRedone');
+          case 'move':
+            return t('toasts.moveCardRedone');
+          case 'batch_update':
+            return (counts.removedCount || 0) > 0 ? t('toasts.deleteRedone') : t('toasts.changeCardsRedone');
+          case 'resize':
+            return t('toasts.resizeCardRedone');
+          case 'merge':
+            return t('toasts.mergeCardsRedone');
+          case 'group':
+            return t('toasts.groupCardsRedone');
+          case 'duplicate':
+            return t('toasts.duplicateCardsRedone');
+          case 'attachment_delete':
+            return t('toasts.deleteAttachmentRedone');
+          case 'cover_replace':
+            return t('toasts.replaceCoverRedone');
+          case 'cover_recrop':
+            return t('toasts.cropRedone');
+          case 'item_extract':
+            return t('toasts.extractItemRedone');
+          case 'item_absorb':
+            return t('toasts.convertCardsToItemsRedone');
+          case 'item_move':
+          case 'checklist_move':
+          case 'move_checklist_item':
+            return t('toasts.moveItemRedone');
+          case 'delete_checklist_list':
+          case 'delete_list':
+          case 'checklist_list_delete':
+          case 'checklist_delete':
+            return t('toasts.deleteRedone');
+          case 'add_checklist_list':
+          case 'add_list':
+          case 'checklist_list_add':
+            return t('toasts.createListRedone');
+          default:
+            return t('toasts.actionRedoneNamed', { type: actionType });
+        }
+      }
+      if (typeof result === 'object' && result.message) return result.message;
+      if (typeof result === 'string' && result.trim()) return result;
+      return t('toasts.actionRedone');
+    },
+    [t]
+  );
+
+  const handleUndoRedoResult = useCallback(
+    async (mode: 'undo' | 'redo', rawResult: any, prevCardIds: Set<string>) => {
+      const supabase = getSupabase();
+      const result = Array.isArray(rawResult) ? (rawResult[0] ?? null) : rawResult;
+
+      if (!result || (typeof result === 'object' && result.success === false)) {
+        showToast(t(mode === 'undo' ? 'toasts.nothingToUndo' : 'toasts.nothingToRedo'));
+        return;
+      }
+
+      const activeRoomId = currentRoomIdRef.current;
+      const actionType = typeof result === 'object' ? result.action_type : null;
+      const actionCardId: string | null =
+        typeof result === 'object' && typeof result.card_id === 'string' && result.card_id
+          ? result.card_id
+          : null;
+      const actionRoomId: string | null =
+        typeof result === 'object' && typeof result.room_id === 'string' && result.room_id
+          ? result.room_id
+          : null;
+
+      // Case a) Current room (or missing room_id)
+      if (!actionRoomId || actionRoomId === activeRoomId) {
+        if (mode === 'undo' && actionType === 'duplicate') {
           const duplicateIds = new Set<string>();
           const addId = (id: any) => {
             if (typeof id === 'string' && id) duplicateIds.add(id);
           };
-          if (Array.isArray((data as any).card_ids)) (data as any).card_ids.forEach(addId);
-          if (Array.isArray((data as any).deleted_card_ids)) (data as any).deleted_card_ids.forEach(addId);
-          if (Array.isArray((data as any).new_card_ids)) (data as any).new_card_ids.forEach(addId);
-          if (typeof (data as any).card_id === 'string') addId((data as any).card_id);
+          const targetCard = typeof result === 'object' ? (result.target_card || result.card) : null;
+          if (Array.isArray(result.card_ids)) result.card_ids.forEach(addId);
+          if (Array.isArray(result.deleted_card_ids)) result.deleted_card_ids.forEach(addId);
+          if (Array.isArray(result.new_card_ids)) result.new_card_ids.forEach(addId);
+          if (typeof result.card_id === 'string') addId(result.card_id);
           if (targetCard?.id) addId(targetCard.id);
-          if (Array.isArray((data as any).pairs)) {
-            (data as any).pairs.forEach((p: any) => {
+          if (Array.isArray(result.pairs)) {
+            result.pairs.forEach((p: any) => {
               if (p?.new_id) addId(p.new_id);
             });
           }
-          if ((data as any).after_state) {
-            const st = (data as any).after_state;
+          if (result.after_state) {
+            const st = result.after_state;
             if (Array.isArray(st.card_ids)) st.card_ids.forEach(addId);
             if (Array.isArray(st.new_card_ids)) st.new_card_ids.forEach(addId);
             if (Array.isArray(st.pairs)) {
@@ -4321,232 +4828,580 @@ export const Canvas: React.FC<CanvasProps> = ({
 
         recentlyDeletedRef.current.clear();
         triggerCardPositionAnimation(cardsRef.current.map((c) => c.id));
-        await reloadCurrentRoomCards();
+        const freshCards = await reloadCurrentRoomCards();
         if (isPersonalRoot) {
           fetchSharedRoomsRef.current();
         }
-        const restoredCount = cardsRef.current.filter((c) => !prevCardIds.has(c.id)).length;
-        let msg = t('toasts.actionUndone');
 
-        if (actionType) {
-          switch (actionType) {
-            case 'create':
-              msg = cardType === 'sticker' ? t('toasts.createStickerUndone') : t('toasts.createCardUndone');
-              break;
-            case 'batch_create':
-              msg = t('toasts.createCardsUndone');
-              break;
-            case 'delete':
-              msg = cardType === 'sticker' ? t('toasts.deleteStickerUndone') : t('toasts.deleteCardUndone');
-              break;
-            case 'batch_delete':
-              msg = t('toasts.deleteUndone');
-              break;
-            case 'update':
-              msg = t('toasts.changeCardUndone');
-              break;
-            case 'move':
-              msg = t('toasts.moveCardUndone');
-              break;
-            case 'batch_update':
-              msg = restoredCount > 0 ? t('toasts.deleteUndone') : t('toasts.undone');
-              break;
-            case 'resize':
-              msg = t('toasts.resizeCardUndone');
-              break;
-            case 'merge':
-              msg = t('toasts.mergeCardsUndone');
-              break;
-            case 'group':
-              msg = t('toasts.groupCardsUndone');
-              break;
-            case 'duplicate':
-              msg = t('toasts.duplicateCardsUndone');
-              break;
-            case 'attachment_delete':
-              msg = t('toasts.deleteAttachmentUndone');
-              break;
-            case 'cover_replace':
-              msg = t('toasts.replaceCoverUndone');
-              break;
-            case 'cover_recrop':
-              msg = t('toasts.cropUndone');
-              break;
-            case 'item_extract':
-              msg = t('toasts.extractItemUndone');
-              break;
-            case 'item_absorb':
-              msg = t('toasts.convertCardsToItemsUndone');
-              break;
-            case 'item_move':
-            case 'checklist_move':
-            case 'move_checklist_item':
-              msg = t('toasts.moveItemUndone');
-              break;
-            case 'delete_checklist_list':
-            case 'delete_list':
-            case 'checklist_list_delete':
-            case 'checklist_delete':
-              msg = t('toasts.deleteUndone');
-              break;
-            case 'add_checklist_list':
-            case 'add_list':
-            case 'checklist_list_add':
-              msg = t('toasts.createListUndone');
-              break;
-            default:
-              msg = t('toasts.actionUndoneNamed', { type: actionType });
-          }
-        } else if (typeof data === 'object' && (data as any).message) {
-          msg = (data as any).message;
-        } else if (typeof data === 'string' && data.trim()) {
-          msg = data;
+        const latestCards = freshCards ?? cardsRef.current;
+        const currentCardIds = new Set(latestCards.map((c) => c.id));
+        const restoredIds = latestCards.filter((c) => !prevCardIds.has(c.id)).map((c) => c.id);
+        const restoredCount = restoredIds.length;
+        const removedCount = Array.from(prevCardIds).filter((id) => !currentCardIds.has(id)).length;
+
+        if (mode === 'redo' && actionType === 'duplicate' && restoredIds.length > 0) {
+          setSelectedCardIds(new Set(restoredIds));
+          setSelectedCardId(restoredIds[0] || null);
         }
-        showToast(msg);
-      }
-    } catch (err) {
-      console.error('Failed to undo:', err);
-      showToast(t("toasts.undoError"));
-    } finally {
-      checkActionLogState();
-    }
-  }, [currentRoomId, isOfflineDemo, userId, reloadCurrentRoomCards, showToast, checkActionLogState, selectedCardIds]);
 
-  const handleRedo = useCallback(async () => {
-    if (isOfflineDemo || !currentRoomId) return;
+        if (actionCardId && currentCardIds.has(actionCardId)) {
+          setTimeout(() => {
+            if (currentRoomIdRef.current !== activeRoomId) return;
+            cameraController.flyToCards([actionCardId], { force: false });
+          }, 80);
+        }
+
+        showToast(formatUndoRedoToast(mode, result, { restoredCount, removedCount }));
+        return;
+      }
+
+      // Room differs from current room: resolve full breadcrumb hierarchy
+      const knownSharedIds = sharedPinsRef.current
+        .map((p) => p.target_room_id || p.child_room_id)
+        .filter(Boolean) as string[];
+
+      let accessibleRoom: { id: string; title?: string | null } | null = null;
+      if (supabase) {
+        try {
+          const { data: roomRow, error: roomErr } = await supabase
+            .from('rooms')
+            .select('id, title')
+            .eq('id', actionRoomId)
+            .maybeSingle();
+          if (!roomErr && roomRow) {
+            accessibleRoom = roomRow as { id: string; title?: string | null };
+          }
+        } catch {
+          accessibleRoom = null;
+        }
+      }
+
+      let trail: BreadcrumbItem[] = [];
+      try {
+        trail = await resolveRoomBreadcrumbs(
+          actionRoomId,
+          false,
+          offlineRoomsRef.current,
+          offlineCardsRef.current,
+          roomsCacheRef.current,
+          (room) => setRoomsCache((prev) => ({ ...prev, [room.id]: room })),
+          userRootRoomIdRef.current,
+          knownSharedIds
+        );
+      } catch {
+        trail = [];
+      }
+
+      const isValidChain =
+        Boolean(accessibleRoom) &&
+        trail.length > 0 &&
+        trail[trail.length - 1]?.roomId === actionRoomId;
+
+      const resolvedTitle =
+        accessibleRoom?.title?.trim() ||
+        trail[trail.length - 1]?.title ||
+        roomsCacheRef.current[actionRoomId]?.title?.trim() ||
+        '';
+      const roomToastMsg = resolvedTitle
+        ? t(mode === 'undo' ? 'toasts.undoneInRoom' : 'toasts.redoneInRoom', { title: resolvedTitle })
+        : t(mode === 'undo' ? 'toasts.actionUndone' : 'toasts.actionRedone');
+
+      // Inaccessible room or broken chain: toast only, no navigation
+      if (!isValidChain) {
+        showToast(roomToastMsg);
+        return;
+      }
+
+      const curIdx = activeRoomId ? trail.findIndex((item) => item.roomId === activeRoomId) : -1;
+      const isInsideCurrentRoom = curIdx !== -1 && curIdx < trail.length - 1;
+
+      // Case b) Room is inside currentRoomId: stay here, reload room + door preview, fly camera to door (force: false), highlight 1.5s
+      if (isInsideCurrentRoom) {
+        const nextRoomId = trail[curIdx + 1]?.roomId;
+        recentlyDeletedRef.current.clear();
+        const freshCards = await reloadCurrentRoomCards();
+        if (isPersonalRoot) {
+          await fetchSharedRoomsRef.current();
+        }
+        if (nextRoomId && userId) {
+          fetchRoomsPreview([nextRoomId], userId).then((previews) => {
+            if (previews && currentRoomIdRef.current === activeRoomId) {
+              setRoomPreviews((prev) => ({ ...prev, ...previews }));
+            }
+          });
+        }
+
+        const candidateCards = freshCards ?? effectiveCardsRef.current;
+        const cardDoor = nextRoomId
+          ? candidateCards.find((c) => !c.deleted_at && c.child_room_id === nextRoomId)
+          : undefined;
+        const pinDoor =
+          !cardDoor && isPersonalRoot && nextRoomId
+            ? sharedPinsRef.current.find((p) => (p.target_room_id || p.child_room_id) === nextRoomId)
+            : undefined;
+        const doorId = cardDoor?.id || pinDoor?.id || null;
+
+        if (doorId) {
+          setTimeout(() => {
+            if (currentRoomIdRef.current !== activeRoomId) return;
+            cameraController.flyToCards([doorId], { force: false });
+            highlightDoorForMs(doorId, 1500);
+          }, 80);
+        }
+
+        showToast(
+          t(mode === 'undo' ? 'toasts.undoneInRoom' : 'toasts.redoneInRoom', {
+            title: resolvedTitle || t('common.untitled', 'Untitled'),
+          })
+        );
+        return;
+      }
+
+      // Case c) Room is above current room or in another branch: navigate like My Tasks
+      roomMemoryCache.delete(actionRoomId);
+
+      let targetCard: Card | null = null;
+      if (actionCardId && supabase) {
+        try {
+          const { data: fetchedCard } = await supabase
+            .from('cards')
+            .select('*')
+            .eq('id', actionCardId)
+            .eq('room_id', actionRoomId)
+            .is('deleted_at', null)
+            .maybeSingle();
+          if (fetchedCard) {
+            targetCard = fetchedCard as Card;
+          }
+        } catch {
+          targetCard = null;
+        }
+      }
+
+      setBreadcrumbs(trail);
+      const historyStack = trail.slice(0, -1).map((item) => item.roomId);
+      setRoomHistory(historyStack);
+      pendingCardFocusRef.current = targetCard;
+      saveCurrentCameraNow();
+      switchToRoom(actionRoomId, false);
+      if (targetCard) {
+        setSelectedCardId(targetCard.id);
+        setSelectedCardIds(new Set([targetCard.id]));
+      }
+
+      showToast(
+        t(mode === 'undo' ? 'toasts.undoneInRoom' : 'toasts.redoneInRoom', {
+          title: resolvedTitle || t('common.untitled', 'Untitled'),
+        })
+      );
+    },
+    [
+      t,
+      showToast,
+      selectedCardIds,
+      triggerCardPositionAnimation,
+      reloadCurrentRoomCards,
+      isPersonalRoot,
+      userId,
+      highlightDoorForMs,
+      saveCurrentCameraNow,
+      switchToRoom,
+      formatUndoRedoToast,
+    ]
+  );
+
+  const handleUndo = useCallback(async () => {
+    if (isOfflineDemo || !userId) return;
     const supabase = getSupabase();
     if (!supabase) return;
 
     const prevCardIds = new Set(cardsRef.current.map((c) => c.id));
 
     try {
-      const { data, error } = await supabase.rpc('redo_last_action', {
-        target_room_id: currentRoomId,
-        p_user_id: userId,
-      });
+      const { data, error } = await supabase.rpc('undo_my_last_action');
       if (error) {
-        console.warn('redo_last_action error:', error);
-        showToast(t("toasts.redoError"));
-      } else if (!data || (typeof data === 'object' && (data as any).success === false)) {
-        showToast(t("toasts.nothingToRedo"));
-      } else {
-        recentlyDeletedRef.current.clear();
-        triggerCardPositionAnimation(cardsRef.current.map((c) => c.id));
-        await reloadCurrentRoomCards();
-        if (isPersonalRoot) {
-          fetchSharedRoomsRef.current();
-        }
-        const currentCardIds = new Set(cardsRef.current.map((c) => c.id));
-        const restoredIds = cardsRef.current.filter((c) => !prevCardIds.has(c.id)).map((c) => c.id);
-        const removedCount = Array.from(prevCardIds).filter((id) => !currentCardIds.has(id)).length;
-        let msg = t('toasts.actionRedone');
-        const actionType = typeof data === 'object' ? (data as any).action_type : null;
-        const targetCard = typeof data === 'object' ? ((data as any).target_card || (data as any).card) : null;
-        const cardType = (data as any)?.card_type || (data as any)?.type || targetCard?.type;
-
-        if (actionType) {
-          switch (actionType) {
-            case 'create':
-              msg = cardType === 'sticker' ? t('toasts.createStickerRedone') : t('toasts.createCardRedone');
-              break;
-            case 'batch_create':
-              msg = t('toasts.createCardsRedone');
-              break;
-            case 'delete':
-              msg = cardType === 'sticker' ? t('toasts.deleteStickerRedone') : t('toasts.deleteCardRedone');
-              break;
-            case 'batch_delete':
-              msg = t('toasts.deleteRedone');
-              break;
-            case 'update':
-              msg = t('toasts.changeCardRedone');
-              break;
-            case 'move':
-              msg = t('toasts.moveCardRedone');
-              break;
-            case 'batch_update':
-              msg = removedCount > 0 ? t('toasts.deleteRedone') : t('toasts.changeCardsRedone');
-              break;
-            case 'resize':
-              msg = t('toasts.resizeCardRedone');
-              break;
-            case 'merge':
-              msg = t('toasts.mergeCardsRedone');
-              break;
-            case 'group':
-              msg = t('toasts.groupCardsRedone');
-              break;
-            case 'duplicate':
-              msg = t('toasts.duplicateCardsRedone');
-              if (restoredIds.length > 0) {
-                setSelectedCardIds(new Set(restoredIds));
-                setSelectedCardId(restoredIds[0] || null);
-              }
-              break;
-            case 'attachment_delete':
-              msg = t('toasts.deleteAttachmentRedone');
-              break;
-            case 'cover_replace':
-              msg = t('toasts.replaceCoverRedone');
-              break;
-            case 'cover_recrop':
-              msg = t('toasts.cropRedone');
-              break;
-            case 'item_extract':
-              msg = t('toasts.extractItemRedone');
-              break;
-            case 'item_absorb':
-              msg = t('toasts.convertCardsToItemsRedone');
-              break;
-            case 'item_move':
-            case 'checklist_move':
-            case 'move_checklist_item':
-              msg = t('toasts.moveItemRedone');
-              break;
-            case 'delete_checklist_list':
-            case 'delete_list':
-            case 'checklist_list_delete':
-            case 'checklist_delete':
-              msg = t('toasts.deleteRedone');
-              break;
-            case 'add_checklist_list':
-            case 'add_list':
-            case 'checklist_list_add':
-              msg = t('toasts.createListRedone');
-              break;
-            default:
-              msg = t('toasts.actionRedoneNamed', { type: actionType });
-          }
-        } else if (typeof data === 'object' && (data as any).message) {
-          msg = (data as any).message;
-        } else if (typeof data === 'string' && data.trim()) {
-          msg = data;
-        }
-        showToast(msg);
+        console.warn('undo_my_last_action error:', error);
+        showToast(translateDbError(error) || t('toasts.undoError'));
+        return;
       }
+      await handleUndoRedoResult('undo', data, prevCardIds);
     } catch (err) {
-      console.error('Failed to redo:', err);
-      showToast(t("toasts.redoError"));
+      console.error('Failed to undo:', err);
+      showToast(t('toasts.undoError'));
     } finally {
       checkActionLogState();
     }
-  }, [currentRoomId, isOfflineDemo, userId, reloadCurrentRoomCards, showToast, checkActionLogState]);
+  }, [isOfflineDemo, userId, showToast, t, handleUndoRedoResult, checkActionLogState]);
 
-  // Unified card & sticker deletion via single RPC delete_cards
+  const handleRedo = useCallback(async () => {
+    if (isOfflineDemo || !userId) return;
+    const supabase = getSupabase();
+    if (!supabase) return;
+
+    const prevCardIds = new Set(cardsRef.current.map((c) => c.id));
+
+    try {
+      const { data, error } = await supabase.rpc('redo_my_last_action');
+      if (error) {
+        console.warn('redo_my_last_action error:', error);
+        showToast(translateDbError(error) || t('toasts.redoError'));
+        return;
+      }
+      await handleUndoRedoResult('redo', data, prevCardIds);
+    } catch (err) {
+      console.error('Failed to redo:', err);
+      showToast(t('toasts.redoError'));
+    } finally {
+      checkActionLogState();
+    }
+  }, [isOfflineDemo, userId, showToast, t, handleUndoRedoResult, checkActionLogState]);
+
+  // Switch sticker between 'free' and 'column' modes via set_sticker_layout RPC
+  const handleSetStickerLayout = useCallback(
+    async (stickerId: string, nextLayout: StickerLayout) => {
+      if (!canEditRoom || !currentRoomId) return;
+      const prevRawCards = cardsRef.current;
+      const rawSticker = prevRawCards.find((c) => c.id === stickerId && c.type === 'sticker');
+      if (!rawSticker) return;
+      const currentLayout: StickerLayout = rawSticker.sticker_layout === 'column' ? 'column' : 'free';
+      if (currentLayout === nextLayout) return;
+
+      const prevEffCards = effectiveCardsRef.current;
+      const effSticker = prevEffCards.find((c) => c.id === stickerId) || rawSticker;
+      const rawMembers = prevRawCards.filter(
+        (c) => c.sticker_id === stickerId && c.type !== 'sticker' && !c.deleted_at
+      );
+
+      type LayoutMove = { id: string; pos_x?: number; pos_y?: number; width?: number; height?: number };
+      const p_moves: LayoutMove[] = [];
+
+      if (nextLayout === 'column') {
+        const stickerW = Math.max(COLUMN_MIN_WIDTH, rawSticker.width || 480);
+        if (stickerW !== rawSticker.width) {
+          p_moves.push({ id: rawSticker.id, width: stickerW });
+        }
+        const sorted = sortChecklistAwareMembers(
+          rawMembers,
+          checklistOrderByStickerRef.current.get(stickerId)
+        );
+        let curY = rawSticker.pos_y + STICKER_HEADER_HEIGHT + STICKER_PADDING;
+        for (const m of sorted) {
+          const measuredH = measuredHeightsRef.current.get(m.id);
+          const mH =
+            measuredH && measuredH > 0
+              ? measuredH
+              : m.height && m.height > 0
+              ? m.height
+              : m.type === 'task'
+              ? 110
+              : 80;
+          p_moves.push({
+            id: m.id,
+            pos_x: rawSticker.pos_x + STICKER_PADDING,
+            pos_y: curY,
+          });
+          curY += mH + COLUMN_CARD_GAP;
+        }
+      } else {
+        p_moves.push({
+          id: effSticker.id,
+          pos_x: effSticker.pos_x,
+          pos_y: effSticker.pos_y,
+          width: effSticker.width || 480,
+          height: effSticker.height || 320,
+        });
+        for (const rawM of rawMembers) {
+          const effM = prevEffCards.find((c) => c.id === rawM.id) || rawM;
+          p_moves.push({
+            id: effM.id,
+            pos_x: effM.pos_x,
+            pos_y: effM.pos_y,
+            width: effM.width || 240,
+            height: effM.height || 80,
+          });
+        }
+      }
+
+      const movesById = new Map<string, LayoutMove>(p_moves.map((m) => [m.id, m]));
+      const snapshotBefore = new Map<string, Card>(
+        prevRawCards.filter((c) => c.id === stickerId || movesById.has(c.id)).map((c) => [c.id, c])
+      );
+
+      setCards((prev) =>
+        prev.map((c) => {
+          const mv = movesById.get(c.id);
+          if (c.id === stickerId) {
+            return {
+              ...c,
+              sticker_layout: nextLayout,
+              ...(mv?.pos_x !== undefined ? { pos_x: mv.pos_x } : {}),
+              ...(mv?.pos_y !== undefined ? { pos_y: mv.pos_y } : {}),
+              ...(mv?.width !== undefined ? { width: mv.width } : {}),
+              ...(mv?.height !== undefined ? { height: mv.height } : {}),
+            };
+          }
+          if (mv) {
+            return {
+              ...c,
+              ...(mv.pos_x !== undefined ? { pos_x: mv.pos_x } : {}),
+              ...(mv.pos_y !== undefined ? { pos_y: mv.pos_y } : {}),
+              ...(mv.width !== undefined ? { width: mv.width } : {}),
+              ...(mv.height !== undefined ? { height: mv.height } : {}),
+            };
+          }
+          return c;
+        })
+      );
+
+      const successToast =
+        nextLayout === 'column' ? t('toasts.stickerLayoutColumn') : t('toasts.stickerLayoutFree');
+
+      if (isOfflineDemo) {
+        offlineCardsRef.current.forEach((c) => {
+          const mv = movesById.get(c.id);
+          if (c.id === stickerId) {
+            c.sticker_layout = nextLayout;
+          }
+          if (mv) {
+            if (mv.pos_x !== undefined) c.pos_x = mv.pos_x;
+            if (mv.pos_y !== undefined) c.pos_y = mv.pos_y;
+            if (mv.width !== undefined) c.width = mv.width;
+            if (mv.height !== undefined) c.height = mv.height;
+          }
+        });
+        showToast(successToast);
+        return;
+      }
+
+      const supabase = getSupabase();
+      if (!supabase) return;
+
+      setSyncStatus('saving');
+      try {
+        const { error } = await supabase.rpc('set_sticker_layout', {
+          p_sticker: stickerId,
+          requesting_user_id: userId,
+          p_layout: nextLayout,
+          p_moves,
+          p_log_room: currentRoomId,
+        });
+        if (error) {
+          console.error('set_sticker_layout RPC error:', error);
+          setCards((prev) => prev.map((c) => snapshotBefore.get(c.id) || c));
+          showToast(translateDbError(error));
+        } else {
+          checkActionLogState();
+          showToast(successToast, handleUndo);
+        }
+      } catch (err: any) {
+        console.error('Failed to set sticker layout:', err);
+        setCards((prev) => prev.map((c) => snapshotBefore.get(c.id) || c));
+        showToast(translateDbError(err));
+      } finally {
+        setSyncStatus('synced');
+      }
+    },
+    [canEditRoom, currentRoomId, isOfflineDemo, userId, showToast, checkActionLogState, handleUndo, t]
+  );
+
+  // Delete any sticker keeping its member cards in place with visible effective geometry
+  const executeDeleteStickerKeepCards = useCallback(
+    async (sticker: Card) => {
+      if (!canEditRoom) return;
+      const prevCards = cardsRef.current;
+      const prevChecklistGroups = parentChecklistGroupsRef.current;
+      const effCards = effectiveCardsRef.current;
+      const effMembers = effCards.filter(
+        (c) => c.type !== 'sticker' && !c.deleted_at && c.sticker_id === sticker.id
+      );
+      const pMoves = effMembers.map((m) => ({
+        id: m.id,
+        pos_x: Math.round(m.pos_x),
+        pos_y: Math.round(m.pos_y),
+        width: Math.round(m.width || 240),
+        height: Math.round(m.height || (m.type === 'task' ? 110 : 80)),
+      }));
+      const moveMap = new Map(pMoves.map((mv) => [mv.id, mv]));
+      const now = Date.now();
+      recentlyDeletedRef.current.set(sticker.id, now);
+
+      setCards((prev) =>
+        prev
+          .filter((c) => c.id !== sticker.id)
+          .map((c) => {
+            const mv = moveMap.get(c.id);
+            if (mv) {
+              return {
+                ...c,
+                pos_x: mv.pos_x,
+                pos_y: mv.pos_y,
+                width: mv.width,
+                height: mv.height,
+                sticker_id: null,
+              };
+            }
+            if (c.sticker_id === sticker.id) {
+              return { ...c, sticker_id: null };
+            }
+            return c;
+          })
+      );
+      setSelectedCardIds((prev) => {
+        if (!prev.has(sticker.id)) return prev;
+        const next = new Set(prev);
+        next.delete(sticker.id);
+        return next;
+      });
+      setSelectedCardId((prev) => (prev === sticker.id ? null : prev));
+
+      const isChecklistStk = checklistStickerMapRef.current.has(sticker.id);
+      if (isChecklistStk) {
+        setParentChecklistGroups((prev) => prev.filter((g) => g.sticker_id !== sticker.id));
+      }
+
+      if (isOfflineDemo) {
+        offlineCardsRef.current = offlineCardsRef.current
+          .filter((c) => c.id !== sticker.id)
+          .map((c) => {
+            const mv = moveMap.get(c.id);
+            if (mv) {
+              return { ...c, pos_x: mv.pos_x, pos_y: mv.pos_y, width: mv.width, height: mv.height, sticker_id: null };
+            }
+            return c.sticker_id === sticker.id ? { ...c, sticker_id: null } : c;
+          });
+        showToast(t('toasts.deletedCountUndo', { count: 1 }), handleUndo);
+        return;
+      }
+
+      if (!currentRoomId) return;
+
+      setSyncStatus('saving');
+      try {
+        await deleteStickerRpc({
+          stickerId: sticker.id,
+          userId,
+          moves: pMoves,
+          logRoomId: currentRoomId,
+        });
+        showToast(t('toasts.deletedCountUndo', { count: 1 }), handleUndo);
+        if (isChecklistStk) {
+          await updateParentChecklistStickerIds();
+        }
+      } catch (err: any) {
+        console.error('delete_sticker error:', err);
+        recentlyDeletedRef.current.delete(sticker.id);
+        setCards(prevCards);
+        setParentChecklistGroups(prevChecklistGroups);
+        showToast(translateDbError(err));
+      } finally {
+        setSyncStatus('synced');
+        checkActionLogState();
+      }
+    },
+    [canEditRoom, isOfflineDemo, currentRoomId, userId, showToast, handleUndo, checkActionLogState, updateParentChecklistStickerIds, t]
+  );
+
+  // Delete a checklist sticker together with its checklist list and item cards
+  const executeDeleteChecklistListWithItems = useCallback(
+    async (sticker: Card, listMeta: { parentCardId: string; listId: string; group: ChecklistGroup }) => {
+      if (!canEditRoom) return;
+      const prevCards = cardsRef.current;
+      const prevChecklistGroups = parentChecklistGroupsRef.current;
+
+      const memberIdsToDelete = new Set<string>();
+      for (const c of prevCards) {
+        if (c.sticker_id === sticker.id && c.type !== 'sticker' && !c.deleted_at) {
+          memberIdsToDelete.add(c.id);
+        }
+      }
+      for (const it of listMeta.group.items || []) {
+        if (it.card_id) memberIdsToDelete.add(it.card_id);
+      }
+
+      const deletedSet = new Set<string>([sticker.id, ...memberIdsToDelete]);
+      const now = Date.now();
+      deletedSet.forEach((id) => recentlyDeletedRef.current.set(id, now));
+
+      setCards((prev) => prev.filter((c) => !deletedSet.has(c.id)));
+      setSelectedCardIds((prev) => {
+        let changed = false;
+        for (const id of deletedSet) {
+          if (prev.has(id)) {
+            changed = true;
+            break;
+          }
+        }
+        if (!changed) return prev;
+        return new Set([...prev].filter((id) => !deletedSet.has(id)));
+      });
+      setSelectedCardId((prev) => (prev && deletedSet.has(prev) ? null : prev));
+      setParentChecklistGroups((prev) => prev.filter((g) => g.id !== listMeta.listId));
+
+      if (isOfflineDemo) {
+        offlineCardsRef.current = offlineCardsRef.current.filter((c) => !deletedSet.has(c.id));
+        showToast(t('toasts.deleteListUndo'), handleUndo);
+        return;
+      }
+
+      if (!currentRoomId) return;
+
+      setSyncStatus('saving');
+      pendingCardsRef.current.add(listMeta.parentCardId);
+      try {
+        await deleteChecklistList({
+          cardId: listMeta.parentCardId,
+          userId,
+          listId: listMeta.listId,
+          logRoomId: currentRoomId,
+        });
+        showToast(t('toasts.deleteListUndo'), handleUndo);
+        await updateParentChecklistStickerIds();
+      } catch (err: any) {
+        console.error('delete_checklist_list error:', err);
+        deletedSet.forEach((id) => recentlyDeletedRef.current.delete(id));
+        setCards(prevCards);
+        setParentChecklistGroups(prevChecklistGroups);
+        showToast(translateDbError(err));
+      } finally {
+        pendingCardsRef.current.delete(listMeta.parentCardId);
+        setSyncStatus('synced');
+        checkActionLogState();
+      }
+    },
+    [canEditRoom, isOfflineDemo, currentRoomId, userId, showToast, handleUndo, checkActionLogState, updateParentChecklistStickerIds, t]
+  );
+
+  // Unified normal card deletion via RPC delete_cards (stickers always go through delete_sticker)
   const executeDeleteCards = useCallback(
     async (cardIdsToDelete: string[]) => {
       const realCardIds = cardIdsToDelete.filter(
         (id) => !sharedPinsRef.current.some((p) => p.id === id || p.room_access_id === id)
       );
       if (realCardIds.length === 0 || !canEditRoom) return;
-      cardIdsToDelete = realCardIds;
 
-      const count = cardIdsToDelete.length;
-      const deletedSet = new Set(cardIdsToDelete);
+      const stickerCardsToDelete: Card[] = [];
+      const normalCardIds: string[] = [];
+      for (const id of realCardIds) {
+        const c = cardsRef.current.find((card) => card.id === id);
+        if (c && c.type === 'sticker') {
+          stickerCardsToDelete.push(c);
+        } else {
+          normalCardIds.push(id);
+        }
+      }
+
+      for (const stk of stickerCardsToDelete) {
+        await executeDeleteStickerKeepCards(stk);
+      }
+
+      if (normalCardIds.length === 0) return;
+
+      const count = normalCardIds.length;
+      const deletedSet = new Set(normalCardIds);
       const now = Date.now();
 
       // 1. Enter into recentlyDeletedRef for 10 seconds (Task 2a)
-      cardIdsToDelete.forEach((id) => recentlyDeletedRef.current.set(id, now));
+      normalCardIds.forEach((id) => recentlyDeletedRef.current.set(id, now));
 
       // 2. Optimistic removal from cards state and selection
       setCards((prev) => prev.filter((c) => !deletedSet.has(c.id)));
@@ -4576,7 +5431,7 @@ export const Canvas: React.FC<CanvasProps> = ({
       setSyncStatus('saving');
       try {
         const { error } = await supabase.rpc('delete_cards', {
-          card_ids: cardIdsToDelete,
+          card_ids: normalCardIds,
           requesting_user_id: userId,
         });
 
@@ -4594,14 +5449,41 @@ export const Canvas: React.FC<CanvasProps> = ({
         checkActionLogState();
       }
     },
-    [canEditRoom, isOfflineDemo, currentRoomId, userId, showToast, handleUndo, checkActionLogState]
+    [canEditRoom, isOfflineDemo, currentRoomId, userId, showToast, handleUndo, checkActionLogState, executeDeleteStickerKeepCards, t]
   );
 
   const requestDeleteCards = useCallback(
     (ids: string[]) => {
       if (ids.length === 0 || !canEditRoom) return;
       if (ids.length === 1) {
-        // 1 card: WITHOUT confirmation dialog (Task 1в)
+        // 1 card: handleDeleteCard handles checklist sticker dialog vs direct delete
+        const single = cardsRef.current.find((c) => c.id === ids[0]);
+        if (single?.type === 'sticker') {
+          const listMeta = checklistStickerMapRef.current.get(single.id);
+          if (listMeta) {
+            setConfirmDialog({
+              isOpen: true,
+              title: t('sticker.deleteListConfirmTitle', { title: single.title || t('sticker.defaultTitle') }),
+              message: t('sticker.deleteListConfirmMessage'),
+              secondaryLabel: t('sticker.keepItemsAsCards'),
+              secondaryIsDestructive: false,
+              confirmLabel: t('sticker.deleteListWithItems'),
+              cancelLabel: t('common.cancel'),
+              isDestructive: true,
+              onSecondary: () => {
+                setConfirmDialog(null);
+                executeDeleteStickerKeepCards(single);
+              },
+              onConfirm: () => {
+                setConfirmDialog(null);
+                executeDeleteChecklistListWithItems(single, listMeta);
+              },
+            });
+            return;
+          }
+          executeDeleteStickerKeepCards(single);
+          return;
+        }
         executeDeleteCards(ids);
       } else {
         // 2 or more cards: ConfirmDialog «Удалить N карточек?» (Task 1в)
@@ -4619,14 +5501,42 @@ export const Canvas: React.FC<CanvasProps> = ({
         });
       }
     },
-    [canEditRoom, executeDeleteCards]
+    [canEditRoom, executeDeleteCards, executeDeleteStickerKeepCards, executeDeleteChecklistListWithItems, t]
   );
 
   const handleDeleteCard = useCallback(
     (id: string) => {
+      if (!canEditRoom) return;
+      const target = cardsRef.current.find((c) => c.id === id);
+      if (target?.type === 'sticker') {
+        const listMeta = checklistStickerMapRef.current.get(target.id);
+        if (listMeta) {
+          setConfirmDialog({
+            isOpen: true,
+            title: t('sticker.deleteListConfirmTitle', { title: target.title || t('sticker.defaultTitle') }),
+            message: t('sticker.deleteListConfirmMessage'),
+            secondaryLabel: t('sticker.keepItemsAsCards'),
+            secondaryIsDestructive: false,
+            confirmLabel: t('sticker.deleteListWithItems'),
+            cancelLabel: t('common.cancel'),
+            isDestructive: true,
+            onSecondary: () => {
+              setConfirmDialog(null);
+              executeDeleteStickerKeepCards(target);
+            },
+            onConfirm: () => {
+              setConfirmDialog(null);
+              executeDeleteChecklistListWithItems(target, listMeta);
+            },
+          });
+          return;
+        }
+        executeDeleteStickerKeepCards(target);
+        return;
+      }
       executeDeleteCards([id]);
     },
-    [executeDeleteCards]
+    [canEditRoom, executeDeleteCards, executeDeleteStickerKeepCards, executeDeleteChecklistListWithItems, t]
   );
 
   useEffect(() => {
@@ -5342,12 +6252,25 @@ export const Canvas: React.FC<CanvasProps> = ({
         shouldNarrowOnPointerUp = false;
       }
 
+      // Snapshot effective cards before drag starts so column cards start from their visual positions
+      const preDragEffCards = effectiveCardsRef.current;
+      const preDragRawCardsMap = new Map<string, Card>(cardsRef.current.map((c) => [c.id, c]));
+      const preDragEffMap = new Map<string, { pos_x: number; pos_y: number; width: number; height: number }>();
+      for (const c of preDragEffCards) {
+        preDragEffMap.set(c.id, {
+          pos_x: c.pos_x,
+          pos_y: c.pos_y,
+          width: c.width || (c.type === 'sticker' ? 480 : 240),
+          height: c.height || (c.type === 'sticker' ? 320 : 80),
+        });
+      }
+
       // If any sticker is in activeCardIds, dragging moves the sticker AND all its alive members
       const movingCardIds = new Set(activeCardIds);
       for (const id of activeCardIds) {
-        const c = cardsRef.current.find((card) => card.id === id);
+        const c = preDragEffCards.find((card) => card.id === id);
         if (c && c.type === 'sticker') {
-          const members = cardsRef.current.filter(
+          const members = preDragEffCards.filter(
             (m) => m.sticker_id === c.id && m.type !== 'sticker' && !m.deleted_at
           );
           members.forEach((m) => movingCardIds.add(m.id));
@@ -5358,7 +6281,7 @@ export const Canvas: React.FC<CanvasProps> = ({
       const startClientY = e.clientY;
 
       const startPositions = new Map<string, { pos_x: number; pos_y: number }>();
-      for (const c of cardsRef.current) {
+      for (const c of preDragEffCards) {
         if (movingCardIds.has(c.id)) {
           startPositions.set(c.id, { pos_x: c.pos_x, pos_y: c.pos_y });
         }
@@ -5371,7 +6294,7 @@ export const Canvas: React.FC<CanvasProps> = ({
 
       let hasMoved = false;
 
-      const draggedNormalCards = cardsRef.current.filter(
+      const draggedNormalCards = preDragEffCards.filter(
         (c) => movingCardIds.has(c.id) && c.type !== 'sticker'
       );
       const hasStickersOrPins =
@@ -5382,6 +6305,118 @@ export const Canvas: React.FC<CanvasProps> = ({
         !hasStickersOrPins &&
         draggedNormalCards.length > 0 &&
         draggedNormalCards.every((c) => isCardSimple(c, roomPreviews[c.child_room_id || '']));
+
+      const computeColumnInsertion = (targetSticker: Card, refY: number) => {
+        const nonDragged = sortChecklistAwareMembers(
+          preDragEffCards.filter(
+            (m) =>
+              m.type !== 'sticker' &&
+              !m.deleted_at &&
+              m.sticker_id === targetSticker.id &&
+              !movingCardIds.has(m.id)
+          ),
+          checklistOrderByStickerRef.current.get(targetSticker.id)
+        );
+
+        let insertIndex = nonDragged.length;
+        if (nonDragged.length === 0) {
+          insertIndex = 0;
+        } else {
+          const first = nonDragged[0];
+          const last = nonDragged[nonDragged.length - 1];
+          const lastH = last.height || (last.type === 'task' ? 110 : 80);
+
+          if (refY < first.pos_y) {
+            insertIndex = 0;
+          } else if (refY > last.pos_y + lastH) {
+            insertIndex = nonDragged.length;
+          } else {
+            for (let i = 0; i < nonDragged.length; i++) {
+              const m = nonDragged[i];
+              const mH = m.height || (m.type === 'task' ? 110 : 80);
+              const mTop = m.pos_y;
+              const mBottom = mTop + mH;
+
+              if (refY >= mTop && refY <= mBottom) {
+                const rel = mH > 0 ? (refY - mTop) / mH : 0.5;
+                if (rel < 0.3) {
+                  insertIndex = i;
+                } else if (rel > 0.7) {
+                  insertIndex = i + 1;
+                } else {
+                  insertIndex = rel < 0.5 ? i : i + 1;
+                }
+                break;
+              }
+
+              if (i < nonDragged.length - 1) {
+                const next = nonDragged[i + 1];
+                if (refY > mBottom && refY < next.pos_y) {
+                  insertIndex = i + 1;
+                  break;
+                }
+              }
+            }
+          }
+        }
+
+        let lineY: number;
+        if (nonDragged.length === 0) {
+          lineY = targetSticker.pos_y + STICKER_HEADER_HEIGHT + STICKER_PADDING;
+        } else if (insertIndex === 0) {
+          lineY = nonDragged[0].pos_y - COLUMN_CARD_GAP / 2;
+        } else if (insertIndex === nonDragged.length) {
+          const last = nonDragged[nonDragged.length - 1];
+          lineY = last.pos_y + (last.height || (last.type === 'task' ? 110 : 80)) + COLUMN_CARD_GAP / 2;
+        } else {
+          const prev = nonDragged[insertIndex - 1];
+          const next = nonDragged[insertIndex];
+          lineY = (prev.pos_y + (prev.height || (prev.type === 'task' ? 110 : 80)) + next.pos_y) / 2;
+        }
+
+        const stickerW = Math.max(COLUMN_MIN_WIDTH, targetSticker.width || 480);
+        return {
+          nonDragged,
+          insertIndex,
+          lineX: targetSticker.pos_x + STICKER_PADDING,
+          lineY,
+          lineWidth: stickerW - STICKER_PADDING * 2,
+        };
+      };
+
+      const findStickerUnderPoint = (
+        cx: number,
+        cy: number,
+        tempMovedPositions: Map<string, { pos_x: number; pos_y: number }>
+      ): string | null => findStickerAtCanvasCoords(cx, cy, tempMovedPositions);
+
+      const resolveColumnTarget = (
+        ev: PointerEvent,
+        centerX: number,
+        centerY: number,
+        tempMovedPositions: Map<string, { pos_x: number; pos_y: number }>
+      ): { sticker: Card; refY: number } | null => {
+        const tr = transformRef.current;
+        const ptrX = (ev.clientX - tr.x) / tr.scale;
+        const ptrY = (ev.clientY - tr.y) / tr.scale;
+        const ptrStickerId = findStickerUnderPoint(ptrX, ptrY, tempMovedPositions);
+        const ptrSticker = ptrStickerId
+          ? preDragEffCards.find((s) => s.id === ptrStickerId && s.type === 'sticker')
+          : null;
+        if (ptrSticker) {
+          return ptrSticker.sticker_layout === 'column'
+            ? { sticker: ptrSticker, refY: ptrY }
+            : null;
+        }
+        const ctrStickerId = findStickerUnderPoint(centerX, centerY, tempMovedPositions);
+        const ctrSticker = ctrStickerId
+          ? preDragEffCards.find((s) => s.id === ctrStickerId && s.type === 'sticker')
+          : null;
+        if (ctrSticker && ctrSticker.sticker_layout === 'column') {
+          return { sticker: ctrSticker, refY: centerY };
+        }
+        return null;
+      };
 
       let hoverTimer: number | null = null;
       let pendingCandidateKey: string | null = null;
@@ -5395,12 +6430,6 @@ export const Canvas: React.FC<CanvasProps> = ({
         clientY: number;
       } | null = null;
 
-      const findStickerUnderPoint = (
-        cx: number,
-        cy: number,
-        tempMovedPositions: Map<string, { pos_x: number; pos_y: number }>
-      ): string | null => findStickerAtCanvasCoords(cx, cy, tempMovedPositions);
-
       const handlePointerMove = (moveEv: PointerEvent) => {
         const screenDx = moveEv.clientX - startClientX;
         const screenDy = moveEv.clientY - startClientY;
@@ -5409,6 +6438,17 @@ export const Canvas: React.FC<CanvasProps> = ({
         if (!hasMoved) {
           if (Math.hypot(screenDx, screenDy) >= 6) {
             hasMoved = true;
+            if (!hasStickersOrPins && draggedNormalCards.length > 0) {
+              dragLayoutLockRef.current = {
+                draggedIds: new Set(draggedNormalCards.map((c) => c.id)),
+                preDragEffective: preDragEffMap,
+                columnStickerIds: new Set(
+                  preDragEffCards
+                    .filter((c) => c.type === 'sticker' && !c.deleted_at && c.sticker_layout === 'column')
+                    .map((c) => c.id)
+                ),
+              };
+            }
             draggingCardIdsRef.current = new Set(movingCardIds);
             setDraggingCardIds(new Set(movingCardIds));
           }
@@ -5617,6 +6657,27 @@ export const Canvas: React.FC<CanvasProps> = ({
               }
             }
 
+            let isCandidateInColumn = false;
+            if (candidate) {
+              const candidateCard = preDragEffCards.find((c) => c.id === candidate!.targetCardId);
+              const candidateParentSticker = candidateCard?.sticker_id
+                ? preDragEffCards.find((s) => s.id === candidateCard.sticker_id && s.type === 'sticker')
+                : null;
+              isCandidateInColumn = Boolean(
+                candidateParentSticker && candidateParentSticker.sticker_layout === 'column'
+              );
+
+              if (isCandidateInColumn && candidateCard) {
+                const tr = transformRef.current;
+                const ptrCanvasY = (moveEv.clientY - tr.y) / tr.scale;
+                const cH = candidateCard.height || (candidateCard.type === 'task' ? 110 : 80);
+                const relY = cH > 0 ? (ptrCanvasY - candidateCard.pos_y) / cH : 0.5;
+                if (relY < 0.3 || relY > 0.7) {
+                  candidate = null;
+                }
+              }
+            }
+
             const candidateKey = candidate
               ? `${candidate.type}:${candidate.targetCardId}:${candidate.targetListId || ''}`
               : null;
@@ -5633,13 +6694,14 @@ export const Canvas: React.FC<CanvasProps> = ({
                 setActiveCardDragHoverTarget(null);
               }
               if (candidate) {
+                const hoverDelayMs = isCandidateInColumn ? 500 : 400;
                 hoverTimer = window.setTimeout(() => {
                   if (pendingCandidate) {
                     activeCardDragHoverTargetRef.current = { ...pendingCandidate };
                     setActiveCardDragHoverTarget({ ...pendingCandidate });
                   }
                   hoverTimer = null;
-                }, 400);
+                }, hoverDelayMs);
               }
             } else if (candidate) {
               pendingCandidate = candidate;
@@ -5651,20 +6713,50 @@ export const Canvas: React.FC<CanvasProps> = ({
             }
           }
 
-          // Highlight target sticker during card drag
-          if (draggedNormalCards.length > 0) {
+          // Highlight target sticker and column insertion indicator during normal card drag
+          if (draggedNormalCards.length > 0 && !hasStickersOrPins) {
             const primaryCard = draggedNormalCards.find((c) => c.id === cardId) || draggedNormalCards[0];
             const pStart = startPositions.get(primaryCard.id);
+            const pEff = preDragEffMap.get(primaryCard.id);
             if (pStart) {
               const curX = pStart.pos_x + canvasDx;
               const curY = pStart.pos_y + canvasDy;
-              const curCenterX = curX + (primaryCard.width || 240) / 2;
-              const curCenterY = curY + (primaryCard.height || 72) / 2;
-              const candidateId = findStickerUnderPoint(curCenterX, curCenterY, tempMoved);
+              const curCenterX = curX + (pEff?.width || primaryCard.width || 240) / 2;
+              const curCenterY = curY + (pEff?.height || primaryCard.height || 72) / 2;
+              const colTarget = resolveColumnTarget(moveEv, curCenterX, curCenterY, tempMoved);
+              const candidateId = colTarget
+                ? colTarget.sticker.id
+                : findStickerUnderPoint(curCenterX, curCenterY, tempMoved);
               setHighlightedStickerId(candidateId);
+
+              if (canEditRoom && colTarget && !activeCardDragHoverTargetRef.current) {
+                const ind = computeColumnInsertion(colTarget.sticker, colTarget.refY);
+                const isEndOfColumn = ind.insertIndex === ind.nonDragged.length;
+                setColumnDropIndicator((prev) =>
+                  prev &&
+                  prev.stickerId === colTarget.sticker.id &&
+                  prev.insertIndex === ind.insertIndex &&
+                  prev.lineY === ind.lineY &&
+                  prev.lineX === ind.lineX &&
+                  prev.lineWidth === ind.lineWidth &&
+                  prev.isEndOfColumn === isEndOfColumn
+                    ? prev
+                    : {
+                        stickerId: colTarget.sticker.id,
+                        insertIndex: ind.insertIndex,
+                        lineX: ind.lineX,
+                        lineY: ind.lineY,
+                        lineWidth: ind.lineWidth,
+                        isEndOfColumn,
+                      }
+                );
+              } else {
+                setColumnDropIndicator((prev) => (prev === null ? null : null));
+              }
             }
           } else {
             setHighlightedStickerId(null);
+            setColumnDropIndicator((prev) => (prev === null ? null : null));
           }
 
           setCards((prev) =>
@@ -5696,9 +6788,12 @@ export const Canvas: React.FC<CanvasProps> = ({
       const handlePointerUp = async (upEv: PointerEvent) => {
         window.removeEventListener('pointermove', handlePointerMove);
         window.removeEventListener('pointerup', handlePointerUp);
+        window.removeEventListener('pointercancel', handlePointerUp);
+        dragLayoutLockRef.current = null;
         draggingCardIdsRef.current.clear();
         setDraggingCardIds(new Set());
         setHighlightedStickerId(null);
+        setColumnDropIndicator(null);
 
         if (hoverTimer) {
           window.clearTimeout(hoverTimer);
@@ -5856,10 +6951,7 @@ export const Canvas: React.FC<CanvasProps> = ({
             } catch (err: any) {
               console.error('Failed to move cards inside card:', err);
               setCards((prev) =>
-                prev.map((c) => {
-                  const s = startPositions.get(c.id);
-                  return s ? { ...c, pos_x: s.pos_x, pos_y: s.pos_y } : c;
-                })
+                prev.map((c) => preDragRawCardsMap.get(c.id) || c)
               );
               showToast(translateDbError(err));
               return;
@@ -5877,106 +6969,466 @@ export const Canvas: React.FC<CanvasProps> = ({
         const canvasDx = Math.round(screenDx / currentScale);
         const canvasDy = Math.round(screenDy / currentScale);
 
-        if (canvasDx === 0 && canvasDy === 0) return;
+        if (canvasDx === 0 && canvasDy === 0) {
+          setCards((prev) => prev.map((c) => preDragRawCardsMap.get(c.id) || c));
+          setSharedPins((prev) =>
+            prev.map((pin) => {
+              const start = startPositions.get(pin.id);
+              return start ? { ...pin, pos_x: start.pos_x, pos_y: start.pos_y } : pin;
+            })
+          );
+          return;
+        }
 
         const normalMoves: { id: string; pos_x: number; pos_y: number; width?: number; height?: number; sticker_id?: string | null }[] = [];
         const pinMoves: { room_access_id: string; pos_x: number; pos_y: number }[] = [];
 
-        const finalPositions = new Map<string, { pos_x: number; pos_y: number }>();
+        const finalPositions = new Map<string, { pos_x: number; pos_y: number; width?: number; height?: number }>();
         startPositions.forEach((start, cId) => {
-          finalPositions.set(cId, { pos_x: start.pos_x + canvasDx, pos_y: start.pos_y + canvasDy });
+          const preEff = preDragEffMap.get(cId);
+          finalPositions.set(cId, {
+            pos_x: start.pos_x + canvasDx,
+            pos_y: start.pos_y + canvasDy,
+            ...(preEff ? { width: preEff.width, height: preEff.height } : {}),
+          });
         });
 
-        startPositions.forEach((start, cId) => {
-          const newX = start.pos_x + canvasDx;
-          const newY = start.pos_y + canvasDy;
-          const pin = sharedPinsRef.current.find((p) => p.id === cId || p.room_access_id === cId);
-          if (pin) {
-            pinMoves.push({
-              room_access_id: pin.room_access_id || pin.id,
-              pos_x: newX,
-              pos_y: newY,
-            });
-          } else {
-            const cardObj = cardsRef.current.find((c) => c.id === cId);
-            if (cardObj && cardObj.type === 'sticker') {
-              // Sticker into sticker is not nested: sticker_id is always null
-              normalMoves.push({
-                id: cId,
-                pos_x: newX,
-                pos_y: newY,
-              });
-            } else if (cardObj) {
-              // Determine sticker by card center
-              const cardW = cardObj.width || 240;
-              const cardH = cardObj.height || 72;
-              const centerX = newX + cardW / 2;
-              const centerY = newY + cardH / 2;
-              const targetStickerId = findStickerUnderPoint(centerX, centerY, finalPositions);
+        const extractOps: Array<{
+          cardId: string;
+          itemInfo: { itemId: string; listId: string; parentCardId: string; index: number };
+          pos_x: number;
+          pos_y: number;
+          sticker_id: string | null;
+          width: number;
+          height: number;
+        }> = [];
+        const prevChecklistGroupsSnapshot = parentChecklistGroupsRef.current;
 
-              normalMoves.push({
-                id: cId,
-                pos_x: newX,
-                pos_y: newY,
-                sticker_id: targetStickerId,
-              });
+        // Check if normal card(s) are landing inside a 'column' sticker
+        let handledColumnDrop = false;
+        if (draggedNormalCards.length > 0 && !hasStickersOrPins) {
+          const primaryCard = draggedNormalCards.find((c) => c.id === cardId) || draggedNormalCards[0];
+          const pFinal = finalPositions.get(primaryCard.id);
+          if (pFinal) {
+            const pEff = preDragEffMap.get(primaryCard.id);
+            const dropCenterX = pFinal.pos_x + (pEff?.width || primaryCard.width || 240) / 2;
+            const dropCenterY = pFinal.pos_y + (pEff?.height || primaryCard.height || 72) / 2;
+            const dropColTarget = resolveColumnTarget(upEv, dropCenterX, dropCenterY, finalPositions);
+            const dropSticker = dropColTarget?.sticker || null;
+
+            if (dropSticker && dropColTarget) {
+              const targetListMeta = checklistStickerMapRef.current.get(dropSticker.id);
+              const { nonDragged, insertIndex } = computeColumnInsertion(dropSticker, dropColTarget.refY);
+              const sortedDragged = sortColumnMembers(draggedNormalCards);
+              const newOrder = [
+                ...nonDragged.slice(0, insertIndex),
+                ...sortedDragged,
+                ...nonDragged.slice(insertIndex),
+              ];
+
+              if (targetListMeta && !isOfflineDemo) {
+                // Dropping into a checklist-linked column sticker: use move_checklist_item / attach_cards_to_list
+                const existingOrdered = sortChecklistAwareMembers(
+                  preDragEffCards.filter(
+                    (m) => m.type !== 'sticker' && !m.deleted_at && m.sticker_id === dropSticker.id
+                  ),
+                  checklistOrderByStickerRef.current.get(dropSticker.id)
+                );
+                const allAlreadyHere = sortedDragged.every(
+                  (c) =>
+                    c.sticker_id === dropSticker.id &&
+                    checklistCardToItemMapRef.current.get(c.id)?.listId === targetListMeta.listId
+                );
+                const isNoOpOrder =
+                  allAlreadyHere &&
+                  newOrder.length === existingOrdered.length &&
+                  newOrder.every((c, idx) => c.id === existingOrdered[idx].id);
+
+                if (isNoOpOrder) {
+                  setCards((prev) => prev.map((c) => preDragRawCardsMap.get(c.id) || c));
+                  return;
+                }
+
+                const workingGroups: ChecklistGroup[] = prevChecklistGroupsSnapshot.map((g) => ({
+                  ...g,
+                  items: [...(g.items || [])],
+                }));
+                const getInsertRawIdx = (group: ChecklistGroup | undefined, anchorCard: Card | undefined): number => {
+                  if (!group) return 0;
+                  const visItems = (group.items || []).filter((it) => !it.hidden);
+                  if (anchorCard) {
+                    const visIdx = visItems.findIndex((it) => it.card_id === anchorCard.id);
+                    if (visIdx !== -1) {
+                      return visibleToRawPosition(group, visIdx);
+                    }
+                  }
+                  return visibleToRawPosition(group, visItems.length);
+                };
+
+                const normalCardsToAttach = sortedDragged.filter(
+                  (c) => !checklistCardToItemMapRef.current.has(c.id)
+                );
+                const itemCardsToMove = sortedDragged.filter((c) =>
+                  checklistCardToItemMapRef.current.has(c.id)
+                );
+
+                const baseAnchorAfter = nonDragged[insertIndex];
+                let attachRawPos: number | null = null;
+                if (normalCardsToAttach.length > 0) {
+                  const tGroup = workingGroups.find((g) => g.id === targetListMeta.listId);
+                  attachRawPos = getInsertRawIdx(tGroup, baseAnchorAfter);
+                  if (tGroup) {
+                    const placeholders: ChecklistItem[] = normalCardsToAttach.map((nc) => ({
+                      id: `attach-${nc.id}`,
+                      card_id: nc.id,
+                      text: nc.title || '',
+                      done: nc.status === 'done',
+                    }));
+                    tGroup.items.splice(attachRawPos, 0, ...placeholders);
+                  }
+                }
+
+                const moveOps: Array<{
+                  itemInfo: { itemId: string; listId: string; parentCardId: string; index: number };
+                  rawPos: number;
+                }> = [];
+
+                for (const c of itemCardsToMove) {
+                  const itemInfo = checklistCardToItemMapRef.current.get(c.id)!;
+                  const tGroup = workingGroups.find((g) => g.id === targetListMeta.listId);
+                  const srcGroup = workingGroups.find((g) => g.id === itemInfo.listId);
+
+                  // Find first card after `c` in `newOrder` that is already present in `tGroup`
+                  const posInNewOrder = newOrder.findIndex((nc) => nc.id === c.id);
+                  let anchorCard: Card | undefined;
+                  if (tGroup && posInNewOrder !== -1) {
+                    const presentCardIds = new Set(
+                      (tGroup.items || []).map((it) => it.card_id).filter(Boolean)
+                    );
+                    for (let k = posInNewOrder + 1; k < newOrder.length; k++) {
+                      if (presentCardIds.has(newOrder[k].id)) {
+                        anchorCard = newOrder[k];
+                        break;
+                      }
+                    }
+                  } else {
+                    anchorCard = baseAnchorAfter;
+                  }
+
+                  let rawPos = getInsertRawIdx(tGroup, anchorCard);
+                  if (tGroup && itemInfo.listId === targetListMeta.listId) {
+                    const rawSrcIdx = tGroup.items.findIndex((it) => it.id === itemInfo.itemId);
+                    if (rawSrcIdx !== -1) {
+                      if (rawPos > rawSrcIdx) rawPos = rawPos - 1;
+                      if (rawPos === rawSrcIdx) continue;
+                    }
+                  }
+
+                  if (srcGroup && tGroup) {
+                    const srcIdx = srcGroup.items.findIndex((it) => it.id === itemInfo.itemId);
+                    const [movedItem] =
+                      srcIdx !== -1
+                        ? srcGroup.items.splice(srcIdx, 1)
+                        : [{ id: itemInfo.itemId, card_id: c.id, text: c.title || '', done: c.status === 'done' }];
+                    const clampedIdx = Math.min(Math.max(0, rawPos), tGroup.items.length);
+                    tGroup.items.splice(clampedIdx, 0, movedItem);
+                  }
+                  moveOps.push({ itemInfo, rawPos });
+                }
+
+                // Optimistically update card positions + sticker_id + parentChecklistGroups
+                const colOptimisticMoves = new Map<string, { pos_x: number; pos_y: number; sticker_id?: string | null }>();
+                const memberX = dropSticker.pos_x + STICKER_PADDING;
+                let curY = dropSticker.pos_y + STICKER_HEADER_HEIGHT + STICKER_PADDING;
+                for (const m of newOrder) {
+                  const measuredH = measuredHeightsRef.current.get(m.id);
+                  const effH =
+                    measuredH && measuredH > 0
+                      ? measuredH
+                      : preDragEffMap.get(m.id)?.height || m.height || (m.type === 'task' ? 110 : 80);
+                  colOptimisticMoves.set(m.id, {
+                    pos_x: memberX,
+                    pos_y: Math.round(curY),
+                    ...(movingCardIds.has(m.id) || m.sticker_id !== dropSticker.id
+                      ? { sticker_id: dropSticker.id }
+                      : {}),
+                  });
+                  curY += effH + COLUMN_CARD_GAP;
+                }
+
+                setCards((prev) =>
+                  prev.map((c) => {
+                    const mv = colOptimisticMoves.get(c.id);
+                    if (!mv) return c;
+                    return {
+                      ...c,
+                      pos_x: mv.pos_x,
+                      pos_y: mv.pos_y,
+                      ...(mv.sticker_id !== undefined ? { sticker_id: mv.sticker_id } : {}),
+                    };
+                  })
+                );
+                setParentChecklistGroups(workingGroups);
+
+                const lockIds = new Set<string>([
+                  targetListMeta.parentCardId,
+                  ...sortedDragged.map((c) => c.id),
+                ]);
+                lockIds.forEach((lid) => pendingCardsRef.current.add(lid));
+
+                try {
+                  if (normalCardsToAttach.length > 0 && attachRawPos !== null) {
+                    await attachCardsToList({
+                      cardIds: normalCardsToAttach.map((c) => c.id),
+                      listStickerId: dropSticker.id,
+                      userId,
+                      position: attachRawPos,
+                      logRoomId: currentRoomIdRef.current,
+                    });
+                  }
+                  for (const op of moveOps) {
+                    await moveChecklistItem({
+                      srcCardId: op.itemInfo.parentCardId,
+                      itemId: op.itemInfo.itemId,
+                      targetCardId: targetListMeta.parentCardId,
+                      targetListId: targetListMeta.listId,
+                      position: op.rawPos,
+                      userId,
+                      logRoomId: currentRoomIdRef.current,
+                    });
+                  }
+                  await updateParentChecklistStickerIdsRef.current();
+                  checkActionLogState();
+                } catch (err: any) {
+                  console.error('Failed to update checklist column sticker order:', err);
+                  setCards((prev) => prev.map((c) => preDragRawCardsMap.get(c.id) || c));
+                  setParentChecklistGroups(prevChecklistGroupsSnapshot);
+                  showToast(translateDbError(err));
+                } finally {
+                  lockIds.forEach((lid) => pendingCardsRef.current.delete(lid));
+                }
+                return;
+              }
+
+              // Ordinary (non-checklist) column sticker drop
+              handledColumnDrop = true;
+              const memberX = dropSticker.pos_x + STICKER_PADDING;
+              let curY = dropSticker.pos_y + STICKER_HEADER_HEIGHT + STICKER_PADDING;
+              for (const m of newOrder) {
+                const preEff = preDragEffMap.get(m.id);
+                const measuredH = measuredHeightsRef.current.get(m.id);
+                const effH =
+                  measuredH && measuredH > 0
+                    ? measuredH
+                    : preEff?.height || m.height || (m.type === 'task' ? 110 : 80);
+                const effW = preEff?.width || m.width || 240;
+
+                const srcParent = m.sticker_id ? preDragRawCardsMap.get(m.sticker_id) : null;
+                const isDraggedFromChecklistCol =
+                  !isOfflineDemo &&
+                  movingCardIds.has(m.id) &&
+                  Boolean(
+                    srcParent &&
+                      srcParent.sticker_layout === 'column' &&
+                      checklistStickerMapRef.current.has(srcParent.id) &&
+                      checklistCardToItemMapRef.current.has(m.id)
+                  );
+
+                if (isDraggedFromChecklistCol) {
+                  const itemInfo = checklistCardToItemMapRef.current.get(m.id)!;
+                  extractOps.push({
+                    cardId: m.id,
+                    itemInfo,
+                    pos_x: memberX,
+                    pos_y: Math.round(curY),
+                    sticker_id: dropSticker.id,
+                    width: Math.round(effW),
+                    height: Math.round(effH),
+                  });
+                } else {
+                  normalMoves.push({
+                    id: m.id,
+                    pos_x: memberX,
+                    pos_y: Math.round(curY),
+                    ...(movingCardIds.has(m.id) || m.sticker_id !== dropSticker.id
+                      ? { sticker_id: dropSticker.id }
+                      : {}),
+                  });
+                }
+                curY += effH + COLUMN_CARD_GAP;
+              }
             }
           }
-        });
+        }
 
-        // Check if any target stickers need to expand to accommodate landing/moved cards
-        const targetStickerIds = new Set<string>();
-        normalMoves.forEach((m) => {
-          if (m.sticker_id) targetStickerIds.add(m.sticker_id);
-        });
-
-        const expandedStickersMap = new Map<string, { pos_x: number; pos_y: number; width: number; height: number }>();
-        targetStickerIds.forEach((stkId) => {
-          const sticker = cardsRef.current.find((c) => c.id === stkId);
-          if (sticker) {
-            const landingIds = normalMoves.filter((m) => m.sticker_id === stkId).map((m) => m.id);
-            const bounds = computeExpandedStickerBounds(sticker, cardsRef.current, finalPositions, landingIds);
-            if (bounds.changed) {
-              expandedStickersMap.set(stkId, {
-                pos_x: bounds.pos_x,
-                pos_y: bounds.pos_y,
-                width: bounds.width,
-                height: bounds.height,
+        if (!handledColumnDrop) {
+          startPositions.forEach((start, cId) => {
+            const newX = start.pos_x + canvasDx;
+            const newY = start.pos_y + canvasDy;
+            const pin = sharedPinsRef.current.find((p) => p.id === cId || p.room_access_id === cId);
+            if (pin) {
+              pinMoves.push({
+                room_access_id: pin.room_access_id || pin.id,
+                pos_x: newX,
+                pos_y: newY,
               });
-              // Include sticker expansion in the SAME normalMoves array passed to move_cards
-              const existingIdx = normalMoves.findIndex((m) => m.id === stkId);
-              if (existingIdx !== -1) {
-                normalMoves[existingIdx] = {
-                  ...normalMoves[existingIdx],
-                  pos_x: bounds.pos_x,
-                  pos_y: bounds.pos_y,
-                  width: bounds.width,
-                  height: bounds.height,
-                };
-              } else {
+            } else {
+              const cardObj = preDragRawCardsMap.get(cId);
+              if (cardObj && cardObj.type === 'sticker') {
+                // Sticker into sticker is not nested: sticker_id is always null
                 normalMoves.push({
-                  id: stkId,
+                  id: cId,
+                  pos_x: newX,
+                  pos_y: newY,
+                });
+              } else if (cardObj) {
+                const preEff = preDragEffMap.get(cId);
+                const cardW = preEff?.width || cardObj.width || 240;
+                const cardH = preEff?.height || cardObj.height || 72;
+                const centerX = newX + cardW / 2;
+                const centerY = newY + cardH / 2;
+                const targetStickerId = findStickerUnderPoint(centerX, centerY, finalPositions);
+
+                const prevParent = cardObj.sticker_id ? preDragRawCardsMap.get(cardObj.sticker_id) : null;
+                const targetStickerObj = targetStickerId ? preDragRawCardsMap.get(targetStickerId) : null;
+                const isFromChecklistCol =
+                  !isOfflineDemo &&
+                  Boolean(
+                    prevParent &&
+                      prevParent.sticker_layout === 'column' &&
+                      checklistStickerMapRef.current.has(prevParent.id) &&
+                      checklistCardToItemMapRef.current.has(cId)
+                  );
+
+                if (isFromChecklistCol && targetStickerId !== cardObj.sticker_id) {
+                  const itemInfo = checklistCardToItemMapRef.current.get(cId)!;
+                  extractOps.push({
+                    cardId: cId,
+                    itemInfo,
+                    pos_x: Math.round(newX),
+                    pos_y: Math.round(newY),
+                    sticker_id: targetStickerId,
+                    width: Math.round(cardW),
+                    height: Math.round(cardH),
+                  });
+                } else {
+                  const movedOutOfColumn =
+                    prevParent?.sticker_layout === 'column' &&
+                    (!targetStickerObj || targetStickerObj.sticker_layout !== 'column');
+
+                  normalMoves.push({
+                    id: cId,
+                    pos_x: newX,
+                    pos_y: newY,
+                    ...(movedOutOfColumn && preEff
+                      ? { width: Math.round(preEff.width), height: Math.round(preEff.height) }
+                      : {}),
+                    sticker_id: targetStickerId,
+                  });
+                }
+              }
+            }
+          });
+
+          // Check if any freeform target stickers need to expand to accommodate landing/moved cards
+          const targetStickerIds = new Set<string>();
+          normalMoves.forEach((m) => {
+            if (m.sticker_id) targetStickerIds.add(m.sticker_id);
+          });
+          extractOps.forEach((op) => {
+            if (op.sticker_id) targetStickerIds.add(op.sticker_id);
+          });
+
+          const expandedStickersMap = new Map<string, { pos_x: number; pos_y: number; width: number; height: number }>();
+          targetStickerIds.forEach((stkId) => {
+            const preSticker =
+              preDragEffCards.find((c) => c.id === stkId && c.type === 'sticker') ||
+              preDragRawCardsMap.get(stkId);
+            if (preSticker && preSticker.sticker_layout !== 'column') {
+              const movedStickerPos = finalPositions.get(stkId);
+              const landingIds = [
+                ...normalMoves.filter((m) => m.sticker_id === stkId).map((m) => m.id),
+                ...extractOps.filter((op) => op.sticker_id === stkId).map((op) => op.cardId),
+              ];
+              const aliveMembers = preDragEffCards.filter(
+                (c) => c.type !== 'sticker' && !c.deleted_at && c.sticker_id === stkId
+              );
+              // If the sticker and all its members (and landing cards) moved together by the same delta, do not expand
+              const allMovedTogether =
+                Boolean(movedStickerPos) &&
+                aliveMembers.every((m) => finalPositions.has(m.id)) &&
+                landingIds.every((id) => finalPositions.has(id));
+              if (allMovedTogether) return;
+
+              const stickerForBounds = movedStickerPos
+                ? {
+                    ...preSticker,
+                    pos_x: movedStickerPos.pos_x,
+                    pos_y: movedStickerPos.pos_y,
+                    ...(movedStickerPos.width !== undefined ? { width: movedStickerPos.width } : {}),
+                    ...(movedStickerPos.height !== undefined ? { height: movedStickerPos.height } : {}),
+                  }
+                : preSticker;
+
+              const bounds = computeExpandedStickerBounds(stickerForBounds, preDragEffCards, finalPositions, landingIds);
+              if (bounds.changed) {
+                expandedStickersMap.set(stkId, {
                   pos_x: bounds.pos_x,
                   pos_y: bounds.pos_y,
                   width: bounds.width,
                   height: bounds.height,
                 });
+                const existingIdx = normalMoves.findIndex((m) => m.id === stkId);
+                if (existingIdx !== -1) {
+                  normalMoves[existingIdx] = {
+                    ...normalMoves[existingIdx],
+                    pos_x: bounds.pos_x,
+                    pos_y: bounds.pos_y,
+                    width: bounds.width,
+                    height: bounds.height,
+                  };
+                } else {
+                  normalMoves.push({
+                    id: stkId,
+                    pos_x: bounds.pos_x,
+                    pos_y: bounds.pos_y,
+                    width: bounds.width,
+                    height: bounds.height,
+                  });
+                }
               }
             }
-          }
-        });
+          });
 
-        if (normalMoves.length === 0 && pinMoves.length === 0) return;
+          // Apply expanded sticker bounds together in optimistic update below
+          expandedStickersMap.forEach((exp, stkId) => {
+            const idx = normalMoves.findIndex((m) => m.id === stkId);
+            if (idx !== -1) {
+              normalMoves[idx] = { ...normalMoves[idx], ...exp };
+            }
+          });
+        }
+
+        if (normalMoves.length === 0 && pinMoves.length === 0 && extractOps.length === 0) return;
 
         // Локальный стейт обновляется сразу (оптимистично)
-        if (normalMoves.length > 0) {
+        if (normalMoves.length > 0 || extractOps.length > 0) {
+          const movesById = new Map(normalMoves.map((item) => [item.id, item]));
+          const extractsById = new Map(extractOps.map((op) => [op.cardId, op]));
           setCards((prev) =>
             prev.map((c) => {
-              const exp = expandedStickersMap.get(c.id);
-              if (exp) {
-                return { ...c, ...exp };
+              const ex = extractsById.get(c.id);
+              if (ex) {
+                return {
+                  ...c,
+                  pos_x: ex.pos_x,
+                  pos_y: ex.pos_y,
+                  width: ex.width,
+                  height: ex.height,
+                  sticker_id: ex.sticker_id,
+                };
               }
-              const m = normalMoves.find((item) => item.id === c.id);
+              const m = movesById.get(c.id);
               if (!m) return c;
               return {
                 ...c,
@@ -5987,6 +7439,15 @@ export const Canvas: React.FC<CanvasProps> = ({
                 ...(m.sticker_id !== undefined ? { sticker_id: m.sticker_id } : {}),
               };
             })
+          );
+        }
+        if (extractOps.length > 0) {
+          const extractedItemIds = new Set(extractOps.map((op) => op.itemInfo.itemId));
+          setParentChecklistGroups((prev) =>
+            prev.map((g) => ({
+              ...g,
+              items: (g.items || []).filter((it) => !extractedItemIds.has(it.id)),
+            }))
           );
         }
         if (pinMoves.length > 0) {
@@ -6004,6 +7465,8 @@ export const Canvas: React.FC<CanvasProps> = ({
             if (card) {
               card.pos_x = m.pos_x;
               card.pos_y = m.pos_y;
+              if (m.width !== undefined) card.width = m.width;
+              if (m.height !== undefined) card.height = m.height;
               if (m.sticker_id !== undefined) {
                 card.sticker_id = m.sticker_id;
               }
@@ -6015,7 +7478,29 @@ export const Canvas: React.FC<CanvasProps> = ({
         const supabase = getSupabase();
         if (!supabase) return;
 
+        const extractLockIds = new Set<string>();
+        extractOps.forEach((op) => {
+          extractLockIds.add(op.cardId);
+          extractLockIds.add(op.itemInfo.parentCardId);
+        });
+        extractLockIds.forEach((lid) => pendingCardsRef.current.add(lid));
+
         try {
+          for (const op of extractOps) {
+            await checklistItemToCard({
+              srcCardId: op.itemInfo.parentCardId,
+              itemId: op.itemInfo.itemId,
+              userId,
+              mode: 'inside',
+              posX: op.pos_x,
+              posY: op.pos_y,
+              stickerId: op.sticker_id,
+              logRoomId: currentRoomIdRef.current,
+              width: op.width,
+              height: op.height,
+            });
+          }
+
           const promises: PromiseLike<any>[] = [];
           if (normalMoves.length > 0) {
             promises.push(
@@ -6033,18 +7518,14 @@ export const Canvas: React.FC<CanvasProps> = ({
             );
           }
 
-          const results = await Promise.all(promises);
+          const results = promises.length > 0 ? await Promise.all(promises) : [];
           const failed = results.find((r) => r && r.error);
 
           if (failed?.error) {
             console.error('move_cards / move_pins RPC error:', failed.error);
             // При ошибке RPC верни карточки и пины на исходные позиции
-            setCards((prev) =>
-              prev.map((c) => {
-                const start = startPositions.get(c.id);
-                return start ? { ...c, pos_x: start.pos_x, pos_y: start.pos_y } : c;
-              })
-            );
+            setCards((prev) => prev.map((c) => preDragRawCardsMap.get(c.id) || c));
+            setParentChecklistGroups(prevChecklistGroupsSnapshot);
             setSharedPins((prev) =>
               prev.map((pin) => {
                 const start = startPositions.get(pin.id);
@@ -6053,30 +7534,32 @@ export const Canvas: React.FC<CanvasProps> = ({
             );
             showToast(translateDbError(failed.error.message) || t('toasts.moveError', { message: failed.error.message }));
           } else {
+            if (extractOps.length > 0) {
+              await updateParentChecklistStickerIdsRef.current();
+            }
             checkActionLogState();
           }
         } catch (err: any) {
           console.error('Failed to move cards / pins:', err);
-          setCards((prev) =>
-            prev.map((c) => {
-              const start = startPositions.get(c.id);
-              return start ? { ...c, pos_x: start.pos_x, pos_y: start.pos_y } : c;
-            })
-          );
+          setCards((prev) => prev.map((c) => preDragRawCardsMap.get(c.id) || c));
+          setParentChecklistGroups(prevChecklistGroupsSnapshot);
           setSharedPins((prev) =>
             prev.map((pin) => {
               const start = startPositions.get(pin.id);
               return start ? { ...pin, pos_x: start.pos_x, pos_y: start.pos_y } : pin;
             })
           );
-          showToast(translateDbError(err?.message) || t('toasts.moveError', { message: err?.message || t('common.unknownError', { defaultValue: 'unknown error' }) }));
+          showToast(translateDbError(err?.message || err) || t('toasts.moveError', { message: err?.message || t('common.unknownError', { defaultValue: 'unknown error' }) }));
+        } finally {
+          extractLockIds.forEach((lid) => pendingCardsRef.current.delete(lid));
         }
       };
 
       window.addEventListener('pointermove', handlePointerMove);
       window.addEventListener('pointerup', handlePointerUp);
+      window.addEventListener('pointercancel', handlePointerUp);
     },
-    [isOfflineDemo, userId, showToast, checkActionLogState]
+    [canEditRoom, isOfflineDemo, userId, showToast, checkActionLogState]
   );
 
   const handleBulkSetLabel = useCallback(
@@ -6320,11 +7803,12 @@ export const Canvas: React.FC<CanvasProps> = ({
 
   const applyCardArrangement = useCallback(
     async (mode: ArrangeMode) => {
-      const selected = cards.filter((c) => selectedCardIds.has(c.id) || c.id === selectedCardId);
+      const effCards = effectiveCardsRef.current;
+      const selected = effCards.filter((c) => selectedCardIds.has(c.id) || c.id === selectedCardId);
       if (selected.length === 0) return;
 
       const scale = transformRef.current.scale || 1;
-      const units = buildArrangeUnits(selected, cardsRef.current, (card) => {
+      const units = buildArrangeUnits(selected, effCards, (card) => {
         const el = document.querySelector(`[data-card-item][data-card-id="${card.id}"]`);
         if (el) {
           const rect = el.getBoundingClientRect();
@@ -6340,10 +7824,8 @@ export const Canvas: React.FC<CanvasProps> = ({
 
       if (units.length <= 1) return;
 
-      const startPositions = new Map<string, { pos_x: number; pos_y: number; width?: number; height?: number }>();
-      cardsRef.current.forEach((c) => {
-        startPositions.set(c.id, { pos_x: c.pos_x, pos_y: c.pos_y, width: c.width || 240, height: c.height || 160 });
-      });
+      const rawSnapshot = new Map<string, Card>(cardsRef.current.map((c) => [c.id, c]));
+      const effById = new Map<string, Card>(effCards.map((c) => [c.id, c]));
 
       const newPositions = computeArrangedPositions(units, mode);
       const moves: { id: string; pos_x: number; pos_y: number; width?: number; height?: number }[] = [];
@@ -6359,7 +7841,7 @@ export const Canvas: React.FC<CanvasProps> = ({
         const dy = newPos.pos_y - unit.pos_y;
 
         if (unit.isSticker) {
-          const stickerCard = cardsRef.current.find((c) => c.id === unit.id);
+          const stickerCard = effById.get(unit.id);
           if (stickerCard) {
             const newStickerX = Math.round(stickerCard.pos_x + dx);
             const newStickerY = Math.round(stickerCard.pos_y + dy);
@@ -6373,7 +7855,7 @@ export const Canvas: React.FC<CanvasProps> = ({
           }
 
           unit.memberCardIds.forEach((mId) => {
-            const memberCard = cardsRef.current.find((c) => c.id === mId);
+            const memberCard = effById.get(mId);
             if (memberCard) {
               const newMemberX = Math.round(memberCard.pos_x + dx);
               const newMemberY = Math.round(memberCard.pos_y + dy);
@@ -6387,7 +7869,7 @@ export const Canvas: React.FC<CanvasProps> = ({
             }
           });
         } else {
-          const normalCard = cardsRef.current.find((c) => c.id === unit.id);
+          const normalCard = effById.get(unit.id);
           if (normalCard) {
             const newCardX = Math.round(newPos.pos_x);
             const newCardY = Math.round(newPos.pos_y);
@@ -6402,7 +7884,7 @@ export const Canvas: React.FC<CanvasProps> = ({
         }
       });
 
-      // Expand unselected parent stickers if member cards moved outside
+      // Expand unselected freeform parent stickers if member cards moved outside
       const unselectedParentStickerIds = new Set<string>();
       selected.forEach((c) => {
         if (c.type !== 'sticker' && c.sticker_id && !selectedStickerIds.has(c.sticker_id)) {
@@ -6412,9 +7894,9 @@ export const Canvas: React.FC<CanvasProps> = ({
 
       const expandedStickersMap = new Map<string, { pos_x: number; pos_y: number; width: number; height: number }>();
       unselectedParentStickerIds.forEach((stkId) => {
-        const sticker = cardsRef.current.find((c) => c.id === stkId && c.type === 'sticker');
-        if (sticker) {
-          const bounds = computeExpandedStickerBounds(sticker, cardsRef.current, finalPositionsMap);
+        const sticker = effById.get(stkId);
+        if (sticker && sticker.type === 'sticker' && sticker.sticker_layout !== 'column') {
+          const bounds = computeExpandedStickerBounds(sticker, effCards, finalPositionsMap);
           if (bounds.changed) {
             expandedStickersMap.set(stkId, {
               pos_x: bounds.pos_x,
@@ -6481,12 +7963,7 @@ export const Canvas: React.FC<CanvasProps> = ({
         });
         if (error) {
           console.error('move_cards error during arrange:', error);
-          setCards((prev) =>
-            prev.map((c) => {
-              const start = startPositions.get(c.id);
-              return start ? { ...c, pos_x: start.pos_x, pos_y: start.pos_y, width: start.width, height: start.height } : c;
-            })
-          );
+          setCards((prev) => prev.map((c) => rawSnapshot.get(c.id) || c));
           showToast(translateDbError(error.message) || t('toasts.alignError', { message: error.message }));
         } else {
           showToast(toastText);
@@ -6494,16 +7971,11 @@ export const Canvas: React.FC<CanvasProps> = ({
         }
       } catch (err: any) {
         console.error('Arrange error:', err);
-        setCards((prev) =>
-          prev.map((c) => {
-            const start = startPositions.get(c.id);
-            return start ? { ...c, pos_x: start.pos_x, pos_y: start.pos_y, width: start.width, height: start.height } : c;
-          })
-        );
+        setCards((prev) => prev.map((c) => rawSnapshot.get(c.id) || c));
         showToast(translateDbError(err?.message || err) || t('toasts.alignError', { message: err?.message || err }));
       }
     },
-    [cards, selectedCardIds, selectedCardId, isOfflineDemo, userId, showToast, triggerCardPositionAnimation, checkActionLogState]
+    [selectedCardIds, selectedCardId, isOfflineDemo, userId, showToast, triggerCardPositionAnimation, checkActionLogState]
   );
 
   const handleBulkAlignLeft = useCallback(() => applyCardArrangement('align_left'), [applyCardArrangement]);
@@ -6988,9 +8460,7 @@ export const Canvas: React.FC<CanvasProps> = ({
         (e.key === 'z' || e.key === 'Z' || e.code === 'KeyZ')
       ) {
         e.preventDefault();
-        if (canEditRoom) {
-          handleUndo();
-        }
+        handleUndo();
         return;
       }
 
@@ -7000,9 +8470,7 @@ export const Canvas: React.FC<CanvasProps> = ({
         ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (e.key === 'y' || e.key === 'Y' || e.code === 'KeyY'))
       ) {
         e.preventDefault();
-        if (canEditRoom) {
-          handleRedo();
-        }
+        handleRedo();
         return;
       }
 
@@ -7300,7 +8768,7 @@ export const Canvas: React.FC<CanvasProps> = ({
       }
     } catch (err: any) {
       console.error('Failed to create media cards:', err);
-      showToast(t('toasts.createCardsError', { message: err.message || t('common.unknownError', { defaultValue: 'unknown error' }) }));
+      showToast(t('toasts.createCardsError', { message: err?.message ? translateDbError(err) : t('common.unknownError', { defaultValue: 'unknown error' }) }));
     } finally {
       placeholders.forEach((p) => {
         if (p.previewUrl) URL.revokeObjectURL(p.previewUrl);
@@ -7555,7 +9023,7 @@ export const Canvas: React.FC<CanvasProps> = ({
             checkActionLogState();
             showToast(t('toasts.insertedIntoTarget', { title: singleTargetCard.title || t('card.card', { defaultValue: 'card' }) }), handleUndo);
           } catch (err: any) {
-            showToast(t('toasts.tableAttachError') + ': ' + (err.message || ''));
+            showToast(err?.message ? `${t('toasts.tableAttachError')}: ${translateDbError(err)}` : t('toasts.tableAttachError'));
           }
           return;
         }
@@ -7578,7 +9046,7 @@ export const Canvas: React.FC<CanvasProps> = ({
           showToast(t('toasts.insertedIntoTarget', { title: singleTargetCard.title || t('card.card', { defaultValue: 'card' }) }), handleUndo);
         } catch (err: any) {
           console.error('Failed to attach files to card:', err);
-          showToast(t('toasts.tableAttachError') + ': ' + (err.message || ''));
+          showToast(err?.message ? `${t('toasts.tableAttachError')}: ${translateDbError(err)}` : t('toasts.tableAttachError'));
         }
         return;
       }
@@ -7621,7 +9089,7 @@ export const Canvas: React.FC<CanvasProps> = ({
           checkActionLogState();
           showToast(formatPastedFilesCount(1), handleUndo);
         } catch (err: any) {
-          showToast(t('toasts.tableCreateError') + ': ' + (err.message || ''));
+          showToast(err?.message ? `${t('toasts.tableCreateError')}: ${translateDbError(err)}` : t('toasts.tableCreateError'));
         }
         return;
       }
@@ -7749,6 +9217,8 @@ export const Canvas: React.FC<CanvasProps> = ({
       ref={containerRef}
       id="canvas-container"
       onPointerDown={handlePointerDown}
+      onPointerMove={handleCanvasPointerMove}
+      onPointerLeave={handleCanvasPointerLeave}
       onDoubleClick={handleCanvasDoubleClick}
       onTouchStart={handleTouchStart}
       onTouchMove={handleTouchMove}
@@ -7919,9 +9389,10 @@ export const Canvas: React.FC<CanvasProps> = ({
             .filter(shouldRenderSticker)
             .map((sticker) => {
               const members = normalCards.filter((c) => c.sticker_id === sticker.id && !c.deleted_at);
-              let minW = 240;
-              let minH = 120;
-              if (members.length > 0) {
+              const isColumn = sticker.sticker_layout === 'column';
+              let minW = isColumn ? COLUMN_MIN_WIDTH : 240;
+              let minH = isColumn ? COLUMN_MIN_HEIGHT + COLUMN_FOOTER_HEIGHT : 120;
+              if (!isColumn && members.length > 0) {
                 const maxX = Math.max(...members.map((m) => m.pos_x + (m.width || 240)));
                 const maxY = Math.max(...members.map((m) => m.pos_y + (m.height || 72)));
                 minW = Math.max(240, maxX + 32 - sticker.pos_x);
@@ -7934,17 +9405,24 @@ export const Canvas: React.FC<CanvasProps> = ({
                   card={sticker}
                   scaleRef={scaleRef}
                   isSelected={selectedCardIds.has(sticker.id) || selectedCardId === sticker.id}
-                  isHighlighted={highlightedStickerId === sticker.id}
+                  isHighlighted={highlightedStickerId === sticker.id || highlightedCardIds.has(sticker.id)}
+                  isHovered={hoveredStickerId === sticker.id}
                   projectedBounds={sticker.id === highlightedStickerId ? projectedStickerBounds : null}
                   canEdit={canEditRoom}
                   onPointerDown={handleCardPointerDown}
                   onResizeEnd={handleResizeEnd}
                   onUpdateCardFields={handleUpdateCardFields}
+                  onChangeLayout={handleSetStickerLayout}
+                  onAddCardToColumn={handleAddCardToColumn}
                   onDelete={handleDeleteCard}
                   minWidth={minW}
                   minHeight={minH}
                   isPositionTransitioning={animatingCardIds.has(sticker.id)}
                   isChecklistSticker={parentChecklistStickerIds.has(sticker.id)}
+                  isColumnEmpty={isColumn && members.length === 0}
+                  isColumnEndDropActive={Boolean(
+                    columnDropIndicator?.isEndOfColumn && columnDropIndicator.stickerId === sticker.id
+                  )}
                 />
               );
             })}
@@ -7997,51 +9475,82 @@ export const Canvas: React.FC<CanvasProps> = ({
           )}
 
           {/* 2. Normal Cards Layer */}
-          {normalCards.filter(shouldRenderNormalCard).map((card) => (
-            <CardItem
-              key={card.id}
-              card={card}
-              currentRoomId={currentRoomId}
-              scaleRef={scaleRef}
-              profiles={roomMembers}
-              isOfflineDemo={isOfflineDemo}
-              userId={userId}
-              canEdit={canEditRoom}
-              isSelected={selectedCardIds.has(card.id) || selectedCardId === card.id}
-              isMultiSelected={selectedCardIds.size > 1 && selectedCardIds.has(card.id)}
-              isHighlighted={highlightedCardIds.has(card.id)}
-              autoSelectTitle={newlyCreatedCardId === card.id}
-              existingCards={cards}
-              labels={labels}
-              onCreateLabel={handleCreateLabel}
-              onDeleteLabel={handleDeleteLabel}
-              onUpdateLabel={handleUpdateCardLabel}
-              onShowToast={showToast}
-              onUndoAction={handleUndo}
-              onCardPointerDown={handleCardPointerDown}
-              isDragging={draggingCardIds.has(card.id)}
-              onResizeEnd={handleResizeEnd}
-              onContentChange={handleContentChange}
-              onUpdateCardFields={handleUpdateCardFields}
-              onDelete={handleDeleteCard}
-              onOpenRoom={handleOpenRoom}
-              onPreloadRoom={preloadRoom}
-              roomPreview={card.child_room_id ? roomPreviews[card.child_room_id] : null}
-              roomMembers={card.child_room_id ? (roomsMembers[card.child_room_id] || EMPTY_ARRAY) : EMPTY_ARRAY}
-              onPreviewMedia={handlePreviewMedia}
-              onReloadRoom={reloadCurrentRoomCards}
-              onRequestRoomSnapshot={handleRequestRoomSnapshot}
-              capturedSnapshotBlob={capturedSnapshotBlob}
-              onClearCapturedSnapshotBlob={handleClearCapturedSnapshotBlob}
-              isSnapshotMode={isSnapshotMode}
-              snapshotTargetCardId={snapshotTargetCardId}
-              onStartDragChecklistItem={handleStartDragChecklistItem}
-              activeChecklistDrag={activeChecklistDrag}
-              activeCardDragHoverTarget={activeCardDragHoverTarget}
-              isSemiTransparent={confirmingCardDropIds.has(card.id)}
-              isPositionTransitioning={animatingCardIds.has(card.id)}
-            />
-          ))}
+          {normalCards.filter(shouldRenderNormalCard).map((card) => {
+            const parentSticker = card.sticker_id ? stickerById.get(card.sticker_id) : undefined;
+            const inColumn = Boolean(parentSticker && parentSticker.sticker_layout === 'column');
+            const columnMemberWidth = inColumn
+              ? Math.max(COLUMN_MIN_WIDTH, parentSticker!.width || 480) - STICKER_PADDING * 2
+              : undefined;
+
+            return (
+              <CardItem
+                key={card.id}
+                card={card}
+                currentRoomId={currentRoomId}
+                scaleRef={scaleRef}
+                profiles={roomMembers}
+                isOfflineDemo={isOfflineDemo}
+                userId={userId}
+                canEdit={canEditRoom}
+                isSelected={selectedCardIds.has(card.id) || selectedCardId === card.id}
+                isMultiSelected={selectedCardIds.size > 1 && selectedCardIds.has(card.id)}
+                isHighlighted={highlightedCardIds.has(card.id)}
+                hasArrivalHighlight={arrivalHighlightCardIds.has(card.id)}
+                isReducedMotionHighlight={isReducedMotionArrival}
+                autoSelectTitle={newlyCreatedCardId === card.id}
+                existingCards={cards}
+                labels={labels}
+                onCreateLabel={handleCreateLabel}
+                onDeleteLabel={handleDeleteLabel}
+                onUpdateLabel={handleUpdateCardLabel}
+                onShowToast={showToast}
+                onUndoAction={handleUndo}
+                onCardPointerDown={handleCardPointerDown}
+                isDragging={draggingCardIds.has(card.id)}
+                onResizeEnd={handleResizeEnd}
+                onContentChange={handleContentChange}
+                onUpdateCardFields={handleUpdateCardFields}
+                onDelete={handleDeleteCard}
+                onOpenRoom={handleOpenRoom}
+                onPreloadRoom={preloadRoom}
+                roomPreview={card.child_room_id ? roomPreviews[card.child_room_id] : null}
+                roomMembers={card.child_room_id ? (roomsMembers[card.child_room_id] || EMPTY_ARRAY) : EMPTY_ARRAY}
+                onPreviewMedia={handlePreviewMedia}
+                onReloadRoom={reloadCurrentRoomCards}
+                onRequestRoomSnapshot={handleRequestRoomSnapshot}
+                capturedSnapshotBlob={capturedSnapshotBlob}
+                onClearCapturedSnapshotBlob={handleClearCapturedSnapshotBlob}
+                isSnapshotMode={isSnapshotMode}
+                snapshotTargetCardId={snapshotTargetCardId}
+                onStartDragChecklistItem={handleStartDragChecklistItem}
+                activeChecklistDrag={activeChecklistDrag}
+                activeCardDragHoverTarget={activeCardDragHoverTarget}
+                isSemiTransparent={confirmingCardDropIds.has(card.id)}
+                isPositionTransitioning={animatingCardIds.has(card.id)}
+                columnWidth={columnMemberWidth}
+                onColumnHeight={handleColumnHeight}
+              />
+            );
+          })}
+
+          {/* Column Drop Insertion Line Indicator (hidden when dropping into end slot) */}
+          {columnDropIndicator && !columnDropIndicator.isEndOfColumn && (
+            <div
+              data-drag-ignore="true"
+              style={{
+                position: 'absolute',
+                left: `${columnDropIndicator.lineX}px`,
+                top: `${columnDropIndicator.lineY - 1}px`,
+                width: `${columnDropIndicator.lineWidth}px`,
+                height: '2px',
+                pointerEvents: 'none',
+              }}
+              className="bg-blue-500 rounded-full z-40 shadow-[0_0_0_2px_rgba(255,255,255,0.85)]"
+            >
+              <div className="absolute -left-1 -top-[3px] w-2 h-2 rounded-full bg-blue-500 ring-2 ring-white" />
+              <div className="absolute -right-1 -top-[3px] w-2 h-2 rounded-full bg-blue-500 ring-2 ring-white" />
+            </div>
+          )}
 
           {/* Temporary client-side placeholders with upload progress during batch file drop */}
           {uploadPlaceholders.map((ph) => (
@@ -8119,6 +9628,9 @@ export const Canvas: React.FC<CanvasProps> = ({
                 onUndoAction={handleUndo}
                 isSelected={selectedCardIds.has(pin.id) || selectedCardId === pin.id}
                 isMultiSelected={selectedCardIds.size > 1 && selectedCardIds.has(pin.id)}
+                isHighlighted={highlightedCardIds.has(pin.id)}
+                hasArrivalHighlight={arrivalHighlightCardIds.has(pin.id)}
+                isReducedMotionHighlight={isReducedMotionArrival}
                 isDragging={draggingCardIds.has(pin.id)}
                 onCardPointerDown={handleCardPointerDown}
                 onSelect={handleSelectSharedPin}
@@ -8146,10 +9658,10 @@ export const Canvas: React.FC<CanvasProps> = ({
                   (p.room_access_id && selectedCardIds.has(p.room_access_id)) ||
                   p.room_access_id === selectedCardId
               );
-              const isStickerSelected = cards.some(
+              const isStickerSelected = effectiveCards.some(
                 (c) => (selectedCardIds.has(c.id) || c.id === selectedCardId) && c.type === 'sticker'
               );
-              const selectedNormalCards = cards.filter(
+              const selectedNormalCards = effectiveCards.filter(
                 (c) => (selectedCardIds.has(c.id) || c.id === selectedCardId) && c.type !== 'sticker'
               );
 
@@ -8182,6 +9694,7 @@ export const Canvas: React.FC<CanvasProps> = ({
               return (
                 <FloatingSelectionMenu
                   selectedCards={selectedNormalCards}
+                  allCards={effectiveCards}
                   transform={transform}
                   labels={labels}
                   profiles={roomMembers}
@@ -8618,7 +10131,7 @@ export const Canvas: React.FC<CanvasProps> = ({
       {/* Minimap: Completely independent fixed element */}
       {!isSnapshotMode && (
         <Minimap
-          cards={cards}
+          cards={effectiveCards}
           transform={transform}
           onNavigateTo={handleMinimapNavigate}
           topOffset={userEmail || onSignOut ? 58 : 16}
@@ -8631,8 +10144,8 @@ export const Canvas: React.FC<CanvasProps> = ({
           <button
             id="btn-undo-action"
             onClick={handleUndo}
-            disabled={!canEditRoom || !canUndo}
-            title={!canEditRoom ? t('canvas.onlyViewer') : canUndo ? t('canvas.undoTooltip') : t('canvas.nothingToUndo')}
+            disabled={!canUndo}
+            title={canUndo ? t('canvas.undoTooltip') : t('canvas.nothingToUndo')}
             className="p-1.5 text-neutral-600 hover:text-neutral-900 hover:bg-neutral-100 disabled:opacity-35 disabled:cursor-not-allowed disabled:hover:bg-transparent rounded transition-colors cursor-pointer"
           >
             <RotateCcw className="w-3.5 h-3.5" />
@@ -8641,8 +10154,8 @@ export const Canvas: React.FC<CanvasProps> = ({
           <button
             id="btn-redo-action"
             onClick={handleRedo}
-            disabled={!canEditRoom || !canRedo}
-            title={!canEditRoom ? t('canvas.onlyViewer') : canRedo ? t('canvas.redoTooltip') : t('canvas.nothingToRedo')}
+            disabled={!canRedo}
+            title={canRedo ? t('canvas.redoTooltip') : t('canvas.nothingToRedo')}
             className="p-1.5 text-neutral-600 hover:text-neutral-900 hover:bg-neutral-100 disabled:opacity-35 disabled:cursor-not-allowed disabled:hover:bg-transparent rounded transition-colors cursor-pointer"
           >
             <RotateCw className="w-3.5 h-3.5" />
@@ -8877,7 +10390,9 @@ export const Canvas: React.FC<CanvasProps> = ({
         currentRoomTitle={currentRoomTitle}
         roomIds={Array.from(new Set([...breadcrumbs.map((b) => b.roomId), currentRoomId])).filter(Boolean)}
         userId={userId}
-        onCardCreated={reloadCurrentRoomCards}
+        onCardCreated={async (id) => {
+          await reloadCurrentRoomCards(id);
+        }}
         isOfflineDemo={isOfflineDemo}
         currentRoomCards={cards}
         onFocusCard={handleFocusCardById}
@@ -8914,7 +10429,10 @@ export const Canvas: React.FC<CanvasProps> = ({
           confirmLabel={confirmDialog.confirmLabel}
           cancelLabel={confirmDialog.cancelLabel}
           isDestructive={confirmDialog.isDestructive}
+          secondaryLabel={confirmDialog.secondaryLabel}
+          secondaryIsDestructive={confirmDialog.secondaryIsDestructive}
           onConfirm={confirmDialog.onConfirm}
+          onSecondary={confirmDialog.onSecondary}
           onCancel={() => {
             if (confirmDialog.onCancel) {
               confirmDialog.onCancel();

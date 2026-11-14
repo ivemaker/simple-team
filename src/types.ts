@@ -38,6 +38,7 @@ export interface SharedPinCard extends Card {
 }
 
 export type CardType = 'note' | 'task' | 'sticker';
+export type StickerLayout = 'free' | 'column';
 export type TaskStatus = 'todo' | 'doing' | 'done';
 
 export interface Profile {
@@ -171,6 +172,7 @@ export interface Card {
   sticker_id?: string | null;
   sticker_color?: string | null;
   sticker_opacity?: number | null;
+  sticker_layout?: StickerLayout | null;
 }
 
 export interface BreadcrumbItem {
