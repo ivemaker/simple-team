@@ -1,22 +1,22 @@
 import React, { useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Card, CanvasTransform } from '../types';
+import { Card } from '../types';
 import { getHomeWorldBounds } from '../utils/canvasMath';
+import { useCameraTransform } from '../utils/cameraStore';
 import { Eye, EyeOff } from 'lucide-react';
 
 interface MinimapProps {
   cards: Card[];
-  transform: CanvasTransform;
   onNavigateTo: (worldX: number, worldY: number) => void;
   topOffset?: number;
 }
 
 export const Minimap: React.FC<MinimapProps> = ({
   cards,
-  transform,
   onNavigateTo,
   topOffset = 58,
 }) => {
+  const transform = useCameraTransform();
   const { t } = useTranslation();
   const [collapsed, setCollapsed] = useState(false);
 

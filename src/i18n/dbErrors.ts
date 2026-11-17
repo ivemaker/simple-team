@@ -33,6 +33,8 @@ export const DB_ERROR_MAP: Record<string, string> = {
   'Файл не найден': 'errors.fileNotFound',
   'Слишком много карточек за раз': 'errors.tooManyCardsAtOnce',
   'В стикер карточки кладутся перетаскиванием на него': 'errors.stickerDragDropOnly',
+  'Выше уровня нет': 'errors.noLevelAbove',
+  'Нет прав на уровень выше': 'errors.noEditAccessLevelAbove',
 };
 
 /**

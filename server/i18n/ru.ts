@@ -42,6 +42,9 @@ export const ru: TranslationDict = {
   'error.translate_invalid_params': "Требуются корректные параметры kind, id и target ('en' | 'ru')",
   'error.translate_not_found': 'Объект для перевода не найден',
   'error.translate_failed': 'Не удалось выполнить перевод',
+  'error.file_too_large_50mb': 'Размер файла превышает лимит 50 МБ',
+  'error.room_id_required': 'Требуется roomId',
+  'error.attachment_mismatch': 'Вложение не принадлежит этой карточке',
 
   // Common agent & action labels
 
@@ -114,6 +117,21 @@ export const ru: TranslationDict = {
     few: 'заменить {{count}} пункта списка «{{title}}» карточки «{{cardTitle}}»',
     many: 'заменить {{count}} пунктов списка «{{title}}» карточки «{{cardTitle}}»',
   },
+  'confirm.delete_sticker_list': {
+    one: 'удалить список «{{title}}» и 1 пункт',
+    few: 'удалить список «{{title}}» и {{count}} пункта',
+    many: 'удалить список «{{title}}» и {{count}} пунктов',
+  },
+  'confirm.move_cards_to_sticker': 'переместить {{count}} карточек в стикер «{{title}}»',
+  'confirm.move_cards_to_canvas': 'вынести {{count}} карточек со стикеров на холст',
+  'confirm.move_cards_up': {
+    one: 'поднять {{count}} карточку на уровень выше, в «{{roomTitle}}»',
+    few: 'поднять {{count}} карточки на уровень выше, в «{{roomTitle}}»',
+    many: 'поднять {{count}} карточек на уровень выше, в «{{roomTitle}}»',
+  },
+  'confirm.move_cards_up_sticker_only': 'поднять только стикер «{{title}}» на уровень выше, в «{{roomTitle}}» (его карточки останутся на месте)',
+  'confirm.move_cards_up_stickers_only': 'поднять {{count}} стикеров без содержимого на уровень выше, в «{{roomTitle}}» (их карточки останутся на месте)',
+  'confirm.move_cards_up_checklist_note': 'Пункты и списки исчезнут из чек-листа и станут обычными карточками.',
 
   // Create card
   'card.create_failed': 'Не удалось создать карточку «{{title}}»: {{message}}',
@@ -124,6 +142,7 @@ export const ru: TranslationDict = {
   'card.duplicate_not_found': 'Карточка для дублирования не найдена в этой комнате.',
   'card.duplicate_failed': 'Не удалось дублировать карточки: {{message}}',
   'card.duplicate_success_single': 'Создал копию карточки {{title}}.',
+  'card.duplicate_sticker_success': 'Создал копию стикера «{{title}}».',
   'card.duplicate_success_multiple': {
     one: 'Создал копию 1 карточки.',
     few: 'Создал копии {{count}} карточек.',
@@ -277,7 +296,41 @@ export const ru: TranslationDict = {
   // Stickers
   'sticker.create_failed': 'Не удалось создать стикер: {{message}}',
   'sticker.created': 'Создал стикер «{{title}}»{{count}}.',
+  'sticker.created_column': 'Создал стикер-колонку «{{title}}»{{count}}.',
   'sticker.cards_count': ' с {{count}} карточками',
+  'sticker.title_required': 'Укажите название стикера.',
+  'sticker.not_found': 'Стикер «{{title}}» не найден в этой комнате.{{available}}',
+  'sticker.available_list': ' Доступные стикеры: {{list}}.',
+  'sticker.multiple_matches': 'Найдено несколько стикеров с названием «{{title}}»: {{list}}. Уточните, какой именно.',
+  'sticker.layout_invalid': "Некорректный режим стикера. Ожидается 'free' или 'column'.",
+  'sticker.layout_already_column': 'Стикер «{{title}}» уже находится в режиме колонки.',
+  'sticker.layout_already_free': 'Стикер «{{title}}» уже находится в свободном режиме.',
+  'sticker.layout_switched_column': 'Перевёл стикер «{{title}}» в режим колонки.',
+  'sticker.layout_switched_free': 'Перевёл стикер «{{title}}» в свободный режим.',
+  'sticker.layout_failed': 'Не удалось изменить режим стикера: {{message}}',
+  'sticker.deleted': 'Удалил стикер «{{title}}» (карточки остались на холсте).',
+  'sticker.deleted_list_kept_items': 'Удалил стикер-список «{{title}}» (пункты списка «{{listTitle}}» остались обычными карточками на холсте).',
+  'sticker.deleted_list_with_items': 'Удалил список «{{title}}» вместе с его пунктами и стикером.',
+  'sticker.delete_failed': 'Не удалось удалить стикер: {{message}}',
+  'sticker.move_no_cards': 'Не указаны карточки для перемещения.',
+  'sticker.move_target_required': 'Укажите название целевого стикера (sticker_title) или to_canvas: true.',
+  'sticker.moved_to_sticker': 'Переместил {{count}} карточек в стикер «{{title}}».',
+  'sticker.moved_to_list_sticker': 'Поместил {{count}} карточек в стикер-список «{{title}}» (список «{{listTitle}}»).',
+  'sticker.moved_to_canvas': 'Вынес {{count}} карточек со стикеров на холст.',
+  'sticker.moved_already_there': 'Все указанные карточки уже находятся в стикере «{{title}}».',
+  'sticker.moved_already_canvas': 'Все указанные карточки уже находятся на холсте вне стикеров.',
+  'sticker.move_failed': 'Не удалось переместить карточки: {{message}}',
+
+  // Move cards up
+  'move_up.no_cards': 'Укажите карточки или стикер для переноса наверх.',
+  'move_up.no_level_above': 'Выше уровня нет — это верхняя комната.',
+  'move_up.no_access_above': 'Нет прав на уровень выше.',
+  'move_up.failed': 'Не удалось поднять наверх: {{message}}',
+  'move_up.success': {
+    one: 'Поднял {{count}} карточку на уровень выше, в «{{roomTitle}}».',
+    few: 'Поднял {{count}} карточки на уровень выше, в «{{roomTitle}}».',
+    many: 'Поднял {{count}} карточек на уровень выше, в «{{roomTitle}}».',
+  },
 
   // Query & Memory
   'query.failed': 'Не удалось выполнить поиск карточек.',
@@ -317,6 +370,11 @@ export const ru: TranslationDict = {
   },
   'select.selected_top': 'Выделил {{countStr}}: {{titles}}.',
   'select.selected_more': 'Выделил {{countStr}}: {{titles}} и ещё {{more}}.',
+
+  // Translate cards
+  'translate.fetch_failed': 'Не удалось загрузить карточки комнаты для перевода.',
+  'translate.none_matched': 'Подходящих карточек для перевода не найдено.',
+  'translate.started': 'Запустил перевод: {{count}}',
 
   // Tables
   'table.specify_card': 'Укажите номер или название карточки с таблицей.',

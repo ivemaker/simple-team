@@ -405,7 +405,9 @@
     "setDates": "Set dates",
     "toCanvas": "Onto canvas",
     "toInside": "Inside card",
-    "unassigned": "Unassigned"
+    "unassigned": "Unassigned",
+    "showAllCount": "Show all ({{count}})",
+    "collapseTo40": "Collapse"
   },
   "sticker": {
     "defaultTitle": "Sticker",
@@ -691,6 +693,7 @@
     "moveItemRedone": "Item movement redone",
     "createListRedone": "Checklist creation redone",
     "actionRedoneNamed": "Action ({{type}}) redone",
+    "redone": "Redone",
     "undoneInRoom": "Undone in \"{{title}}\"",
     "redoneInRoom": "Redone in \"{{title}}\"",
     "deletedCountUndo": "Deleted {{count}} · Undo",
@@ -747,7 +750,10 @@
     "itemsArranged": "Items arranged",
     "duplicateOnlyOnline": "Duplication is only available online",
     "sharedRoomsNotification": "Shared {{count}} rooms with you",
-    "leftRoom": "Left room \"{{title}}\""
+    "leftRoom": "Left room \"{{title}}\"",
+    "movedUp": "Moved up",
+    "goAction": "Go",
+    "moveUpOnlyOnline": "Moving cards up is only available online"
   },
   "errors": {
     "generic": "Something went wrong",
@@ -787,7 +793,12 @@
     "cropCoverFailed": "Failed to crop cover",
     "ownerOrEditorOnlyInvite": "Only the owner and editors can invite users",
     "noManageAccessPermission": "No permission to manage this access",
-    "noPermission": "No permission"
+    "noPermission": "No permission",
+    "noLevelAbove": "There is no level above",
+    "noEditAccessLevelAbove": "You don't have edit access to the level above",
+    "unauthorizedFileAction": "Authorization required. Please reload and sign in again.",
+    "forbiddenFileAction": "You do not have permission to upload or edit files here.",
+    "fileTooLarge50Mb": "File exceeds the 50 MB size limit."
   },
   "mediaPreview": {
     "mb": "MB",
@@ -828,7 +839,17 @@
     "unassigned": "Unassigned",
     "mergeConfirmTitle": "Merge cards?",
     "mergeConfirmSubtitle": "One common card will be created ({{count}} cards)",
-    "mergeConfirmDesc": "Description notes and checklists will merge into one card. Cards with media files or nested rooms will be preserved inside the new space."
+    "mergeConfirmDesc": "Description notes and checklists will merge into one card. Cards with media files or nested rooms will be preserved inside the new space.",
+    "moveUp": "Move up",
+    "moveUpConfirmTitle_one": "Move 1 card up to \"{{roomTitle}}\"?",
+    "moveUpConfirmTitle_other": "Move {{count}} cards up to \"{{roomTitle}}\"?",
+    "moveUpConfirmStickerTitle": "Move sticker \"{{title}}\" up to \"{{roomTitle}}\"?",
+    "moveUpWithContents": "Move up with contents",
+    "moveUpStickerOnly": "Move sticker only",
+    "moveUpChecklistWarning": "Checklist items and lists will disappear from the checklist and become regular cards.",
+    "moveUpListStickerWarning": "The list will disappear from the checklist and its items will become regular cards.",
+    "moveUpConfirmButton": "Move up",
+    "translateSelected": "Translate selected"
   },
   "sketch": {
     "title": "Card sketch",
@@ -1104,6 +1125,10 @@
   "translate": {
     "button": "Translate",
     "showOriginal": "Show original",
+    "showTranslation": "Show translation",
+    "translateCard": "Translate card",
+    "continueTranslation": "Continue translation",
+    "cancelProgress": "Cancel translation ({{done}}/{{total}})",
     "loading": "Translating…",
     "error": "Failed to translate"
   }

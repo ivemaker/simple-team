@@ -42,6 +42,9 @@ export const en: TranslationDict = {
   'error.translate_invalid_params': "kind, id, and target ('en' | 'ru') are required",
   'error.translate_not_found': 'Item to translate not found',
   'error.translate_failed': 'Translation failed',
+  'error.file_too_large_50mb': 'File exceeds the 50 MB size limit',
+  'error.room_id_required': 'roomId is required',
+  'error.attachment_mismatch': 'Attachment does not belong to this card',
 
   // Common agent & action labels
 
@@ -114,6 +117,21 @@ export const en: TranslationDict = {
     few: 'replace {{count}} items in list "{{title}}" on card "{{cardTitle}}"',
     many: 'replace {{count}} items in list "{{title}}" on card "{{cardTitle}}"',
   },
+  'confirm.delete_sticker_list': {
+    one: 'delete list "{{title}}" and 1 item',
+    few: 'delete list "{{title}}" and {{count}} items',
+    many: 'delete list "{{title}}" and {{count}} items',
+  },
+  'confirm.move_cards_to_sticker': 'move {{count}} cards into sticker "{{title}}"',
+  'confirm.move_cards_to_canvas': 'remove {{count}} cards from stickers onto the canvas',
+  'confirm.move_cards_up': {
+    one: 'move 1 card up to "{{roomTitle}}"',
+    few: 'move {{count}} cards up to "{{roomTitle}}"',
+    many: 'move {{count}} cards up to "{{roomTitle}}"',
+  },
+  'confirm.move_cards_up_sticker_only': 'move sticker "{{title}}" without its cards up to "{{roomTitle}}" (its cards will stay in place)',
+  'confirm.move_cards_up_stickers_only': 'move {{count}} stickers without their cards up to "{{roomTitle}}" (their cards will stay in place)',
+  'confirm.move_cards_up_checklist_note': 'Checklist items and lists will disappear from the checklist and become regular cards.',
 
   // Create card
   'card.create_failed': 'Failed to create card "{{title}}": {{message}}',
@@ -124,6 +142,7 @@ export const en: TranslationDict = {
   'card.duplicate_not_found': 'Card to duplicate not found in this room.',
   'card.duplicate_failed': 'Failed to duplicate cards: {{message}}',
   'card.duplicate_success_single': 'Created a copy of card {{title}}.',
+  'card.duplicate_sticker_success': 'Created a copy of sticker "{{title}}".',
   'card.duplicate_success_multiple': {
     one: 'Created copies of 1 card.',
     few: 'Created copies of {{count}} cards.',
@@ -277,7 +296,41 @@ export const en: TranslationDict = {
   // Stickers
   'sticker.create_failed': 'Failed to create sticker: {{message}}',
   'sticker.created': 'Created sticker "{{title}}"{{count}}.',
+  'sticker.created_column': 'Created column sticker "{{title}}"{{count}}.',
   'sticker.cards_count': ' with {{count}} cards',
+  'sticker.title_required': 'Please specify the sticker title.',
+  'sticker.not_found': 'Sticker "{{title}}" not found in this room.{{available}}',
+  'sticker.available_list': ' Available stickers: {{list}}.',
+  'sticker.multiple_matches': 'Found multiple stickers matching "{{title}}": {{list}}. Please clarify which one.',
+  'sticker.layout_invalid': "Invalid sticker layout. Expected 'free' or 'column'.",
+  'sticker.layout_already_column': 'Sticker "{{title}}" is already in column mode.',
+  'sticker.layout_already_free': 'Sticker "{{title}}" is already in free mode.',
+  'sticker.layout_switched_column': 'Switched sticker "{{title}}" to column mode.',
+  'sticker.layout_switched_free': 'Switched sticker "{{title}}" to free mode.',
+  'sticker.layout_failed': 'Failed to change sticker layout: {{message}}',
+  'sticker.deleted': 'Deleted sticker "{{title}}" (cards remained on the canvas).',
+  'sticker.deleted_list_kept_items': 'Deleted list sticker "{{title}}" (items of "{{listTitle}}" remained as regular cards on the canvas).',
+  'sticker.deleted_list_with_items': 'Deleted list "{{title}}" together with its items and sticker.',
+  'sticker.delete_failed': 'Failed to delete sticker: {{message}}',
+  'sticker.move_no_cards': 'No cards specified to move.',
+  'sticker.move_target_required': 'Specify target sticker title (sticker_title) or to_canvas: true.',
+  'sticker.moved_to_sticker': 'Moved {{count}} cards into sticker "{{title}}".',
+  'sticker.moved_to_list_sticker': 'Added {{count}} cards into list sticker "{{title}}" (checklist "{{listTitle}}").',
+  'sticker.moved_to_canvas': 'Removed {{count}} cards from stickers onto the canvas.',
+  'sticker.moved_already_there': 'All specified cards are already in sticker "{{title}}".',
+  'sticker.moved_already_canvas': 'All specified cards are already on the canvas outside stickers.',
+  'sticker.move_failed': 'Failed to move cards: {{message}}',
+
+  // Move cards up
+  'move_up.no_cards': 'Specify cards or a sticker to move up.',
+  'move_up.no_level_above': 'There is no level above this room.',
+  'move_up.no_access_above': 'You do not have edit permission for the level above.',
+  'move_up.failed': 'Failed to move cards up: {{message}}',
+  'move_up.success': {
+    one: 'Moved 1 card up to "{{roomTitle}}".',
+    few: 'Moved {{count}} cards up to "{{roomTitle}}".',
+    many: 'Moved {{count}} cards up to "{{roomTitle}}".',
+  },
 
   // Query & Memory
   'query.failed': 'Failed to search cards.',
@@ -317,6 +370,11 @@ export const en: TranslationDict = {
   },
   'select.selected_top': 'Selected {{countStr}}: {{titles}}.',
   'select.selected_more': 'Selected {{countStr}}: {{titles}} and {{more}} more.',
+
+  // Translate cards
+  'translate.fetch_failed': 'Failed to load room cards for translation.',
+  'translate.none_matched': 'No matching cards found for translation.',
+  'translate.started': 'Started translation: {{count}}',
 
   // Tables
   'table.specify_card': 'Specify card number or title with a table.',

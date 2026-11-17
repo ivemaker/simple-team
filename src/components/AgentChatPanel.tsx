@@ -125,7 +125,14 @@ interface AgentChatPanelProps {
   onAgentUsedCards?: (cardIds: string[]) => void;
   selectedCardIds?: string[];
   onApplyClientActions?: (
-    actions: Array<{ type: string; room_id: string; card_ids: string[]; mode?: 'replace' | 'add' }>,
+    actions: Array<{
+      type: string;
+      room_id: string;
+      card_ids: string[];
+      mode?: 'replace' | 'add';
+      target?: 'en' | 'ru';
+      sticker_id?: string;
+    }>,
     skipCameraFly?: boolean
   ) => void;
   checkIsUserBusy?: () => boolean;
@@ -396,11 +403,17 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
     setErrorMessage(null);
 
     try {
-      const res = await uploadChatAttachment(file, file.name);
+      const res = await uploadChatAttachment(file, file.name, { roomId: currentRoomId });
       setAttachedFile(res);
     } catch (err: any) {
       console.error('Chat file upload error:', err);
-      setErrorMessage(err.message ? translateDbError(err.message) : t('agent.fileUploadError'));
+      setErrorMessage(
+        (err as any)?.isUserFacing
+          ? err.message
+          : err.message
+          ? translateDbError(err.message)
+          : t('agent.fileUploadError')
+      );
     } finally {
       setIsUploadingAttachment(false);
       setAttachmentUploadName(null);
@@ -415,11 +428,17 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
     setErrorMessage(null);
 
     try {
-      const res = await uploadChatAttachment(blob, name || 'sketch.png');
+      const res = await uploadChatAttachment(blob, name || 'sketch.png', { roomId: currentRoomId });
       setAttachedFile(res);
     } catch (err: any) {
       console.error('Chat sketch upload error:', err);
-      setErrorMessage(err.message ? translateDbError(err.message) : t('agent.sketchSaveError'));
+      setErrorMessage(
+        (err as any)?.isUserFacing
+          ? err.message
+          : err.message
+          ? translateDbError(err.message)
+          : t('agent.sketchSaveError')
+      );
     } finally {
       setIsUploadingAttachment(false);
       setAttachmentUploadName(null);
@@ -492,6 +511,7 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
           const res = await uploadChatAttachment(recordedBlob, `voice_message${ext}`, {
             durationSec,
             cardTitles,
+            roomId: currentRoomId,
           });
           const voiceMessageText = res.description ? res.description.trim() : '';
 
@@ -511,7 +531,13 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
           });
         } catch (err: any) {
           console.error('Voice message transcription error:', err);
-          setErrorMessage(err.message ? translateDbError(err.message) : t('agent.voiceProcessingError'));
+          setErrorMessage(
+            (err as any)?.isUserFacing
+              ? err.message
+              : err.message
+              ? translateDbError(err.message)
+              : t('agent.voiceProcessingError')
+          );
         } finally {
           setIsTranscribingVoice(false);
         }
@@ -640,7 +666,7 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
 
       const targetCardIds: string[] = [];
       for (const act of currentRoomActions) {
-        if (Array.isArray(act.card_ids)) {
+        if (act.type !== 'translate' && Array.isArray(act.card_ids)) {
           for (const id of act.card_ids) {
             if (id && !targetCardIds.includes(id)) {
               targetCardIds.push(id);

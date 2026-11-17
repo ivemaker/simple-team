@@ -24,6 +24,7 @@ import { formatCardDateRange, isTaskOverdue } from '../lib/dateUtils';
 
 export interface ChecklistItemRowProps {
   item: ChecklistItem;
+  displayText?: string;
   groupId: string;
   cardId: string;
   idx: number;
@@ -81,6 +82,7 @@ export interface ChecklistItemRowProps {
 
 const ChecklistItemRowComponent: React.FC<ChecklistItemRowProps> = ({
   item,
+  displayText,
   groupId,
   cardId,
   idx,
@@ -133,6 +135,7 @@ const ChecklistItemRowComponent: React.FC<ChecklistItemRowProps> = ({
   const localMenuBtnRef = useRef<HTMLButtonElement | null>(null);
   const localAssigneeBtnRef = useRef<HTMLButtonElement | null>(null);
   const localTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const [isTextFocused, setIsTextFocused] = React.useState(false);
 
   const adjustTextareaHeight = (el: HTMLTextAreaElement | null) => {
     if (!el) return;
@@ -143,7 +146,7 @@ const ChecklistItemRowComponent: React.FC<ChecklistItemRowProps> = ({
 
   useLayoutEffect(() => {
     adjustTextareaHeight(localTextareaRef.current);
-  }, [item.text]);
+  }, [item.text, isTextFocused]);
 
   const itemOverdue =
     item.is_task &&
@@ -172,7 +175,9 @@ const ChecklistItemRowComponent: React.FC<ChecklistItemRowProps> = ({
       data-card-id={cardId}
       data-group-id={groupId}
       data-item-index={idx}
-      className={`group/chk relative flex flex-col gap-1 py-0.5 px-1 rounded transition-colors ${
+      className={`group/chk relative flex flex-col gap-1 py-0.5 px-1 rounded transition-colors [content-visibility:auto] ${
+        item.is_task ? '[contain-intrinsic-size:auto_52px]' : '[contain-intrinsic-size:auto_28px]'
+      } ${
         item.is_task ? 'bg-neutral-50/70 border border-neutral-200/60' : 'hover:bg-neutral-50/50'
       } ${isThisItemDragged ? 'opacity-40' : ''} ${
         isThisItemHighlighted ? 'checklist-item-highlight' : ''
@@ -180,14 +185,12 @@ const ChecklistItemRowComponent: React.FC<ChecklistItemRowProps> = ({
     >
       {showInsertBefore && (
         <div
-          className="absolute left-0 right-0 bg-blue-500 rounded-full pointer-events-none z-10"
-          style={{ height: '2px', top: '-3px' }}
+          className="absolute left-0 right-0 top-0 h-[2px] bg-blue-500 rounded-full pointer-events-none z-10"
         />
       )}
       {showInsertAfter && (
         <div
-          className="absolute left-0 right-0 bg-blue-500 rounded-full pointer-events-none z-10"
-          style={{ height: '2px', bottom: '-3px' }}
+          className="absolute left-0 right-0 bottom-0 h-[2px] bg-blue-500 rounded-full pointer-events-none z-10"
         />
       )}
 
@@ -230,16 +233,33 @@ const ChecklistItemRowComponent: React.FC<ChecklistItemRowProps> = ({
           {item.done && <Check className="w-2.5 h-2.5 stroke-[3]" />}
         </button>
 
-        {/* Item text input: plain text for shared/read-only, input for editable */}
+        {/* Item text: read-only translated/plain view or editable textarea on original item.text */}
         {!canEditContent ? (
           <span
-            className={`flex-1 text-xs select-text min-w-0 break-words py-0.5 leading-normal ${
+            className={`flex-1 text-xs select-text min-w-0 break-words whitespace-pre-wrap py-0.5 leading-normal ${
               item.done ? 'text-neutral-400 line-through' : 'text-neutral-800 font-normal'
             }`}
-            title={item.text}
+            title={displayText ?? item.text}
           >
-            {item.text}
+            {displayText ?? item.text}
           </span>
+        ) : displayText !== undefined && displayText !== item.text && !isTextFocused ? (
+          <div
+            data-drag-ignore="true"
+            onClick={(e) => {
+              e.stopPropagation();
+              setIsTextFocused(true);
+              setTimeout(() => {
+                localTextareaRef.current?.focus();
+              }, 0);
+            }}
+            style={{ minHeight: '20px', lineHeight: '20px' }}
+            className={`flex-1 text-xs min-w-0 break-words whitespace-pre-wrap py-0.5 leading-normal cursor-text ${
+              item.done ? 'text-neutral-400 line-through' : 'text-neutral-800 font-normal'
+            }`}
+          >
+            {displayText}
+          </div>
         ) : (
           <textarea
             ref={(el) => {
@@ -251,13 +271,17 @@ const ChecklistItemRowComponent: React.FC<ChecklistItemRowProps> = ({
             data-drag-ignore="true"
             value={item.text}
             onFocus={() => {
+              setIsTextFocused(true);
               onFocusItem(item.id);
             }}
             onChange={(e) => {
               adjustTextareaHeight(e.target);
               onChecklistTextChange(groupId, item.id, e.target.value);
             }}
-            onBlur={(e) => onChecklistTextBlur(groupId, item.id, e)}
+            onBlur={(e) => {
+              setIsTextFocused(false);
+              onChecklistTextBlur(groupId, item.id, e);
+            }}
             onKeyDown={(e) => onChecklistKeyDown(e, groupId, item.id, idx)}
             onPaste={(e) => {
               const pasteText = e.clipboardData?.getData('text');
@@ -479,7 +503,7 @@ const ChecklistItemRowComponent: React.FC<ChecklistItemRowProps> = ({
         )}
 
         {/* Delete item button */}
-        {variant !== 'shared' && (
+        {variant !== 'shared' && canEditContent && (
           <button
             type="button"
             data-drag-ignore="true"

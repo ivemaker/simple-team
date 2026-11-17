@@ -1,14 +1,35 @@
-import React, { useState, useRef, useEffect, useCallback } from 'react';
+import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Card, StickerLayout } from '../types';
-import { Palette, Trash2, ListTodo, Settings2, Check, Plus } from 'lucide-react';
+import { Palette, ListTodo, Settings2, Check, Plus } from 'lucide-react';
 import { CardPopover } from './CardPopover';
 import { STICKER_HEADER_HEIGHT, STICKER_PADDING } from '../utils/arrangeUnits';
+import { CardTranslationButton } from './CardTranslationButton';
+import type { TextLang } from '../utils/textLang';
+import {
+  getValidCardTitleTranslation,
+  inspectCardTranslationState,
+  type CardTranslationState,
+} from '../utils/cardTranslationPieces';
+import {
+  cancelBatchTranslation,
+  cancelCardTranslation,
+  setCardsShowOriginal,
+  startBatchTranslation,
+  useBatchTranslationJob,
+  useCardTranslationJob,
+  useIsCardTranslationRunning,
+  useShowOriginalCardIds,
+} from '../utils/translationJobs';
 
 interface StickerItemProps {
   card: Card;
+  memberCards?: Card[];
+  userId?: string | null;
+  isOfflineDemo?: boolean;
   scale?: number;
   scaleRef?: React.RefObject<number>;
+  isLiteZoomMode?: boolean;
   isSelected: boolean;
   isHighlighted?: boolean;
   isHovered?: boolean;
@@ -92,8 +113,12 @@ function darkenHexToRgba(hex: string, factor: number, alpha: number): string {
 
 const StickerItemComponent: React.FC<StickerItemProps> = ({
   card,
+  memberCards = [],
+  userId,
+  isOfflineDemo = false,
   scale,
   scaleRef,
+  isLiteZoomMode = false,
   isSelected,
   isHighlighted = false,
   isHovered = false,
@@ -112,7 +137,101 @@ const StickerItemComponent: React.FC<StickerItemProps> = ({
   isColumnEmpty = false,
   isColumnEndDropActive = false,
 }) => {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const uiLang: TextLang = i18n.language === 'ru' ? 'ru' : 'en';
+  const stickerBatchId = `sticker:${card.id}`;
+  const batchJob = useBatchTranslationJob(stickerBatchId);
+  const translationJob = useCardTranslationJob(card.id);
+  const isCardLockedByTranslation = useIsCardTranslationRunning(card.id);
+  const isTranslationRunning =
+    batchJob.running || Boolean(translationJob?.running) || isCardLockedByTranslation;
+  const showOriginalIds = useShowOriginalCardIds(userId);
+  const stickerOwnShowOriginal = showOriginalIds.has(card.id);
+  const effectiveCanEdit = canEdit && !isTranslationRunning;
+
+  const allTargetCards = useMemo(() => [card, ...memberCards], [card, memberCards]);
+  const allTargetIds = useMemo(() => allTargetCards.map((c) => c.id), [allTargetCards]);
+
+  const { aggregateTranslationState, aggregateShowOriginal } = useMemo(() => {
+    let totalForeignCount = 0;
+    let translatedCount = 0;
+    let remaining = 0;
+    const cardsWithValidTranslations: Card[] = [];
+
+    for (const target of allTargetCards) {
+      const st = inspectCardTranslationState(target, uiLang);
+      totalForeignCount += st.totalForeignCount;
+      translatedCount += st.translatedCount;
+      remaining += st.remaining;
+      if (st.hasAnyValidTranslation) {
+        cardsWithValidTranslations.push(target);
+      }
+    }
+
+    const aggState: CardTranslationState = {
+      untranslatedPieces: [],
+      totalForeignCount,
+      translatedCount,
+      hasForeignText: totalForeignCount > 0,
+      hasAnyValidTranslation: translatedCount > 0,
+      allTranslated: totalForeignCount > 0 && remaining === 0,
+      remaining,
+    };
+
+    const aggShowOriginal =
+      cardsWithValidTranslations.length > 0
+        ? cardsWithValidTranslations.every((c) => showOriginalIds.has(c.id))
+        : stickerOwnShowOriginal;
+
+    return {
+      aggregateTranslationState: aggState,
+      aggregateShowOriginal: aggShowOriginal,
+    };
+  }, [allTargetCards, uiLang, showOriginalIds, stickerOwnShowOriginal]);
+
+  const stickerButtonJob = batchJob.running
+    ? { running: true, done: batchJob.doneCards, total: batchJob.totalCards }
+    : translationJob?.running
+    ? { running: true, done: translationJob.done, total: translationJob.total }
+    : null;
+
+  const handleStickerTranslateClick = useCallback(() => {
+    const isFullyTranslatedAndShown =
+      aggregateTranslationState.allTranslated && !aggregateShowOriginal;
+    const isShowingOriginalWithCache =
+      aggregateShowOriginal && aggregateTranslationState.hasAnyValidTranslation;
+
+    if (isFullyTranslatedAndShown) {
+      setCardsShowOriginal(userId, allTargetIds, true);
+    } else if (isShowingOriginalWithCache) {
+      setCardsShowOriginal(userId, allTargetIds, false);
+    } else {
+      setCardsShowOriginal(userId, allTargetIds, false);
+      void startBatchTranslation(stickerBatchId, allTargetIds, uiLang, userId, allTargetIds);
+    }
+  }, [
+    aggregateTranslationState.allTranslated,
+    aggregateTranslationState.hasAnyValidTranslation,
+    aggregateShowOriginal,
+    allTargetIds,
+    stickerBatchId,
+    uiLang,
+    userId,
+  ]);
+
+  const handleStickerCancelClick = useCallback(() => {
+    if (batchJob.running) {
+      cancelBatchTranslation(stickerBatchId);
+    } else {
+      cancelCardTranslation(card.id);
+    }
+  }, [batchJob.running, card.id, stickerBatchId]);
+
+  const translatedTitle = !stickerOwnShowOriginal
+    ? getValidCardTitleTranslation(card.title_translations, uiLang, card.title)
+    : null;
+  const displayStickerTitle = translatedTitle ?? card.title;
+
   const isColumn = card.sticker_layout === 'column';
   const defaultStickerTitle = t('sticker.defaultTitle', 'Sticker');
   const [isEditingTitle, setIsEditingTitle] = useState(false);
@@ -150,6 +269,14 @@ const StickerItemComponent: React.FC<StickerItemProps> = ({
       titleInputRef.current?.select();
     }
   }, [isEditingTitle]);
+
+  useEffect(() => {
+    if (isTranslationRunning) {
+      setIsEditingTitle(false);
+      setIsColorPickerOpen(false);
+      setIsLayoutMenuOpen(false);
+    }
+  }, [isTranslationRunning]);
 
   // Handle closing color popover and saving changes once to DB with undo logging
   const handleCloseColorPicker = useCallback(() => {
@@ -200,7 +327,7 @@ const StickerItemComponent: React.FC<StickerItemProps> = ({
 
   // Resize handler
   const handleResizePointerDown = (e: React.PointerEvent) => {
-    if (!canEdit || e.button !== 0) return;
+    if (!effectiveCanEdit || e.button !== 0) return;
     e.stopPropagation();
 
     const startX = e.clientX;
@@ -349,107 +476,121 @@ const StickerItemComponent: React.FC<StickerItemProps> = ({
               <span
                 data-drag-ignore="true"
                 onDoubleClick={(e) => {
-                  if (!canEdit) return;
+                  if (!effectiveCanEdit) return;
                   e.stopPropagation();
                   setIsEditingTitle(true);
                 }}
-                title={canEdit ? t('sticker.doubleClickRename', 'Double click to rename') : undefined}
-                className="text-xs font-semibold text-neutral-800 truncate cursor-text hover:text-neutral-950 transition-colors"
+                title={effectiveCanEdit ? t('sticker.doubleClickRename', 'Double click to rename') : undefined}
+                style={
+                  isLiteZoomMode
+                    ? {
+                        fontSize: 'calc(13px * min(var(--lite-title-scale, 1), 1.6))',
+                        lineHeight: 1.2,
+                      }
+                    : undefined
+                }
+                className={`text-neutral-800 truncate cursor-text hover:text-neutral-950 transition-colors ${
+                  isLiteZoomMode ? 'font-bold' : 'text-xs font-semibold'
+                }`}
               >
-                {card.title || defaultStickerTitle}
+                {displayStickerTitle || defaultStickerTitle}
               </span>
             )}
           </div>
 
-          {/* Header Right Controls: Layout Mode Switcher & Delete Sticker */}
-          {canEdit && (
-            <div className="flex items-center gap-0.5 shrink-0">
-              <div className="relative" ref={layoutMenuRef}>
-                <button
-                  type="button"
-                  id={`btn-sticker-layout-${card.id}`}
-                  data-drag-ignore="true"
-                  onPointerDown={(e) => e.stopPropagation()}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setIsLayoutMenuOpen((prev) => !prev);
-                  }}
-                  title={t('sticker.layoutMode', 'Sticker layout')}
-                  className={`p-1 rounded-lg hover:bg-black/10 text-neutral-600 hover:text-neutral-900 transition-all cursor-pointer ${
-                    isSelected || isLayoutMenuOpen ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
-                  } ${isLayoutMenuOpen ? 'bg-black/10 text-neutral-900' : ''}`}
-                >
-                  <Settings2 className="w-3.5 h-3.5" />
-                </button>
+          {/* Header Right Controls: Translate Button & Layout Mode Switcher */}
+          {(effectiveCanEdit ||
+            (!isOfflineDemo && (aggregateTranslationState.hasForeignText || isTranslationRunning))) && (
+            <div className="flex items-center gap-1 shrink-0 ml-2">
+              {!isOfflineDemo && (
+                <CardTranslationButton
+                  cardId={card.id}
+                  userId={userId}
+                  targetLang={uiLang}
+                  translationState={aggregateTranslationState}
+                  showOriginal={aggregateShowOriginal}
+                  job={stickerButtonJob}
+                  isHoveredOrSelected={Boolean(isSelected || isHovered)}
+                  onTranslateClick={handleStickerTranslateClick}
+                  onCancelClick={handleStickerCancelClick}
+                  variant="sticker"
+                />
+              )}
 
-                <CardPopover
-                  isOpen={isLayoutMenuOpen}
-                  onClose={() => setIsLayoutMenuOpen(false)}
-                  anchorRef={layoutMenuRef}
-                  placement="bottom"
-                  align="end"
-                >
-                  <div
+              {effectiveCanEdit && (
+                <div className="relative" ref={layoutMenuRef}>
+                  <button
+                    type="button"
+                    id={`btn-sticker-layout-${card.id}`}
                     data-drag-ignore="true"
                     onPointerDown={(e) => e.stopPropagation()}
-                    onClick={(e) => e.stopPropagation()}
-                    className="w-44 p-1 bg-white/95 backdrop-blur-md rounded-xl border border-neutral-200/90 shadow-xl flex flex-col gap-0.5 text-xs select-none animate-in fade-in zoom-in-95 duration-100"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setIsLayoutMenuOpen((prev) => !prev);
+                    }}
+                    title={t('sticker.layoutMode', 'Sticker layout')}
+                    className={`p-1 rounded-lg hover:bg-black/10 text-neutral-600 hover:text-neutral-900 transition-all cursor-pointer ${
+                      isSelected || isHovered || isLayoutMenuOpen
+                        ? 'opacity-100'
+                        : 'opacity-0 group-hover:opacity-100'
+                    } ${isLayoutMenuOpen ? 'bg-black/10 text-neutral-900' : ''}`}
                   >
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setIsLayoutMenuOpen(false);
-                        if (isColumn) {
-                          onChangeLayout?.(card.id, 'free');
-                        }
-                      }}
-                      className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-left transition-colors cursor-pointer ${
-                        !isColumn ? 'bg-neutral-100 font-semibold text-neutral-900' : 'text-neutral-700 hover:bg-neutral-50'
-                      }`}
-                    >
-                      <span>{t('sticker.layoutFreeform', 'Freeform')}</span>
-                      {!isColumn && <Check className="w-3.5 h-3.5 text-neutral-800 shrink-0" />}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setIsLayoutMenuOpen(false);
-                        if (!isColumn) {
-                          onChangeLayout?.(card.id, 'column');
-                        }
-                      }}
-                      className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-left transition-colors cursor-pointer ${
-                        isColumn ? 'bg-neutral-100 font-semibold text-neutral-900' : 'text-neutral-700 hover:bg-neutral-50'
-                      }`}
-                    >
-                      <span>{t('sticker.layoutColumn', 'Column')}</span>
-                      {isColumn && <Check className="w-3.5 h-3.5 text-neutral-800 shrink-0" />}
-                    </button>
-                  </div>
-                </CardPopover>
-              </div>
+                    <Settings2 className="w-3.5 h-3.5" />
+                  </button>
 
-              <button
-                type="button"
-                data-drag-ignore="true"
-                onPointerDown={(e) => e.stopPropagation()}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onDelete?.(card.id);
-                }}
-                title={t('sticker.deleteSticker', 'Delete sticker')}
-                className={`p-1 rounded-lg hover:bg-black/10 text-neutral-600 hover:text-rose-600 transition-all cursor-pointer ${
-                  isSelected || isLayoutMenuOpen ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
-                }`}
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-              </button>
+                  <CardPopover
+                    isOpen={isLayoutMenuOpen}
+                    onClose={() => setIsLayoutMenuOpen(false)}
+                    anchorRef={layoutMenuRef}
+                    placement="bottom"
+                    align="end"
+                  >
+                    <div
+                      data-drag-ignore="true"
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onClick={(e) => e.stopPropagation()}
+                      className="w-44 p-1 bg-white/95 backdrop-blur-md rounded-xl border border-neutral-200/90 shadow-xl flex flex-col gap-0.5 text-xs select-none animate-in fade-in zoom-in-95 duration-100"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsLayoutMenuOpen(false);
+                          if (isColumn) {
+                            onChangeLayout?.(card.id, 'free');
+                          }
+                        }}
+                        className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-left transition-colors cursor-pointer ${
+                          !isColumn ? 'bg-neutral-100 font-semibold text-neutral-900' : 'text-neutral-700 hover:bg-neutral-50'
+                        }`}
+                      >
+                        <span>{t('sticker.layoutFreeform', 'Freeform')}</span>
+                        {!isColumn && <Check className="w-3.5 h-3.5 text-neutral-800 shrink-0" />}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsLayoutMenuOpen(false);
+                          if (!isColumn) {
+                            onChangeLayout?.(card.id, 'column');
+                          }
+                        }}
+                        className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-left transition-colors cursor-pointer ${
+                          isColumn ? 'bg-neutral-100 font-semibold text-neutral-900' : 'text-neutral-700 hover:bg-neutral-50'
+                        }`}
+                      >
+                        <span>{t('sticker.layoutColumn', 'Column')}</span>
+                        {isColumn && <Check className="w-3.5 h-3.5 text-neutral-800 shrink-0" />}
+                      </button>
+                    </div>
+                  </CardPopover>
+                </div>
+              )}
             </div>
           )}
         </div>
 
         {/* Next-Card Slot in Column Sticker (height 36px, width = column cards, 12px gap below last card) */}
-        {isColumn && canEdit && (
+        {isColumn && effectiveCanEdit && (
           <button
             type="button"
             data-drag-ignore="true"
@@ -502,110 +643,114 @@ const StickerItemComponent: React.FC<StickerItemProps> = ({
         )}
 
         {/* Interactive Controls in Bottom-Right Corner (Color Popover Button & Resize Handle) */}
-        {canEdit && (
+        {effectiveCanEdit && (
           <div
             data-drag-ignore="true"
             style={{ pointerEvents: 'auto' }}
             className={`absolute bottom-2 right-2 flex items-center gap-1.5 transition-opacity ${
-              isHovered ? 'opacity-100' : 'opacity-40 group-hover:opacity-100'
+              isHovered || isSelected ? 'opacity-100' : 'opacity-40 group-hover:opacity-100'
             }`}
           >
             {/* Color & Opacity Popover Button */}
-            <div className="relative" ref={colorPickerRef}>
-              <button
-                type="button"
-                id={`btn-sticker-color-${card.id}`}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  if (!isColorPickerOpen) {
-                    initialColorRef.current = card.sticker_color || '#6366f1';
-                    initialOpacityRef.current = card.sticker_opacity ?? 0.2;
-                    setLiveColor(card.sticker_color || '#6366f1');
-                    setLiveOpacity(card.sticker_opacity ?? 0.2);
-                    setIsColorPickerOpen(true);
-                  } else {
-                    handleCloseColorPicker();
-                  }
-                }}
-                title={t('sticker.colorAndOpacity', 'Color and opacity')}
-                className="w-6 h-6 rounded-lg bg-white/90 hover:bg-white text-neutral-700 shadow-xs border border-neutral-200/80 flex items-center justify-center cursor-pointer transition-all hover:scale-105"
-              >
-                <Palette className="w-3.5 h-3.5" />
-              </button>
+            {effectiveCanEdit && (
+              <div className="relative" ref={colorPickerRef}>
+                <button
+                  type="button"
+                  id={`btn-sticker-color-${card.id}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (!isColorPickerOpen) {
+                      initialColorRef.current = card.sticker_color || '#6366f1';
+                      initialOpacityRef.current = card.sticker_opacity ?? 0.2;
+                      setLiveColor(card.sticker_color || '#6366f1');
+                      setLiveOpacity(card.sticker_opacity ?? 0.2);
+                      setIsColorPickerOpen(true);
+                    } else {
+                      handleCloseColorPicker();
+                    }
+                  }}
+                  title={t('sticker.colorAndOpacity', 'Color and opacity')}
+                  className="w-6 h-6 rounded-lg bg-white/90 hover:bg-white text-neutral-700 shadow-xs border border-neutral-200/80 flex items-center justify-center cursor-pointer transition-all hover:scale-105"
+                >
+                  <Palette className="w-3.5 h-3.5" />
+                </button>
 
-              {/* Popover Menu via CardPopover */}
-              <CardPopover
-                isOpen={isColorPickerOpen}
-                onClose={handleCloseColorPicker}
-                anchorRef={colorPickerRef}
-                placement="top"
-                align="end"
-              >
-                <div className="w-56 p-3 bg-white/95 backdrop-blur-md rounded-xl border border-neutral-200/90 shadow-xl flex flex-col gap-3 select-none animate-in fade-in zoom-in-95 duration-100">
-                  <div className="text-[11px] font-semibold text-neutral-500 uppercase tracking-wider">
-                    {t('sticker.colorPalette', 'Color palette')}
-                  </div>
-
-                  {/* 8 Color Swatches */}
-                  <div className="grid grid-cols-4 gap-2">
-                    {PALETTE_COLORS.map((c) => (
-                      <button
-                        key={c}
-                        type="button"
-                        onClick={() => setLiveColor(c)}
-                        style={{ backgroundColor: c }}
-                        className={`w-9 h-7 rounded-lg transition-transform cursor-pointer flex items-center justify-center ${
-                          liveColor === c
-                            ? 'ring-2 ring-offset-2 ring-neutral-800 scale-105'
-                            : 'hover:scale-105'
-                        }`}
-                      />
-                    ))}
-                  </div>
-
-                  {/* Opacity Slider */}
-                  <div className="flex flex-col gap-1.5 pt-1 border-t border-neutral-100">
-                    <div className="flex items-center justify-between text-xs text-neutral-600">
-                      <span>{t('sticker.opacity', 'Opacity')}</span>
-                      <span className="font-mono text-[11px]">
-                        {Math.round(liveOpacity * 100)}%
-                      </span>
+                {/* Popover Menu via CardPopover */}
+                <CardPopover
+                  isOpen={isColorPickerOpen}
+                  onClose={handleCloseColorPicker}
+                  anchorRef={colorPickerRef}
+                  placement="top"
+                  align="end"
+                >
+                  <div className="w-56 p-3 bg-white/95 backdrop-blur-md rounded-xl border border-neutral-200/90 shadow-xl flex flex-col gap-3 select-none animate-in fade-in zoom-in-95 duration-100">
+                    <div className="text-[11px] font-semibold text-neutral-500 uppercase tracking-wider">
+                      {t('sticker.colorPalette', 'Color palette')}
                     </div>
-                    <input
-                      type="range"
-                      min="0"
-                      max="1"
-                      step="0.01"
-                      value={liveOpacity}
-                      onChange={(e) => setLiveOpacity(parseFloat(e.target.value))}
-                      className="w-full h-1.5 bg-neutral-200 rounded-lg appearance-none cursor-pointer accent-neutral-800"
-                    />
+
+                    {/* 8 Color Swatches */}
+                    <div className="grid grid-cols-4 gap-2">
+                      {PALETTE_COLORS.map((c) => (
+                        <button
+                          key={c}
+                          type="button"
+                          onClick={() => setLiveColor(c)}
+                          style={{ backgroundColor: c }}
+                          className={`w-9 h-7 rounded-lg transition-transform cursor-pointer flex items-center justify-center ${
+                            liveColor === c
+                              ? 'ring-2 ring-offset-2 ring-neutral-800 scale-105'
+                              : 'hover:scale-105'
+                          }`}
+                        />
+                      ))}
+                    </div>
+
+                    {/* Opacity Slider */}
+                    <div className="flex flex-col gap-1.5 pt-1 border-t border-neutral-100">
+                      <div className="flex items-center justify-between text-xs text-neutral-600">
+                        <span>{t('sticker.opacity', 'Opacity')}</span>
+                        <span className="font-mono text-[11px]">
+                          {Math.round(liveOpacity * 100)}%
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min="0"
+                        max="1"
+                        step="0.01"
+                        value={liveOpacity}
+                        onChange={(e) => setLiveOpacity(parseFloat(e.target.value))}
+                        className="w-full h-1.5 bg-neutral-200 rounded-lg appearance-none cursor-pointer accent-neutral-800"
+                      />
+                    </div>
                   </div>
-                </div>
-              </CardPopover>
-            </div>
+                </CardPopover>
+              </div>
+            )}
 
             {/* Resize Handle */}
-            <div
-              onPointerDown={handleResizePointerDown}
-              title={t('sticker.resize', 'Resize')}
-              className={`w-6 h-6 rounded-lg bg-white/90 hover:bg-white text-neutral-700 shadow-xs border border-neutral-200/80 flex items-center justify-center transition-all hover:scale-105 ${
-                isColumn ? 'cursor-ew-resize' : 'cursor-nwse-resize'
-              }`}
-            >
-              <svg
-                className="w-3 h-3 text-neutral-500"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2.5"
-                strokeLinecap="round"
-                strokeLinejoin="round"
+            {effectiveCanEdit && (
+              <div
+                onPointerDown={handleResizePointerDown}
+                title={t('sticker.resize', 'Resize')}
+                className={`w-6 h-6 rounded-lg bg-white/90 hover:bg-white text-neutral-700 shadow-xs border border-neutral-200/80 flex items-center justify-center transition-all hover:scale-105 ${
+                  isColumn ? 'cursor-ew-resize' : 'cursor-nwse-resize'
+                }`}
               >
-                <line x1="21" y1="9" x2="9" y2="21" />
-                <line x1="21" y1="15" x2="15" y2="21" />
-              </svg>
-            </div>
+                <svg
+                  className="w-3 h-3 text-neutral-500"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2.5"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                >
+                  <line x1="21" y1="9" x2="9" y2="21" />
+                  <line x1="21" y1="15" x2="15" y2="21" />
+                </svg>
+              </div>
+            )}
           </div>
         )}
       </div>

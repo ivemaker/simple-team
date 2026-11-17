@@ -62,6 +62,70 @@ export function setChecklistCollapsedLocal(
   return current;
 }
 
+export const LONG_CHECKLIST_LIMIT = 40;
+const EXPANDED_LISTS_STORAGE_PREFIX = 'simpleteam.expandedLists.';
+export const EXPANDED_LISTS_CHANGE_EVENT = 'simpleteam:expanded-lists-changed';
+
+export function getExpandedListsStorageKey(userId?: string | null): string {
+  return `${EXPANDED_LISTS_STORAGE_PREFIX}${userId || 'anon'}`;
+}
+
+export function loadExpandedListsMap(userId?: string | null): Record<string, true> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(getExpandedListsStorageKey(userId));
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    const clean: Record<string, true> = {};
+    if (Array.isArray(parsed)) {
+      for (const id of parsed) {
+        if (typeof id === 'string' && id) clean[id] = true;
+      }
+      return clean;
+    }
+    if (parsed && typeof parsed === 'object') {
+      for (const [k, v] of Object.entries(parsed)) {
+        if (v === true) clean[k] = true;
+      }
+    }
+    return clean;
+  } catch {
+    return {};
+  }
+}
+
+export function saveExpandedListsMap(userId: string | null | undefined, map: Record<string, true>): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const ids = Object.keys(map).filter((k) => map[k] === true);
+    window.localStorage.setItem(getExpandedListsStorageKey(userId), JSON.stringify(ids));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function setChecklistExpandedLocal(
+  userId: string | null | undefined,
+  listId: string,
+  expanded: boolean
+): Record<string, true> {
+  const current = loadExpandedListsMap(userId);
+  if (expanded) {
+    current[listId] = true;
+  } else {
+    delete current[listId];
+  }
+  saveExpandedListsMap(userId, current);
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(
+      new CustomEvent(EXPANDED_LISTS_CHANGE_EVENT, {
+        detail: { userId: userId || 'anon', map: current },
+      })
+    );
+  }
+  return current;
+}
+
 export function normalizeChecklist(data: any): ChecklistGroup[] {
   if (!data) return [];
   let parsed = data;

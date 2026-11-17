@@ -408,7 +408,9 @@
     "setDates": "Указать сроки",
     "toCanvas": "На холст",
     "toInside": "Внутрь карточки",
-    "unassigned": "Не назначен"
+    "unassigned": "Не назначен",
+    "showAllCount": "Показать все ({{count}})",
+    "collapseTo40": "Свернуть до 40"
   },
   "sticker": {
     "defaultTitle": "Стикер",
@@ -697,6 +699,7 @@
     "moveItemRedone": "Перемещение пункта повторено",
     "createListRedone": "Создание списка повторено",
     "actionRedoneNamed": "Действие ({{type}}) повторено",
+    "redone": "Повторено",
     "undoneInRoom": "Отменено в «{{title}}»",
     "redoneInRoom": "Повторено в «{{title}}»",
     "deletedCountUndo": "Удалено {{count}} · Отменить",
@@ -756,7 +759,10 @@
     "duplicateOnlyOnline": "Дублирование доступно только в онлайн-режиме",
     "sharedRoomsNotification": "С вами поделились {{count}} комнатами",
     "sharedRoomsNotification_other": "С вами поделились {{count}} комнатами",
-    "leftRoom": "Вы вышли из комнаты «{{title}}»"
+    "leftRoom": "Вы вышли из комнаты «{{title}}»",
+    "movedUp": "Поднято наверх",
+    "goAction": "Перейти",
+    "moveUpOnlyOnline": "Перенос на уровень выше доступен только в онлайн-режиме"
   },
   "errors": {
     "generic": "Что-то пошло не так",
@@ -796,7 +802,12 @@
     "cropCoverFailed": "Не удалось кадрировать обложку",
     "ownerOrEditorOnlyInvite": "Приглашать могут только владелец и редакторы",
     "noManageAccessPermission": "Нет прав на управление этим доступом",
-    "noPermission": "Нет прав"
+    "noPermission": "Нет прав",
+    "noLevelAbove": "Выше уровня нет",
+    "noEditAccessLevelAbove": "Нет прав на уровень выше",
+    "unauthorizedFileAction": "Требуется авторизация. Обновите страницу и войдите снова.",
+    "forbiddenFileAction": "Нет прав на загрузку или изменение файлов в этой комнате.",
+    "fileTooLarge50Mb": "Размер файла превышает лимит 50 МБ."
   },
   "mediaPreview": {
     "mb": "МБ",
@@ -837,7 +848,18 @@
     "unassigned": "Без исполнителя",
     "mergeConfirmTitle": "Объединить карточки?",
     "mergeConfirmSubtitle": "Будет создана одна общая карточка ({{count}} шт.)",
-    "mergeConfirmDesc": "Тексты описаний и чек-листы объединятся в одной карточке. Карточки с медиа-файлами или вложенными комнатами будут сохранены внутри нового пространства."
+    "mergeConfirmDesc": "Тексты описаний и чек-листы объединятся в одной карточке. Карточки с медиа-файлами или вложенными комнатами будут сохранены внутри нового пространства.",
+    "moveUp": "Наверх",
+    "moveUpConfirmTitle_one": "Поднять {{count}} карточку на уровень выше, в «{{roomTitle}}»?",
+    "moveUpConfirmTitle_few": "Поднять {{count}} карточки на уровень выше, в «{{roomTitle}}»?",
+    "moveUpConfirmTitle_many": "Поднять {{count}} карточек на уровень выше, в «{{roomTitle}}»?",
+    "moveUpConfirmStickerTitle": "Поднять стикер «{{title}}» на уровень выше, в «{{roomTitle}}»?",
+    "moveUpWithContents": "Поднять вместе с содержимым",
+    "moveUpStickerOnly": "Поднять только стикер",
+    "moveUpChecklistWarning": "Пункты и списки исчезнут из чек-листа и станут обычными карточками.",
+    "moveUpListStickerWarning": "Список исчезнет из чек-листа, пункты станут обычными карточками.",
+    "moveUpConfirmButton": "Поднять",
+    "translateSelected": "Перевести выделенное"
   },
   "sketch": {
     "title": "Скетч для карточки",
@@ -1117,6 +1139,10 @@
   "translate": {
     "button": "Перевести",
     "showOriginal": "Показать оригинал",
+    "showTranslation": "Показать перевод",
+    "translateCard": "Перевести карточку",
+    "continueTranslation": "Доперевести",
+    "cancelProgress": "Отменить перевод ({{done}}/{{total}})",
     "loading": "Перевод…",
     "error": "Не удалось перевести"
   }

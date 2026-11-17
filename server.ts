@@ -8,6 +8,8 @@ import * as XLSX from 'xlsx';
 import { computeArrangedPositions, ArrangeMode } from './src/utils/arrangeCards';
 import { validateAndParseGoogleSheetsUrl, fetchGoogleSheetData } from './src/utils/googleSheetsServer';
 import { TableSnapshot, parseBufferToTableSnapshot } from './src/utils/tableSnapshot';
+import { hashText } from './src/utils/textLang';
+import { inspectCardTranslationState } from './src/utils/cardTranslationPieces';
 
 async function startServer() {
   const app = express();
@@ -53,6 +55,68 @@ async function startServer() {
       console.warn('getUserLang error:', err);
       return 'en';
     }
+  }
+
+  const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
+
+  async function requireUser(req: express.Request, res: express.Response) {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || typeof authHeader !== 'string' || !authHeader.startsWith('Bearer ')) {
+      res.status(401).json({ error: st('en', 'error.unauthorized_missing_token') });
+      return null;
+    }
+
+    const token = authHeader.slice(7).trim();
+    if (!token) {
+      res.status(401).json({ error: st('en', 'error.unauthorized_empty_token') });
+      return null;
+    }
+
+    const supabase = getSupabaseAdmin();
+    const {
+      data: { user },
+      error: authError,
+    } = await supabase.auth.getUser(token);
+
+    if (authError || !user || !user.id) {
+      res.status(401).json({ error: st('en', 'error.unauthorized_invalid_token') });
+      return null;
+    }
+
+    return { user, supabase };
+  }
+
+  async function canEditCard(
+    cardId: string,
+    userId: string,
+    supabaseClient = getSupabaseAdmin()
+  ): Promise<boolean> {
+    if (!cardId || !userId) return false;
+    const { data: cardRow, error: cardErr } = await supabaseClient
+      .from('cards')
+      .select('id, room_id, child_room_id, deleted_at')
+      .eq('id', cardId)
+      .maybeSingle();
+
+    if (cardErr || !cardRow || cardRow.deleted_at) {
+      return false;
+    }
+
+    const roomIdsToCheck = Array.from(
+      new Set([cardRow.room_id, cardRow.child_room_id].filter((r): r is string => Boolean(r)))
+    );
+
+    for (const rId of roomIdsToCheck) {
+      const { data: canEdit, error: permErr } = await supabaseClient.rpc('user_can_edit_room', {
+        target_room_id: rId,
+        uid: userId,
+      });
+      if (!permErr && canEdit === true) {
+        return true;
+      }
+    }
+
+    return false;
   }
 
   const GEMINI_PRICING: Record<string, { inputCostPerMillion: number; outputCostPerMillion: number }> = {
@@ -760,6 +824,456 @@ ${sourceTexts}
     return lastVisibleIdx + 1;
   };
 
+  const loadRoomStickerMeta = async (supabase: any, roomId: string, userLang: ServerLang) => {
+    const listByStickerId = new Map<
+      string,
+      {
+        listId: string;
+        listTitle: string;
+        parentCardId: string;
+        parentCardTitle: string;
+        items: any[];
+        activeItemsCount: number;
+        orderByCardId: Map<string, number>;
+      }
+    >();
+    const itemLinkByCardId = new Map<
+      string,
+      {
+        itemId: string;
+        listId: string;
+        listTitle: string;
+        stickerId: string | null;
+        parentCardId: string;
+        parentCardTitle: string;
+        item: any;
+        index: number;
+      }
+    >();
+
+    const { data: roomRow } = await supabase
+      .from('rooms')
+      .select('parent_card_id')
+      .eq('id', roomId)
+      .maybeSingle();
+
+    const parentCardId: string | null = roomRow?.parent_card_id || null;
+    let parentCard: { id: string; title: string; checklist: any[] } | null = null;
+
+    if (parentCardId) {
+      const { data: pCard } = await supabase
+        .from('cards')
+        .select('id, title, checklist')
+        .eq('id', parentCardId)
+        .is('deleted_at', null)
+        .maybeSingle();
+
+      if (pCard) {
+        const parentCardTitle = (pCard.title || '').trim() || st(userLang, 'action.unnamed_card');
+        const groups = Array.isArray(pCard.checklist) ? pCard.checklist : [];
+        parentCard = { id: pCard.id, title: parentCardTitle, checklist: groups };
+
+        for (const g of groups) {
+          const items = Array.isArray(g?.items) ? g.items : [];
+          const activeItemsCount = items.filter((it: any) => !it?.hidden).length;
+          const listTitle = (g?.title || '').trim() || st(userLang, 'format.checklist');
+          const orderByCardId = new Map<string, number>();
+
+          for (let i = 0; i < items.length; i++) {
+            const it = items[i];
+            if (it?.card_id) {
+              orderByCardId.set(it.card_id, i);
+              itemLinkByCardId.set(it.card_id, {
+                itemId: it.id,
+                listId: g.id,
+                listTitle,
+                stickerId: g.sticker_id || null,
+                parentCardId: pCard.id,
+                parentCardTitle,
+                item: it,
+                index: i,
+              });
+            }
+          }
+
+          if (g?.sticker_id) {
+            listByStickerId.set(g.sticker_id, {
+              listId: g.id,
+              listTitle,
+              parentCardId: pCard.id,
+              parentCardTitle,
+              items,
+              activeItemsCount,
+              orderByCardId,
+            });
+          }
+        }
+      }
+    }
+
+    return { parentCardId, parentCard, listByStickerId, itemLinkByCardId };
+  };
+
+  const resolveRoomStickerByTitle = async (
+    supabase: any,
+    roomId: string,
+    rawTitle: any,
+    userLang: ServerLang
+  ): Promise<{ sticker: any | null; errorReply?: string }> => {
+    const cleanTitle = typeof rawTitle === 'string' ? rawTitle.trim() : '';
+    if (!cleanTitle) {
+      return { sticker: null, errorReply: st(userLang, 'sticker.title_required') };
+    }
+
+    const { data: stickers } = await supabase
+      .from('cards')
+      .select('*')
+      .eq('room_id', roomId)
+      .eq('type', 'sticker')
+      .is('deleted_at', null)
+      .order('created_at', { ascending: true });
+
+    const allStickers = Array.isArray(stickers) ? stickers : [];
+    const needle = cleanTitle.toLowerCase();
+    const exactMatches = allStickers.filter(
+      (s: any) => (s.title || '').trim().toLowerCase() === needle
+    );
+
+    if (exactMatches.length === 1) {
+      return { sticker: exactMatches[0] };
+    }
+    if (exactMatches.length > 1) {
+      const list = exactMatches
+        .map((s: any) => `«${(s.title || st(userLang, 'format.sticker')).trim()}»`)
+        .join(', ');
+      return {
+        sticker: null,
+        errorReply: st(userLang, 'sticker.multiple_matches', { title: cleanTitle, list }),
+      };
+    }
+
+    const partialMatches = allStickers.filter((s: any) =>
+      (s.title || '').trim().toLowerCase().includes(needle)
+    );
+    if (partialMatches.length === 1) {
+      return { sticker: partialMatches[0] };
+    }
+    if (partialMatches.length > 1) {
+      const list = partialMatches
+        .map((s: any) => `«${(s.title || st(userLang, 'format.sticker')).trim()}»`)
+        .join(', ');
+      return {
+        sticker: null,
+        errorReply: st(userLang, 'sticker.multiple_matches', { title: cleanTitle, list }),
+      };
+    }
+
+    const available =
+      allStickers.length > 0
+        ? st(userLang, 'sticker.available_list', {
+            list: allStickers
+              .map((s: any) => `«${(s.title || st(userLang, 'format.sticker')).trim()}»`)
+              .join(', '),
+          })
+        : '';
+
+    return {
+      sticker: null,
+      errorReply: st(userLang, 'sticker.not_found', { title: cleanTitle, available }),
+    };
+  };
+
+  const moveCardsRespectingListLinks = async (
+    supabase: any,
+    user: any,
+    roomId: string,
+    sourceCards: any[],
+    targetSticker: any | null,
+    userLang: ServerLang,
+    opts?: { position?: number | null }
+  ): Promise<{
+    movedCount: number;
+    alreadyThereCount: number;
+    isListSticker: boolean;
+    listTitle?: string;
+    focusIds: string[];
+    errorReply?: string;
+  }> => {
+    const meta = await loadRoomStickerMeta(supabase, roomId, userLang);
+    const targetListMeta = targetSticker ? meta.listByStickerId.get(targetSticker.id) : undefined;
+
+    if (targetSticker && targetListMeta) {
+      // Target is a checklist-linked list sticker: NEVER call move_cards with list sticker's sticker_id.
+      const targetGroup = { id: targetListMeta.listId, items: targetListMeta.items };
+      const visItems = (targetGroup.items || []).filter((it: any) => !it?.hidden);
+      let nextPos =
+        typeof opts?.position === 'number' && opts.position > 0
+          ? visibleToRawPosition(targetGroup, opts.position - 1)
+          : visibleToRawPosition(targetGroup, visItems.length);
+
+      const sameListCards: any[] = [];
+      const otherListCards: Array<{ card: any; link: any }> = [];
+      const normalCards: any[] = [];
+
+      for (const c of sourceCards) {
+        const link = meta.itemLinkByCardId.get(c.id);
+        if (link && link.listId === targetListMeta.listId) {
+          sameListCards.push({ card: c, link });
+        } else if (link) {
+          otherListCards.push({ card: c, link });
+        } else {
+          normalCards.push(c);
+        }
+      }
+
+      let movedCount = 0;
+      let alreadyThereCount = 0;
+      const focusIds: string[] = [targetSticker.id];
+
+      if (typeof opts?.position === 'number' && opts.position > 0) {
+        for (const entry of sameListCards) {
+          let posForSame = nextPos;
+          if (posForSame > entry.link.index) {
+            posForSame = Math.max(0, posForSame - 1);
+          }
+          if (posForSame === entry.link.index) {
+            alreadyThereCount++;
+            continue;
+          }
+          const { error: moveItemErr } = await supabase.rpc('move_checklist_item', {
+            p_src_card: entry.link.parentCardId,
+            p_item_id: entry.link.itemId,
+            p_target_card: targetListMeta.parentCardId,
+            requesting_user_id: user.id,
+            p_target_list_id: targetListMeta.listId,
+            p_position: posForSame,
+            p_log_room: roomId,
+          });
+          if (moveItemErr) {
+            return {
+              movedCount,
+              alreadyThereCount,
+              isListSticker: true,
+              listTitle: targetListMeta.listTitle,
+              focusIds,
+              errorReply: st(userLang, 'sticker.move_failed', { message: moveItemErr.message }),
+            };
+          }
+          movedCount++;
+          focusIds.push(entry.card.id);
+          nextPos++;
+        }
+      } else {
+        alreadyThereCount += sameListCards.length;
+      }
+
+      for (const entry of otherListCards) {
+        const { error: moveItemErr } = await supabase.rpc('move_checklist_item', {
+          p_src_card: entry.link.parentCardId,
+          p_item_id: entry.link.itemId,
+          p_target_card: targetListMeta.parentCardId,
+          requesting_user_id: user.id,
+          p_target_list_id: targetListMeta.listId,
+          p_position: nextPos,
+          p_log_room: roomId,
+        });
+        if (moveItemErr) {
+          return {
+            movedCount,
+            alreadyThereCount,
+            isListSticker: true,
+            listTitle: targetListMeta.listTitle,
+            focusIds,
+            errorReply: st(userLang, 'sticker.move_failed', { message: moveItemErr.message }),
+          };
+        }
+        movedCount++;
+        focusIds.push(entry.card.id);
+        nextPos++;
+      }
+
+      if (normalCards.length > 0) {
+        const { error: attachErr } = await supabase.rpc('attach_cards_to_list', {
+          p_card_ids: normalCards.map((c) => c.id),
+          p_list_sticker: targetSticker.id,
+          requesting_user_id: user.id,
+          p_position: nextPos,
+          p_log_room: roomId,
+        });
+        if (attachErr) {
+          return {
+            movedCount,
+            alreadyThereCount,
+            isListSticker: true,
+            listTitle: targetListMeta.listTitle,
+            focusIds,
+            errorReply: st(userLang, 'sticker.move_failed', { message: attachErr.message }),
+          };
+        }
+        movedCount += normalCards.length;
+        for (const nc of normalCards) {
+          focusIds.push(nc.id);
+        }
+      }
+
+      return {
+        movedCount,
+        alreadyThereCount,
+        isListSticker: true,
+        listTitle: targetListMeta.listTitle,
+        focusIds: Array.from(new Set(focusIds)),
+      };
+    }
+
+    // Target is either canvas (null) or an ordinary (non-list) sticker
+    const targetStickerId: string | null = targetSticker ? targetSticker.id : null;
+    const checklistItems: Array<{ card: any; link: any }> = [];
+    const normalCards: any[] = [];
+    let alreadyThereCount = 0;
+
+    for (const c of sourceCards) {
+      const link = meta.itemLinkByCardId.get(c.id);
+      if (link) {
+        checklistItems.push({ card: c, link });
+      } else if ((c.sticker_id || null) === targetStickerId) {
+        alreadyThereCount++;
+      } else {
+        normalCards.push(c);
+      }
+    }
+
+    let movedCount = 0;
+    const focusIds: string[] = targetSticker ? [targetSticker.id] : [];
+
+    // Compute clean target coordinates
+    let nextStickerX = targetSticker ? Math.round((targetSticker.pos_x || 0) + 32) : 0;
+    let nextStickerY = targetSticker ? Math.round((targetSticker.pos_y || 0) + 72) : 0;
+    if (targetSticker) {
+      const { data: existingMembers } = await supabase
+        .from('cards')
+        .select('pos_y, height, type')
+        .eq('room_id', roomId)
+        .eq('sticker_id', targetSticker.id)
+        .neq('type', 'sticker')
+        .is('deleted_at', null);
+
+      if (Array.isArray(existingMembers) && existingMembers.length > 0) {
+        const maxBottom = existingMembers.reduce((acc: number, m: any) => {
+          const h = typeof m.height === 'number' && m.height > 0 ? m.height : m.type === 'task' ? 110 : 80;
+          return Math.max(acc, (typeof m.pos_y === 'number' ? m.pos_y : 0) + h);
+        }, (targetSticker.pos_y || 0) + 60);
+        nextStickerY = Math.round(maxBottom + 12);
+      }
+    }
+
+    const oldStickerIds = Array.from(
+      new Set(
+        sourceCards
+          .map((c: any) => c.sticker_id)
+          .filter((sid: any) => typeof sid === 'string' && sid.length > 0)
+      )
+    );
+    const oldStickerById = new Map<string, any>();
+    if (!targetSticker && oldStickerIds.length > 0) {
+      const { data: oldStickers } = await supabase
+        .from('cards')
+        .select('id, pos_x, pos_y, width, height')
+        .in('id', oldStickerIds);
+      if (Array.isArray(oldStickers)) {
+        for (const os of oldStickers) {
+          oldStickerById.set(os.id, os);
+        }
+      }
+    }
+
+    const nextCoordForCard = (card: any, idx: number): { pos_x: number; pos_y: number } => {
+      if (targetSticker) {
+        const x = nextStickerX;
+        const y = nextStickerY;
+        const h = typeof card.height === 'number' && card.height > 0 ? card.height : card.type === 'task' ? 110 : 80;
+        nextStickerY += Math.round(h + 12);
+        return { pos_x: x, pos_y: y };
+      }
+      const oldSt = card.sticker_id ? oldStickerById.get(card.sticker_id) : null;
+      if (oldSt) {
+        const stW = Math.max(280, typeof oldSt.width === 'number' && oldSt.width > 0 ? oldSt.width : 480);
+        return {
+          pos_x: Math.round((oldSt.pos_x || 0) + stW + 32),
+          pos_y: Math.round((oldSt.pos_y || 0) + idx * 120),
+        };
+      }
+      return {
+        pos_x: Math.round(typeof card.pos_x === 'number' ? card.pos_x : 0),
+        pos_y: Math.round(typeof card.pos_y === 'number' ? card.pos_y : 0),
+      };
+    };
+
+    let coordIdx = 0;
+    for (const entry of checklistItems) {
+      const pos = nextCoordForCard(entry.card, coordIdx++);
+      const { data: toCardRes, error: toCardErr } = await supabase.rpc('checklist_item_to_card', {
+        p_src_card: entry.link.parentCardId,
+        p_item_id: entry.link.itemId,
+        requesting_user_id: user.id,
+        p_mode: 'inside',
+        p_x: pos.pos_x,
+        p_y: pos.pos_y,
+        p_sticker_id: targetStickerId,
+        p_log_room: roomId,
+        p_width: typeof entry.card.width === 'number' && entry.card.width > 0 ? entry.card.width : null,
+        p_height: typeof entry.card.height === 'number' && entry.card.height > 0 ? entry.card.height : null,
+      });
+      if (toCardErr) {
+        return {
+          movedCount,
+          alreadyThereCount,
+          isListSticker: false,
+          focusIds,
+          errorReply: st(userLang, 'sticker.move_failed', { message: toCardErr.message }),
+        };
+      }
+      movedCount++;
+      const resCardId = (toCardRes as any)?.new_card_id || entry.card.id;
+      focusIds.push(resCardId);
+    }
+
+    if (normalCards.length > 0) {
+      const moves = normalCards.map((c: any) => {
+        const pos = nextCoordForCard(c, coordIdx++);
+        return {
+          id: c.id,
+          pos_x: pos.pos_x,
+          pos_y: pos.pos_y,
+          sticker_id: targetStickerId,
+        };
+      });
+      const { error: moveErr } = await supabase.rpc('move_cards', {
+        moves,
+        requesting_user_id: user.id,
+      });
+      if (moveErr) {
+        return {
+          movedCount,
+          alreadyThereCount,
+          isListSticker: false,
+          focusIds,
+          errorReply: st(userLang, 'sticker.move_failed', { message: moveErr.message }),
+        };
+      }
+      movedCount += normalCards.length;
+      for (const c of normalCards) {
+        focusIds.push(c.id);
+      }
+    }
+
+    return {
+      movedCount,
+      alreadyThereCount,
+      isListSticker: false,
+      focusIds: Array.from(new Set(focusIds)),
+    };
+  };
+
   // Pending dangerous confirmations in server memory (TTL = 5 min)
   interface PendingConfirmation {
     toolName: string;
@@ -1050,6 +1564,120 @@ ${sourceTexts}
           });
         }
         replyText = st(userLang, 'card.duplicate_success_multiple', { count: cardIds.length });
+      }
+    } else if (toolName === 'move_cards_up') {
+      const withMembers = args?.with_members !== false;
+      let pMoves: Array<{ id: string; pos_x: number; pos_y: number; width: number; height: number }> = [];
+
+      if (!withMembers && cardIds.length > 0) {
+        const [{ data: targetStickers }, { data: allMembers }, meta] = await Promise.all([
+          supabase
+            .from('cards')
+            .select('id, pos_x, pos_y, width, height, sticker_layout')
+            .in('id', cardIds)
+            .eq('room_id', roomId)
+            .eq('type', 'sticker')
+            .is('deleted_at', null),
+          supabase
+            .from('cards')
+            .select('id, pos_x, pos_y, width, height, type, sticker_id')
+            .in('sticker_id', cardIds)
+            .eq('room_id', roomId)
+            .neq('type', 'sticker')
+            .is('deleted_at', null),
+          loadRoomStickerMeta(supabase, roomId, userLang),
+        ]);
+
+        const membersBySticker = new Map<string, any[]>();
+        for (const m of Array.isArray(allMembers) ? allMembers : []) {
+          if (!m.sticker_id) continue;
+          const arr = membersBySticker.get(m.sticker_id) || [];
+          arr.push(m);
+          membersBySticker.set(m.sticker_id, arr);
+        }
+
+        for (const stk of Array.isArray(targetStickers) ? targetStickers : []) {
+          const stkMembers = membersBySticker.get(stk.id) || [];
+          if (stkMembers.length === 0) continue;
+
+          if (stk.sticker_layout === 'column') {
+            const orderMap = meta.listByStickerId.get(stk.id)?.orderByCardId;
+            const sortedMembers = stkMembers.slice().sort((a: any, b: any) => {
+              if (orderMap && orderMap.size > 0) {
+                const ia = orderMap.get(a.id);
+                const ib = orderMap.get(b.id);
+                if (ia !== undefined && ib !== undefined && ia !== ib) return ia - ib;
+                if (ia !== undefined && ib === undefined) return -1;
+                if (ia === undefined && ib !== undefined) return 1;
+              }
+              const ay = typeof a.pos_y === 'number' ? a.pos_y : 0;
+              const by = typeof b.pos_y === 'number' ? b.pos_y : 0;
+              if (ay !== by) return ay - by;
+              const ax = typeof a.pos_x === 'number' ? a.pos_x : 0;
+              const bx = typeof b.pos_x === 'number' ? b.pos_x : 0;
+              if (ax !== bx) return ax - bx;
+              return String(a.id).localeCompare(String(b.id));
+            });
+
+            const stickerX = typeof stk.pos_x === 'number' ? stk.pos_x : 0;
+            const stickerY = typeof stk.pos_y === 'number' ? stk.pos_y : 0;
+            const stickerW = Math.max(280, typeof stk.width === 'number' && stk.width > 0 ? stk.width : 480);
+            const memberW = Math.round(stickerW - 64);
+            const memberX = Math.round(stickerX + 32);
+            let curY = stickerY + 72;
+
+            for (const m of sortedMembers) {
+              const mH = typeof m.height === 'number' && m.height > 0 ? m.height : m.type === 'task' ? 110 : 80;
+              pMoves.push({
+                id: m.id,
+                pos_x: memberX,
+                pos_y: Math.round(curY),
+                width: memberW,
+                height: Math.round(mH),
+              });
+              curY += mH + 12;
+            }
+          } else {
+            for (const m of stkMembers) {
+              pMoves.push({
+                id: m.id,
+                pos_x: Math.round(typeof m.pos_x === 'number' ? m.pos_x : 0),
+                pos_y: Math.round(typeof m.pos_y === 'number' ? m.pos_y : 0),
+                width: Math.round(typeof m.width === 'number' && m.width > 0 ? m.width : 240),
+                height: Math.round(
+                  typeof m.height === 'number' && m.height > 0 ? m.height : m.type === 'task' ? 110 : 80
+                ),
+              });
+            }
+          }
+        }
+      }
+
+      const { data: moveUpRes, error: moveUpErr } = await supabase.rpc('move_cards_up', {
+        card_ids: cardIds,
+        requesting_user_id: user.id,
+        p_log_room: roomId,
+        p_with_members: withMembers,
+        p_moves: pMoves,
+      });
+
+      if (moveUpErr) {
+        const errMsg = moveUpErr.message || '';
+        if (errMsg.includes('Выше уровня нет')) {
+          replyText = st(userLang, 'move_up.no_level_above');
+        } else if (errMsg.includes('Нет прав на уровень выше')) {
+          replyText = st(userLang, 'move_up.no_access_above');
+        } else {
+          console.error('move_cards_up RPC error in confirmed execution:', moveUpErr);
+          replyText = st(userLang, 'move_up.failed', { message: errMsg });
+        }
+      } else {
+        anyCardUpdated = true;
+        anyCardDeleted = true;
+        const resObj = (moveUpRes || {}) as any;
+        const movedCount = typeof resObj.moved === 'number' ? resObj.moved : (Number(args?.display_count) || cardIds.length);
+        const targetTitle = (args?.parent_room_title || st(userLang, 'format.parent_room')).trim();
+        replyText = st(userLang, 'move_up.success', { count: movedCount, roomTitle: targetTitle });
       }
     } else if (toolName === 'arrange_cards') {
       const { data: targetCards } = await supabase
@@ -1397,6 +2025,102 @@ ${sourceTexts}
           room_id: roomId,
           card_ids: [targetCardId],
         });
+      }
+    } else if (toolName === 'delete_sticker') {
+      const { error: delListErr } = await supabase.rpc('delete_checklist_list', {
+        p_card: args.parent_card_id,
+        requesting_user_id: user.id,
+        p_list_id: args.list_id,
+        p_log_room: roomId,
+      });
+
+      if (delListErr) {
+        console.error('delete_checklist_list RPC error in confirmed delete_sticker:', delListErr);
+        replyText = st(userLang, 'sticker.delete_failed', { message: delListErr.message });
+      } else {
+        anyCardUpdated = true;
+        anyCardDeleted = true;
+        replyText = st(userLang, 'sticker.deleted_list_with_items', {
+          title: args.list_title || args.sticker_title || '',
+        });
+      }
+    } else if (toolName === 'move_cards_to_sticker') {
+      const { data: sourceCards } = await supabase
+        .from('cards')
+        .select('*')
+        .in('id', cardIds)
+        .eq('room_id', roomId)
+        .neq('type', 'sticker')
+        .is('deleted_at', null);
+
+      if (!sourceCards || sourceCards.length === 0) {
+        replyText = st(userLang, 'sticker.move_no_cards');
+      } else {
+        let targetSticker: any = null;
+        if (!args.to_canvas && args.target_sticker_id) {
+          const { data: stRow } = await supabase
+            .from('cards')
+            .select('*')
+            .eq('id', args.target_sticker_id)
+            .eq('room_id', roomId)
+            .eq('type', 'sticker')
+            .is('deleted_at', null)
+            .maybeSingle();
+          targetSticker = stRow || null;
+        }
+
+        if (!args.to_canvas && !targetSticker) {
+          replyText = st(userLang, 'sticker.not_found', {
+            title: args.target_sticker_title || args.sticker_title || '',
+            available: '',
+          });
+        } else {
+          const moveRes = await moveCardsRespectingListLinks(
+            supabase,
+            user,
+            roomId,
+            sourceCards,
+            targetSticker,
+            userLang,
+            { position: typeof args.position === 'number' ? args.position : null }
+          );
+          if (moveRes.errorReply) {
+            replyText = moveRes.errorReply;
+          } else {
+            if (moveRes.movedCount > 0) {
+              anyCardUpdated = true;
+              if (moveRes.focusIds.length > 0) {
+                confirmedClientActions.push({
+                  type: 'focus',
+                  room_id: roomId,
+                  card_ids: moveRes.focusIds,
+                });
+              }
+            }
+            if (!targetSticker) {
+              replyText =
+                moveRes.movedCount > 0
+                  ? st(userLang, 'sticker.moved_to_canvas', { count: moveRes.movedCount })
+                  : st(userLang, 'sticker.moved_already_canvas');
+            } else if (moveRes.isListSticker) {
+              const stTitle = (targetSticker.title || st(userLang, 'format.sticker')).trim();
+              replyText =
+                moveRes.movedCount > 0
+                  ? st(userLang, 'sticker.moved_to_list_sticker', {
+                      count: moveRes.movedCount,
+                      title: stTitle,
+                      listTitle: moveRes.listTitle || stTitle,
+                    })
+                  : st(userLang, 'sticker.moved_already_there', { title: stTitle });
+            } else {
+              const stTitle = (targetSticker.title || st(userLang, 'format.sticker')).trim();
+              replyText =
+                moveRes.movedCount > 0
+                  ? st(userLang, 'sticker.moved_to_sticker', { count: moveRes.movedCount, title: stTitle })
+                  : st(userLang, 'sticker.moved_already_there', { title: stTitle });
+            }
+          }
+        }
       }
     }
 
@@ -1831,7 +2555,7 @@ ${sourceTexts}
           return newLabel;
         };
 
-        // Verify selected_card_ids: only cards in the current room that are not deleted
+        // Verify selected_card_ids: only cards/stickers in the current room that are not deleted
         let verifiedSelectedCards: any[] = [];
         if (Array.isArray(selected_card_ids) && selected_card_ids.length > 0) {
           const cleanSelectedIds = selected_card_ids
@@ -1844,7 +2568,6 @@ ${sourceTexts}
               .select('*')
               .in('id', cleanSelectedIds)
               .eq('room_id', roomId)
-              .neq('type', 'sticker')
               .is('deleted_at', null);
 
             if (Array.isArray(selCards) && selCards.length > 0) {
@@ -1857,54 +2580,94 @@ ${sourceTexts}
         if (verifiedSelectedCards.length > 0) {
           const selectionParts: string[] = [];
           for (const card of verifiedSelectedCards) {
-            const refLabel = await getOrAssignCardLabel(card.id);
-            const title = (card.title || 'Без названия').trim();
-            selectionParts.push(`${refLabel} «${title}»`);
+            if (card.type === 'sticker') {
+              const title = (card.title || st(userLang, 'format.sticker')).trim();
+              selectionParts.push(`стикер «${title}»`);
+            } else {
+              const refLabel = await getOrAssignCardLabel(card.id);
+              const title = (card.title || 'Без названия').trim();
+              selectionParts.push(`${refLabel} «${title}»`);
+            }
           }
           selectionContextLine = `Сейчас на холсте выделены карточки: ${selectionParts.join(', ')}.`;
         }
 
-        // Build stickers context in room: «Название» — K3, K5; «Название» — пусто.
+        // Build stickers context in room: title, mode (свободный / колонка), card count, column order, and list-sticker tag.
         let stickersContextLine = '';
         try {
           const { data: roomStickers } = await supabase
             .from('cards')
-            .select('id, title')
+            .select('id, title, sticker_layout')
             .eq('room_id', roomId)
             .eq('type', 'sticker')
             .is('deleted_at', null)
             .order('created_at', { ascending: true });
 
           if (roomStickers && roomStickers.length > 0) {
-            const { data: memberCards } = await supabase
-              .from('cards')
-              .select('id, sticker_id')
-              .eq('room_id', roomId)
-              .neq('type', 'sticker')
-              .is('deleted_at', null)
-              .not('sticker_id', 'is', null);
+            const [{ data: memberCards }, stickerMeta] = await Promise.all([
+              supabase
+                .from('cards')
+                .select('id, sticker_id, pos_y, pos_x')
+                .eq('room_id', roomId)
+                .neq('type', 'sticker')
+                .is('deleted_at', null)
+                .not('sticker_id', 'is', null),
+              loadRoomStickerMeta(supabase, roomId, userLang),
+            ]);
 
-            const stickerMembersMap = new Map<string, string[]>();
+            const stickerMembersMap = new Map<string, any[]>();
             if (memberCards) {
               for (const mc of memberCards) {
                 if (mc.sticker_id) {
                   if (!stickerMembersMap.has(mc.sticker_id)) {
                     stickerMembersMap.set(mc.sticker_id, []);
                   }
-                  const label = await getOrAssignCardLabel(mc.id);
-                  stickerMembersMap.get(mc.sticker_id)!.push(label);
+                  stickerMembersMap.get(mc.sticker_id)!.push(mc);
                 }
               }
             }
 
             const stickerEntries: string[] = [];
-            for (const st of roomStickers) {
-              const title = (st.title || 'Стикер').trim();
-              const members = stickerMembersMap.get(st.id) || [];
-              if (members.length > 0) {
-                stickerEntries.push(`«${title}» — ${members.join(', ')}`);
+            for (const stCard of roomStickers) {
+              const title = (stCard.title || 'Стикер').trim();
+              const isColumn = stCard.sticker_layout === 'column';
+              const modeLabel = isColumn ? 'колонка' : 'свободный';
+              const rawMembers = stickerMembersMap.get(stCard.id) || [];
+              const sortedMembers = isColumn
+                ? [...rawMembers].sort((a: any, b: any) => {
+                    const ay = typeof a.pos_y === 'number' ? a.pos_y : 0;
+                    const by = typeof b.pos_y === 'number' ? b.pos_y : 0;
+                    if (ay !== by) return ay - by;
+                    const ax = typeof a.pos_x === 'number' ? a.pos_x : 0;
+                    const bx = typeof b.pos_x === 'number' ? b.pos_x : 0;
+                    if (ax !== bx) return ax - bx;
+                    return String(a.id).localeCompare(String(b.id));
+                  })
+                : rawMembers;
+
+              const memberLabels: string[] = [];
+              for (const mc of sortedMembers) {
+                const label = await getOrAssignCardLabel(mc.id);
+                memberLabels.push(label);
+              }
+
+              const listMeta = stickerMeta.listByStickerId.get(stCard.id);
+              const metaParts = [modeLabel, `${memberLabels.length} карт.`];
+              if (listMeta) {
+                metaParts.push(
+                  `список «${listMeta.listTitle}» чек-листа карточки «${listMeta.parentCardTitle}»`
+                );
+              }
+              const header = `«${title}» (${metaParts.join(', ')})`;
+
+              if (memberLabels.length > 0) {
+                stickerEntries.push(
+                  isColumn
+                    ? `${header} — по порядку: ${memberLabels.join(', ')}`
+                    : `${header} — ${memberLabels.join(', ')}`
+                );
               } else {
-                stickerEntries.push(`«${title}» — пусто`);
+                stickerEntries.push(`${header} — пусто`);
               }
             }
             if (stickerEntries.length > 0) {
@@ -2518,6 +3281,11 @@ SimpleTeam — это бесконечный интерактивный холс
                   },
                   description: 'Список пунктов чек-листа для карточки, если пользователь их перечислил',
                 },
+                sticker_title: {
+                  type: 'STRING',
+                  description:
+                    'Необязательно: название стикера (включая стикер-список), в который нужно сразу поместить созданную карточку',
+                },
               },
               required: ['title'],
             },
@@ -2525,7 +3293,7 @@ SimpleTeam — это бесконечный интерактивный холс
           {
             name: 'duplicate_card',
             description:
-              'Создать копию (дубликат) одной или нескольких существующих карточек в текущей комнате',
+              'Создать копию (дубликат) одной или нескольких существующих карточек или стикера целиком в текущей комнате',
             parameters: {
               type: 'OBJECT',
               properties: {
@@ -2553,6 +3321,10 @@ SimpleTeam — это бесконечный интерактивный холс
                   items: { type: 'STRING' },
                   description: 'Список ID карточек',
                 },
+                sticker_title: {
+                  type: 'STRING',
+                  description: 'Название стикера для дублирования (вместе с его карточками)',
+                },
                 all_in_room: {
                   type: 'BOOLEAN',
                   description: 'Продублировать ВСЕ карточки в текущей комнате',
@@ -2560,7 +3332,7 @@ SimpleTeam — это бесконечный интерактивный холс
                 use_selection: {
                   type: 'BOOLEAN',
                   description:
-                    'use_selection: true — применить к карточкам, выделенным сейчас на холсте. Используй, когда пользователь говорит "выделенные", "их", "эти" и в контексте есть выделение.',
+                    'use_selection: true — применить к карточкам/стикерам, выделенным сейчас на холсте. Используй, когда пользователь говорит "выделенные", "их", "эти" и в контексте есть выделение.',
                 },
               },
               required: [],
@@ -3016,6 +3788,10 @@ SimpleTeam — это бесконечный интерактивный холс
                   enum: ['inside', 'canvas'],
                   description: "'inside' (по умолчанию) — создать карточку внутри комнаты карточки; 'canvas' — создать карточку рядом на холсте",
                 },
+                sticker_title: {
+                  type: 'STRING',
+                  description: 'Необязательно: название обычного стикера в комнате, внутрь которого поместить вынесенную карточку',
+                },
               },
               required: [],
             },
@@ -3062,14 +3838,95 @@ SimpleTeam — это бесконечный интерактивный холс
           {
             name: 'create_sticker',
             description:
-              'Создать стикер (цветную группирующую область) на холсте и прикрепить к нему карточки («создай стикер»).',
+              'Создать стикер (цветную группирующую область) на холсте и прикрепить к нему карточки («создай стикер»). Можно создать как в свободном режиме, так и в режиме колонки.',
             parameters: {
               type: 'OBJECT',
               properties: {
                 title: { type: 'STRING', description: 'Заголовок стикера' },
+                layout: {
+                  type: 'STRING',
+                  enum: ['free', 'column'],
+                  description: "Режим стикера: 'free' (свободный, по умолчанию) или 'column' (колонка — карточки выстраиваются вертикально друг под другом)",
+                },
                 card_ref: { type: 'STRING', description: 'Номер карточки для добавления на стикер' },
                 card_refs: { type: 'ARRAY', items: { type: 'STRING' }, description: "Список номеров карточек ['K1', 'K2']" },
                 use_selection: { type: 'BOOLEAN', description: 'true — использовать текущие выделенные карточки' },
+              },
+              required: [],
+            },
+          },
+          {
+            name: 'set_sticker_layout',
+            description:
+              "Переключить режим существующего стикера между свободным ('free') и колонкой ('column').",
+            parameters: {
+              type: 'OBJECT',
+              properties: {
+                sticker_title: { type: 'STRING', description: 'Название стикера' },
+                layout: {
+                  type: 'STRING',
+                  enum: ['free', 'column'],
+                  description: "Целевой режим стикера: 'column' (колонка) или 'free' (свободный)",
+                },
+              },
+              required: ['sticker_title', 'layout'],
+            },
+          },
+          {
+            name: 'delete_sticker',
+            description:
+              'Удалить стикер с холста. Карточки остаются на холсте; для стикера-списка при with_items=true удаляется весь список чек-листа вместе с пунктами.',
+            parameters: {
+              type: 'OBJECT',
+              properties: {
+                sticker_title: { type: 'STRING', description: 'Название стикера для удаления' },
+                with_items: {
+                  type: 'BOOLEAN',
+                  description:
+                    'Только для стикера-списка: true — удалить весь список чек-листа и его пункты; false (по умолчанию) — удалить только стикер, оставив пункты как обычные карточки',
+                },
+              },
+              required: ['sticker_title'],
+            },
+          },
+          {
+            name: 'move_cards_to_sticker',
+            description:
+              'Переместить одну или несколько карточек в существующий стикер по названию (sticker_title) либо вынести со стикера на свободный холст (to_canvas: true). Автоматически соблюдает связи стикеров-списков с чек-листами.',
+            parameters: {
+              type: 'OBJECT',
+              properties: {
+                card_ref: { type: 'STRING', description: "Номер карточки вида 'K1', 'K2'" },
+                card_refs: { type: 'ARRAY', items: { type: 'STRING' }, description: "Список номеров карточек ['K1', 'K2']" },
+                card_title: { type: 'STRING', description: 'Название карточки' },
+                card_titles: { type: 'ARRAY', items: { type: 'STRING' }, description: 'Список названий карточек' },
+                use_selection: { type: 'BOOLEAN', description: 'true — использовать текущие выделенные карточки' },
+                all_in_room: { type: 'BOOLEAN', description: 'true — применить ко всем карточкам в комнате' },
+                sticker_title: { type: 'STRING', description: 'Название целевого стикера (если перемещаем в стикер)' },
+                to_canvas: { type: 'BOOLEAN', description: 'true — вынести карточки со стикера на свободный холст' },
+                position: { type: 'INTEGER', description: 'Необязательная позиция в списке (с 1), если цель — стикер-список' },
+              },
+              required: [],
+            },
+          },
+          {
+            name: 'move_cards_up',
+            description:
+              'Поднять карточки и/или стикер (вместе с карточками или только сам стикер) из текущей комнаты в комнату уровнем выше («подними наверх», «перенеси уровнем выше»).',
+            parameters: {
+              type: 'OBJECT',
+              properties: {
+                card_ref: { type: 'STRING', description: "Номер карточки вида 'K1', 'K2'" },
+                card_refs: { type: 'ARRAY', items: { type: 'STRING' }, description: "Список номеров карточек ['K1', 'K2']" },
+                card_title: { type: 'STRING', description: 'Название карточки' },
+                card_titles: { type: 'ARRAY', items: { type: 'STRING' }, description: 'Список названий карточек' },
+                sticker_title: { type: 'STRING', description: 'Название стикера для подъёма на уровень выше' },
+                use_selection: { type: 'BOOLEAN', description: 'true — использовать текущие выделенные карточки/стикеры на холсте' },
+                with_members: {
+                  type: 'BOOLEAN',
+                  description:
+                    'Только при подъёме стикера: true (по умолчанию) — поднять стикер вместе с его карточками; false — поднять только сам стикер, оставив его карточки на месте свободными.',
+                },
               },
               required: [],
             },
@@ -3388,6 +4245,35 @@ SimpleTeam — это бесконечный интерактивный холс
             },
           },
           {
+            name: 'translate_cards',
+            description:
+              'Запустить перевод карточек, стикера (вместе с его карточками) или всей комнаты на указанный язык (en или ru). Используй, когда просят перевести карточки, стикер или всю комнату. Перевод показывается участникам, у которых язык интерфейса совпадает с target_lang.',
+            parameters: {
+              type: 'OBJECT',
+              properties: {
+                card_refs: {
+                  type: 'ARRAY',
+                  items: { type: 'STRING' },
+                  description: "Список номеров карточек вида ['K1', 'K2']",
+                },
+                sticker_ref: {
+                  type: 'STRING',
+                  description: 'Номер (например K3) или название стикера для перевода самого стикера и всех его карточек',
+                },
+                all_in_room: {
+                  type: 'BOOLEAN',
+                  description: 'true — перевести все живые карточки и стикеры текущей комнаты (кроме пунктов чек-листов)',
+                },
+                target_lang: {
+                  type: 'STRING',
+                  enum: ['en', 'ru'],
+                  description: "Целевой язык перевода: 'en' или 'ru' (по умолчанию язык текущего пользователя)",
+                },
+              },
+              required: [],
+            },
+          },
+          {
             name: 'read_table',
             description: 'Прочитать содержимое Google Таблицы, прикреплённой к карточке',
             parameters: {
@@ -3533,7 +4419,13 @@ ${knowledgeBaseBlock}
 - Сделать пункт чек-листа отдельной задачей / комнатой: checklist_item_to_card («сделай пункт отдельной задачей», «вынеси в комнату», mode 'inside' или 'canvas').
 - Превратить карточки на холсте в пункты чек-листа целевой карточки: cards_to_checklist («добавь эти карточки в чек-лист»).
 - Положить карточки внутрь целевой карточки-комнаты: move_cards_into_card («положи внутрь»).
-- Создать стикер (цветную группирующую область): create_sticker («создай стикер»).
+- Создать стикер (цветную группирующую область): create_sticker («создай стикер», layout: 'free' или 'column').
+- Переключить режим стикера (свободный ↔ колонка): set_sticker_layout («сделай колонкой», «переведи в свободный режим»).
+- Переместить карточки в стикер или вынести на холст: move_cards_to_sticker («положи в стикер», «вынеси со стикера на холст»).
+- Удалить стикер (обычный или стикер-список): delete_sticker («удали стикер»; для стикера-списка с with_items=true удаляется весь список с пунктами, без этого — только стикер, пункты остаются обычными карточками).
+- КОЛОНКИ И СТИКЕРЫ-СПИСКИ: стикер-колонка (layout='column') вертикально упорядочивает свои карточки сверху вниз. Стикер-список — это колонка, связанная со списком чек-листа родительской карточки: порядок карточек колонки-списка равен порядку пунктов чек-листа. Карточки помещаются в стикер-список, переносятся между списками или выносятся на холст/в обычный стикер ТОЛЬКО этими инструментами (move_cards_to_sticker, create_sticker, move_checklist_item, checklist_item_to_card), никогда прямым изменением sticker_id.
+- Продублировать карточки или стикер целиком (по sticker_title или use_selection): duplicate_card; поднять карточки или стикер на уровень выше («подними наверх»): move_cards_up (with_members: true по умолчанию — вместе с карточками, false — поднять только стикер, оставив карточки свободными).
+- Перевести карточки, стикер или всю комнату на английский/русский: translate_cards (перевод показывается участникам, у которых язык интерфейса совпадает с target_lang).
 - ВАЖНО: Удаление карточек всегда выполняется через delete_card (не пытайся удалять карточки через move_cards или update_card).
 
 Карточки в контексте помечены номерами вида K1, K2. Эти номера постоянны в пределах комнаты — карточка, которую ты создал или упоминал в прошлых сообщениях, сохраняет свой номер. Если пользователь просит изменить/удалить/продублировать карточку, о которой шла речь недавно — передавай её номер в card_ref / card_refs, даже если её нет в текущем блоке контекста.
@@ -3554,7 +4446,10 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
           toolName: string
         ): Promise<{ cards: any[]; errorReply?: string }> => {
           if (args?.use_selection === true) {
-            const validSelected = (verifiedSelectedCards || []).filter((c) => c.type !== 'sticker');
+            const allowStickers = toolName === 'duplicate_card' || toolName === 'move_cards_up';
+            const validSelected = allowStickers
+              ? (verifiedSelectedCards || [])
+              : (verifiedSelectedCards || []).filter((c) => c.type !== 'sticker');
             if (validSelected.length === 0) {
               return {
                 cards: [],
@@ -3933,10 +4828,12 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
           let lastCreatedCardId: string | null = null;
           let lastTargetCardId: string | null = null;
           const clientActions: Array<{
-            type: 'select' | 'focus';
+            type: 'select' | 'focus' | 'translate';
             room_id: string;
             card_ids: string[];
             mode?: 'replace' | 'add';
+            target?: 'en' | 'ru';
+            sticker_id?: string;
           }> = [];
 
           // Helper: parse date/time string from Gemini agent into ISO string with MSK timezone
@@ -4090,6 +4987,10 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
             'cards_to_checklist',
             'move_cards_into_card',
             'create_sticker',
+            'set_sticker_layout',
+            'delete_sticker',
+            'move_cards_to_sticker',
+            'move_cards_up',
             'set_card_label',
             'attach_file_to_card',
             'attach_media_to_card',
@@ -4122,6 +5023,16 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
 
             // A. create_card
             if (funcName === 'create_card') {
+              let targetCreateSticker: any = null;
+              if (args.sticker_title && typeof args.sticker_title === 'string' && args.sticker_title.trim()) {
+                const stRes = await resolveRoomStickerByTitle(supabase, roomId, args.sticker_title, userLang);
+                if (stRes.errorReply || !stRes.sticker) {
+                  actionReplies.push(stRes.errorReply || st(userLang, 'sticker.not_found', { title: args.sticker_title.trim(), available: '' }));
+                  continue;
+                }
+                targetCreateSticker = stRes.sticker;
+              }
+
               const desiredTitle = args.title ? String(args.title).trim() : null;
               let cardTitle = st(userLang, 'format.room_1');
               let titleAdjusted = false;
@@ -4360,15 +5271,84 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                   replyText += ` ${notes.join(' ')}`;
                 }
 
+                if (targetCreateSticker) {
+                  const moveRes = await moveCardsRespectingListLinks(
+                    supabase,
+                    user,
+                    roomId,
+                    [newCard],
+                    targetCreateSticker,
+                    userLang
+                  );
+                  if (moveRes.errorReply) {
+                    replyText += ` ${moveRes.errorReply}`;
+                  } else {
+                    const stTitle = (targetCreateSticker.title || st(userLang, 'format.sticker')).trim();
+                    replyText += ` ${
+                      moveRes.isListSticker
+                        ? st(userLang, 'sticker.moved_to_list_sticker', {
+                            count: 1,
+                            title: stTitle,
+                            listTitle: moveRes.listTitle || stTitle,
+                          })
+                        : st(userLang, 'sticker.moved_to_sticker', { count: 1, title: stTitle })
+                    }`;
+                  }
+                }
+
                 actionReplies.push(replyText);
               }
             }
 
             // B. duplicate_card
             else if (funcName === 'duplicate_card') {
-              const { cards: targetCards, errorReply } = await resolveCardsForTool(args, 'duplicate_card');
-              if (!targetCards || targetCards.length === 0) {
-                actionReplies.push(errorReply || st(userLang, 'card.duplicate_not_found'));
+              const combinedTargets: any[] = [];
+              let duplicateErrReply: string | undefined;
+
+              if (args.sticker_title && typeof args.sticker_title === 'string' && args.sticker_title.trim()) {
+                const stRes = await resolveRoomStickerByTitle(supabase, roomId, args.sticker_title, userLang);
+                if (stRes.errorReply || !stRes.sticker) {
+                  duplicateErrReply =
+                    stRes.errorReply ||
+                    st(userLang, 'sticker.not_found', { title: args.sticker_title.trim(), available: '' });
+                } else {
+                  combinedTargets.push(stRes.sticker);
+                }
+              }
+
+              const hasCardSelectors = Boolean(
+                args.use_selection === true ||
+                args.all_in_room === true ||
+                args.card_ref ||
+                (Array.isArray(args.card_refs) && args.card_refs.length > 0) ||
+                args.card_title ||
+                (Array.isArray(args.card_titles) && args.card_titles.length > 0) ||
+                args.card_id ||
+                (Array.isArray(args.card_ids) && args.card_ids.length > 0)
+              );
+
+              if (!duplicateErrReply && (hasCardSelectors || combinedTargets.length === 0)) {
+                const { cards: resolvedCards, errorReply } = await resolveCardsForTool(args, 'duplicate_card');
+                if (resolvedCards && resolvedCards.length > 0) {
+                  for (const c of resolvedCards) {
+                    if (!combinedTargets.some((existing) => existing.id === c.id)) {
+                      combinedTargets.push(c);
+                    }
+                  }
+                } else if (combinedTargets.length === 0) {
+                  duplicateErrReply = errorReply;
+                }
+              }
+
+              const dupStickerIds = new Set(
+                combinedTargets.filter((c) => c.type === 'sticker').map((c) => c.id)
+              );
+              const targetCards = combinedTargets.filter(
+                (c) => c.type === 'sticker' || !c.sticker_id || !dupStickerIds.has(c.sticker_id)
+              );
+
+              if (duplicateErrReply || targetCards.length === 0) {
+                actionReplies.push(duplicateErrReply || st(userLang, 'card.duplicate_not_found'));
               } else if (args.all_in_room === true || targetCards.length > 5) {
                 const summary = st(userLang, 'confirm.duplicate_cards', { count: targetCards.length });
                 pendingConfirmations.set(`${userId}:${roomId}`, {
@@ -4405,7 +5385,10 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                     });
                   }
 
-                  if (targetCards.length === 1) {
+                  if (targetCards.length === 1 && targetCards[0].type === 'sticker') {
+                    const stkTitle = (targetCards[0].title || st(userLang, 'format.sticker')).trim();
+                    actionReplies.push(st(userLang, 'card.duplicate_sticker_success', { title: stkTitle }));
+                  } else if (targetCards.length === 1) {
                     const origTitle = targetCards[0].title ? `«${targetCards[0].title}»` : st(userLang, 'format.cards_genitive');
                     actionReplies.push(st(userLang, 'card.duplicate_success_single', { title: origTitle }));
                   } else {
@@ -5817,8 +6800,69 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
               if (itemRes.errorReply) {
                 actionReplies.push(itemRes.errorReply);
               } else {
-                const { card: srcCard, item: srcItem } = itemRes;
-                const mode = args.mode === 'canvas' ? 'canvas' : 'inside';
+                const { card: srcCard, group: srcGroup, item: srcItem } = itemRes;
+                let targetStickerId: string | null = null;
+                let handledAsListMove = false;
+
+                if (args.sticker_title && typeof args.sticker_title === 'string' && args.sticker_title.trim()) {
+                  const stRes = await resolveRoomStickerByTitle(supabase, roomId, args.sticker_title, userLang);
+                  if (stRes.errorReply || !stRes.sticker) {
+                    actionReplies.push(
+                      stRes.errorReply ||
+                        st(userLang, 'sticker.not_found', { title: args.sticker_title.trim(), available: '' })
+                    );
+                    continue;
+                  }
+                  const meta = await loadRoomStickerMeta(supabase, roomId, userLang);
+                  const targetListMeta = meta.listByStickerId.get(stRes.sticker.id);
+                  if (targetListMeta && targetListMeta.parentCardId === srcCard.id) {
+                    const visItems = (targetListMeta.items || []).filter((it: any) => !it?.hidden);
+                    const endPos = visibleToRawPosition({ items: targetListMeta.items }, visItems.length);
+                    if (srcGroup?.id !== targetListMeta.listId) {
+                      const { error: moveErr } = await supabase.rpc('move_checklist_item', {
+                        p_src_card: srcCard.id,
+                        p_item_id: srcItem.id,
+                        p_target_card: targetListMeta.parentCardId,
+                        requesting_user_id: user.id,
+                        p_target_list_id: targetListMeta.listId,
+                        p_position: endPos,
+                        p_log_room: roomId,
+                      });
+                      if (moveErr) {
+                        actionReplies.push(st(userLang, 'checklist.move_failed', { message: moveErr.message }));
+                      } else {
+                        anyCardUpdated = true;
+                        clientActions.push({
+                          type: 'focus',
+                          room_id: roomId,
+                          card_ids: [stRes.sticker.id],
+                        });
+                        actionReplies.push(
+                          st(userLang, 'checklist.move_same_card', {
+                            text: srcItem.text,
+                            title: srcCard.title || st(userLang, 'action.unnamed_card'),
+                            notes: '',
+                          })
+                        );
+                      }
+                    } else {
+                      actionReplies.push(
+                        st(userLang, 'sticker.moved_already_there', {
+                          title: (stRes.sticker.title || st(userLang, 'format.sticker')).trim(),
+                        })
+                      );
+                    }
+                    handledAsListMove = true;
+                  } else if (!targetListMeta) {
+                    targetStickerId = stRes.sticker.id;
+                  }
+                }
+
+                if (handledAsListMove) {
+                  continue;
+                }
+
+                const mode = targetStickerId ? 'inside' : args.mode === 'canvas' ? 'canvas' : 'inside';
 
                 const { data: rpcRes, error: rpcErr } = await supabase.rpc('checklist_item_to_card', {
                   p_src_card: srcCard.id,
@@ -5827,7 +6871,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                   p_mode: mode,
                   p_x: null,
                   p_y: null,
-                  p_sticker_id: null,
+                  p_sticker_id: targetStickerId,
                   p_log_room: roomId,
                 });
 
@@ -6038,20 +7082,40 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
 
             // J6. create_sticker
             else if (funcName === 'create_sticker') {
-              let cardIds: string[] = [];
-              if (args.use_selection || args.card_ref || args.card_refs || args.card_title || args.card_titles) {
+              let resolvedMembers: any[] = [];
+              if (
+                args.use_selection ||
+                args.card_ref ||
+                args.card_refs ||
+                args.card_title ||
+                args.card_titles ||
+                args.card_id ||
+                args.card_ids
+              ) {
                 const { cards: memberCards } = await resolveCardsForTool(args, 'create_sticker');
                 if (memberCards && memberCards.length > 0) {
-                  cardIds = memberCards.map((c) => c.id);
+                  resolvedMembers = memberCards.filter((c: any) => c.type !== 'sticker');
+                }
+              }
+
+              const meta = await loadRoomStickerMeta(supabase, roomId, userLang);
+              const normalMemberIds: string[] = [];
+              const checklistMembers: any[] = [];
+              for (const mc of resolvedMembers) {
+                if (meta.itemLinkByCardId.has(mc.id)) {
+                  checklistMembers.push(mc);
+                } else {
+                  normalMemberIds.push(mc.id);
                 }
               }
 
               const title = (args.title || '').trim() || st(userLang, 'format.sticker');
+              const desiredLayout = args.layout === 'column' ? 'column' : 'free';
 
               const { data: rpcRes, error: rpcErr } = await supabase.rpc('create_sticker', {
                 target_room_id: roomId,
                 requesting_user_id: user.id,
-                card_ids: cardIds,
+                card_ids: normalMemberIds,
                 p_x: 0,
                 p_y: 0,
                 p_width: 480,
@@ -6066,9 +7130,57 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                 anyCardCreated = true;
                 const resObj = (rpcRes || {}) as any;
                 const newStickerId = resObj.sticker_id || resObj.id || (typeof rpcRes === 'string' ? rpcRes : null);
+                let totalMembers = normalMemberIds.length;
 
                 if (newStickerId) {
                   lastCreatedCardId = newStickerId;
+
+                  if (checklistMembers.length > 0) {
+                    const { data: createdStickerRow } = await supabase
+                      .from('cards')
+                      .select('*')
+                      .eq('id', newStickerId)
+                      .maybeSingle();
+
+                    const targetStickerObj = createdStickerRow || {
+                      id: newStickerId,
+                      pos_x: 0,
+                      pos_y: 0,
+                      width: 480,
+                      height: 320,
+                    };
+
+                    const moveRes = await moveCardsRespectingListLinks(
+                      supabase,
+                      user,
+                      roomId,
+                      checklistMembers,
+                      targetStickerObj,
+                      userLang
+                    );
+                    if (moveRes.errorReply) {
+                      console.warn('create_sticker checklist member detach warning:', moveRes.errorReply);
+                    } else {
+                      totalMembers += moveRes.movedCount;
+                      anyCardUpdated = true;
+                    }
+                  }
+
+                  if (desiredLayout === 'column') {
+                    const { error: layoutErr } = await supabase.rpc('set_sticker_layout', {
+                      p_sticker: newStickerId,
+                      requesting_user_id: user.id,
+                      p_layout: 'column',
+                      p_moves: [],
+                      p_log_room: roomId,
+                    });
+                    if (layoutErr) {
+                      console.warn('create_sticker set_sticker_layout RPC error:', layoutErr);
+                    } else {
+                      anyCardUpdated = true;
+                    }
+                  }
+
                   clientActions.push({
                     type: 'focus',
                     room_id: roomId,
@@ -6076,9 +7188,483 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                   });
                 }
 
-                const countStr = cardIds.length > 0 ? st(userLang, 'sticker.cards_count', { count: cardIds.length }) : '';
-                actionReplies.push(st(userLang, 'sticker.created', { title, count: countStr }));
+                const countStr = totalMembers > 0 ? st(userLang, 'sticker.cards_count', { count: totalMembers }) : '';
+                actionReplies.push(
+                  st(userLang, desiredLayout === 'column' ? 'sticker.created_column' : 'sticker.created', {
+                    title,
+                    count: countStr,
+                  })
+                );
               }
+            }
+
+            // J7. set_sticker_layout
+            else if (funcName === 'set_sticker_layout') {
+              const nextLayout = args.layout === 'column' ? 'column' : args.layout === 'free' ? 'free' : null;
+              if (!nextLayout) {
+                actionReplies.push(st(userLang, 'sticker.layout_invalid'));
+                continue;
+              }
+
+              const stRes = await resolveRoomStickerByTitle(supabase, roomId, args.sticker_title, userLang);
+              if (stRes.errorReply || !stRes.sticker) {
+                actionReplies.push(
+                  stRes.errorReply ||
+                    st(userLang, 'sticker.not_found', { title: String(args.sticker_title || ''), available: '' })
+                );
+                continue;
+              }
+
+              const sticker = stRes.sticker;
+              const stickerTitle = (sticker.title || st(userLang, 'format.sticker')).trim();
+              const currentLayout = sticker.sticker_layout === 'column' ? 'column' : 'free';
+
+              if (currentLayout === nextLayout) {
+                actionReplies.push(
+                  st(
+                    userLang,
+                    nextLayout === 'column' ? 'sticker.layout_already_column' : 'sticker.layout_already_free',
+                    { title: stickerTitle }
+                  )
+                );
+                clientActions.push({
+                  type: 'focus',
+                  room_id: roomId,
+                  card_ids: [sticker.id],
+                });
+                continue;
+              }
+
+              let pMoves: Array<{ id: string; pos_x?: number; pos_y?: number; width?: number; height?: number }> = [];
+
+              if (nextLayout === 'free') {
+                const [{ data: rawMembers }, meta] = await Promise.all([
+                  supabase
+                    .from('cards')
+                    .select('id, pos_x, pos_y, width, height, type')
+                    .eq('room_id', roomId)
+                    .eq('sticker_id', sticker.id)
+                    .neq('type', 'sticker')
+                    .is('deleted_at', null),
+                  loadRoomStickerMeta(supabase, roomId, userLang),
+                ]);
+
+                const orderMap = meta.listByStickerId.get(sticker.id)?.orderByCardId;
+                const sortedMembers = (Array.isArray(rawMembers) ? rawMembers : []).slice().sort((a: any, b: any) => {
+                  if (orderMap && orderMap.size > 0) {
+                    const ia = orderMap.get(a.id);
+                    const ib = orderMap.get(b.id);
+                    if (ia !== undefined && ib !== undefined && ia !== ib) return ia - ib;
+                    if (ia !== undefined && ib === undefined) return -1;
+                    if (ia === undefined && ib !== undefined) return 1;
+                  }
+                  const ay = typeof a.pos_y === 'number' ? a.pos_y : 0;
+                  const by = typeof b.pos_y === 'number' ? b.pos_y : 0;
+                  if (ay !== by) return ay - by;
+                  const ax = typeof a.pos_x === 'number' ? a.pos_x : 0;
+                  const bx = typeof b.pos_x === 'number' ? b.pos_x : 0;
+                  if (ax !== bx) return ax - bx;
+                  return String(a.id).localeCompare(String(b.id));
+                });
+
+                const stickerX = typeof sticker.pos_x === 'number' ? sticker.pos_x : 0;
+                const stickerY = typeof sticker.pos_y === 'number' ? sticker.pos_y : 0;
+                const stickerW = Math.max(280, typeof sticker.width === 'number' && sticker.width > 0 ? sticker.width : 480);
+                const memberW = Math.round(stickerW - 64);
+                const memberX = Math.round(stickerX + 32);
+
+                let curY = stickerY + 72;
+                let contentHeight = 0;
+
+                for (let i = 0; i < sortedMembers.length; i++) {
+                  const m = sortedMembers[i];
+                  const mH =
+                    typeof m.height === 'number' && m.height > 0 ? m.height : m.type === 'task' ? 110 : 80;
+                  pMoves.push({
+                    id: m.id,
+                    pos_x: memberX,
+                    pos_y: Math.round(curY),
+                    width: memberW,
+                    height: Math.round(mH),
+                  });
+                  curY += mH + 12;
+                  contentHeight += mH + (i > 0 ? 12 : 0);
+                }
+
+                const stickerH = Math.round(Math.max(136, 72 + contentHeight + 32));
+                pMoves.push({
+                  id: sticker.id,
+                  pos_x: Math.round(stickerX),
+                  pos_y: Math.round(stickerY),
+                  width: Math.round(stickerW),
+                  height: stickerH,
+                });
+              }
+
+              const { error: layoutErr } = await supabase.rpc('set_sticker_layout', {
+                p_sticker: sticker.id,
+                requesting_user_id: user.id,
+                p_layout: nextLayout,
+                p_moves: pMoves,
+                p_log_room: roomId,
+              });
+
+              if (layoutErr) {
+                console.error('set_sticker_layout RPC error:', layoutErr);
+                actionReplies.push(st(userLang, 'sticker.layout_failed', { message: layoutErr.message }));
+              } else {
+                anyCardUpdated = true;
+                lastTargetCardId = sticker.id;
+                clientActions.push({
+                  type: 'focus',
+                  room_id: roomId,
+                  card_ids: [sticker.id],
+                });
+                actionReplies.push(
+                  st(
+                    userLang,
+                    nextLayout === 'column' ? 'sticker.layout_switched_column' : 'sticker.layout_switched_free',
+                    { title: stickerTitle }
+                  )
+                );
+              }
+            }
+
+            // J8. delete_sticker
+            else if (funcName === 'delete_sticker') {
+              const stRes = await resolveRoomStickerByTitle(supabase, roomId, args.sticker_title, userLang);
+              if (stRes.errorReply || !stRes.sticker) {
+                actionReplies.push(
+                  stRes.errorReply ||
+                    st(userLang, 'sticker.not_found', { title: String(args.sticker_title || ''), available: '' })
+                );
+                continue;
+              }
+
+              const sticker = stRes.sticker;
+              const stickerTitle = (sticker.title || st(userLang, 'format.sticker')).trim();
+              const meta = await loadRoomStickerMeta(supabase, roomId, userLang);
+              const listMeta = meta.listByStickerId.get(sticker.id);
+
+              if (listMeta && args.with_items === true) {
+                if (listMeta.activeItemsCount > 0) {
+                  const summary = st(userLang, 'confirm.delete_sticker_list', {
+                    count: listMeta.activeItemsCount,
+                    title: listMeta.listTitle,
+                  });
+                  pendingConfirmations.set(`${userId}:${roomId}`, {
+                    toolName: 'delete_sticker',
+                    args: {
+                      ...args,
+                      sticker_id: sticker.id,
+                      sticker_title: stickerTitle,
+                      parent_card_id: listMeta.parentCardId,
+                      list_id: listMeta.listId,
+                      list_title: listMeta.listTitle,
+                      items_count: listMeta.activeItemsCount,
+                    },
+                    cardIds: [sticker.id],
+                    summary,
+                    createdAt: Date.now(),
+                  });
+                  actionReplies.push(st(userLang, 'confirm.question', { summary }));
+                } else {
+                  const { error: delListErr } = await supabase.rpc('delete_checklist_list', {
+                    p_card: listMeta.parentCardId,
+                    requesting_user_id: user.id,
+                    p_list_id: listMeta.listId,
+                    p_log_room: roomId,
+                  });
+                  if (delListErr) {
+                    console.error('delete_checklist_list RPC error in delete_sticker:', delListErr);
+                    actionReplies.push(st(userLang, 'sticker.delete_failed', { message: delListErr.message }));
+                  } else {
+                    anyCardUpdated = true;
+                    anyCardDeleted = true;
+                    actionReplies.push(
+                      st(userLang, 'sticker.deleted_list_with_items', { title: listMeta.listTitle })
+                    );
+                  }
+                }
+              } else {
+                const { error: delErr } = await supabase.rpc('delete_sticker', {
+                  p_sticker: sticker.id,
+                  requesting_user_id: user.id,
+                  p_moves: [],
+                  p_log_room: roomId,
+                });
+
+                if (delErr) {
+                  console.error('delete_sticker RPC error:', delErr);
+                  actionReplies.push(st(userLang, 'sticker.delete_failed', { message: delErr.message }));
+                } else {
+                  anyCardDeleted = true;
+                  anyCardUpdated = true;
+                  if (listMeta) {
+                    actionReplies.push(
+                      st(userLang, 'sticker.deleted_list_kept_items', {
+                        title: stickerTitle,
+                        listTitle: listMeta.listTitle,
+                      })
+                    );
+                  } else {
+                    actionReplies.push(st(userLang, 'sticker.deleted', { title: stickerTitle }));
+                  }
+                }
+              }
+            }
+
+            // J9. move_cards_to_sticker
+            else if (funcName === 'move_cards_to_sticker') {
+              const { cards: resolvedCards, errorReply } = await resolveCardsForTool(args, 'move_cards_to_sticker');
+              const sourceCards = (resolvedCards || []).filter((c: any) => c.type !== 'sticker');
+              if (sourceCards.length === 0) {
+                actionReplies.push(errorReply || st(userLang, 'sticker.move_no_cards'));
+                continue;
+              }
+
+              const toCanvas = args.to_canvas === true;
+              const hasStickerTitle = typeof args.sticker_title === 'string' && args.sticker_title.trim().length > 0;
+              if (!toCanvas && !hasStickerTitle) {
+                actionReplies.push(st(userLang, 'sticker.move_target_required'));
+                continue;
+              }
+
+              let targetSticker: any = null;
+              if (!toCanvas) {
+                const stRes = await resolveRoomStickerByTitle(supabase, roomId, args.sticker_title, userLang);
+                if (stRes.errorReply || !stRes.sticker) {
+                  actionReplies.push(
+                    stRes.errorReply ||
+                      st(userLang, 'sticker.not_found', { title: String(args.sticker_title || ''), available: '' })
+                  );
+                  continue;
+                }
+                targetSticker = stRes.sticker;
+              }
+
+              if (args.all_in_room === true || sourceCards.length > 5) {
+                const stTitle = targetSticker ? (targetSticker.title || st(userLang, 'format.sticker')).trim() : '';
+                const summary = toCanvas
+                  ? st(userLang, 'confirm.move_cards_to_canvas', { count: sourceCards.length })
+                  : st(userLang, 'confirm.move_cards_to_sticker', { count: sourceCards.length, title: stTitle });
+
+                pendingConfirmations.set(`${userId}:${roomId}`, {
+                  toolName: 'move_cards_to_sticker',
+                  args: {
+                    ...args,
+                    to_canvas: toCanvas,
+                    target_sticker_id: targetSticker?.id || null,
+                    target_sticker_title: stTitle || null,
+                  },
+                  cardIds: sourceCards.map((c: any) => c.id),
+                  summary,
+                  createdAt: Date.now(),
+                });
+                actionReplies.push(st(userLang, 'confirm.question', { summary }));
+              } else {
+                const moveRes = await moveCardsRespectingListLinks(
+                  supabase,
+                  user,
+                  roomId,
+                  sourceCards,
+                  targetSticker,
+                  userLang,
+                  { position: typeof args.position === 'number' ? args.position : null }
+                );
+                if (moveRes.errorReply) {
+                  actionReplies.push(moveRes.errorReply);
+                } else {
+                  if (moveRes.movedCount > 0) {
+                    anyCardUpdated = true;
+                    if (targetSticker) lastTargetCardId = targetSticker.id;
+                    if (moveRes.focusIds.length > 0) {
+                      clientActions.push({
+                        type: 'focus',
+                        room_id: roomId,
+                        card_ids: moveRes.focusIds,
+                      });
+                    }
+                  }
+
+                  if (toCanvas) {
+                    actionReplies.push(
+                      moveRes.movedCount > 0
+                        ? st(userLang, 'sticker.moved_to_canvas', { count: moveRes.movedCount })
+                        : st(userLang, 'sticker.moved_already_canvas')
+                    );
+                  } else if (moveRes.isListSticker) {
+                    const stTitle = (targetSticker.title || st(userLang, 'format.sticker')).trim();
+                    actionReplies.push(
+                      moveRes.movedCount > 0
+                        ? st(userLang, 'sticker.moved_to_list_sticker', {
+                            count: moveRes.movedCount,
+                            title: stTitle,
+                            listTitle: moveRes.listTitle || stTitle,
+                          })
+                        : st(userLang, 'sticker.moved_already_there', { title: stTitle })
+                    );
+                  } else {
+                    const stTitle = (targetSticker.title || st(userLang, 'format.sticker')).trim();
+                    actionReplies.push(
+                      moveRes.movedCount > 0
+                        ? st(userLang, 'sticker.moved_to_sticker', { count: moveRes.movedCount, title: stTitle })
+                        : st(userLang, 'sticker.moved_already_there', { title: stTitle })
+                    );
+                  }
+                }
+              }
+            }
+
+            // J10. move_cards_up
+            else if (funcName === 'move_cards_up') {
+              const combinedTargets: any[] = [];
+              let resolveErrReply: string | undefined;
+
+              if (args.sticker_title && typeof args.sticker_title === 'string' && args.sticker_title.trim()) {
+                const stRes = await resolveRoomStickerByTitle(supabase, roomId, args.sticker_title, userLang);
+                if (stRes.errorReply || !stRes.sticker) {
+                  resolveErrReply =
+                    stRes.errorReply ||
+                    st(userLang, 'sticker.not_found', { title: args.sticker_title.trim(), available: '' });
+                } else {
+                  combinedTargets.push(stRes.sticker);
+                }
+              }
+
+              const hasCardSelectors = Boolean(
+                args.use_selection === true ||
+                args.card_ref ||
+                (Array.isArray(args.card_refs) && args.card_refs.length > 0) ||
+                args.card_title ||
+                (Array.isArray(args.card_titles) && args.card_titles.length > 0) ||
+                args.card_id ||
+                (Array.isArray(args.card_ids) && args.card_ids.length > 0)
+              );
+
+              if (!resolveErrReply && (hasCardSelectors || combinedTargets.length === 0)) {
+                const { cards: resolvedCards, errorReply } = await resolveCardsForTool(args, 'move_cards_up');
+                if (resolvedCards && resolvedCards.length > 0) {
+                  for (const c of resolvedCards) {
+                    if (!combinedTargets.some((existing) => existing.id === c.id)) {
+                      combinedTargets.push(c);
+                    }
+                  }
+                } else if (combinedTargets.length === 0) {
+                  resolveErrReply = errorReply;
+                }
+              }
+
+              if (resolveErrReply || combinedTargets.length === 0) {
+                actionReplies.push(resolveErrReply || st(userLang, 'move_up.no_cards'));
+                continue;
+              }
+
+              if (visibleRoomChain.length < 2) {
+                const { data: curRoomRow } = await supabase
+                  .from('rooms')
+                  .select('parent_card_id')
+                  .eq('id', roomId)
+                  .maybeSingle();
+                actionReplies.push(
+                  curRoomRow?.parent_card_id
+                    ? st(userLang, 'move_up.no_access_above')
+                    : st(userLang, 'move_up.no_level_above')
+                );
+                continue;
+              }
+
+              const parentRoomId = visibleRoomChain[1];
+              try {
+                const { data: canEditParent, error: parentPermErr } = await supabase.rpc('user_can_edit_room', {
+                  target_room_id: parentRoomId,
+                  uid: userId,
+                });
+                if (parentPermErr || canEditParent === false) {
+                  actionReplies.push(st(userLang, 'move_up.no_access_above'));
+                  continue;
+                }
+              } catch (permErr) {
+                console.error('user_can_edit_room error on parentRoomId in move_cards_up:', permErr);
+              }
+
+              const withMembers = args.with_members !== false;
+              const selectedStickers = combinedTargets.filter((c) => c.type === 'sticker');
+              const selectedStickerIds = new Set(selectedStickers.map((c) => c.id));
+              const rpcCardIds = combinedTargets
+                .filter((c) => c.type === 'sticker' || !c.sticker_id || !selectedStickerIds.has(c.sticker_id))
+                .map((c) => c.id);
+
+              let hasChecklistLinks = false;
+              try {
+                const meta = await loadRoomStickerMeta(supabase, roomId, userLang);
+                for (const c of combinedTargets) {
+                  if (c.type === 'sticker' && meta.listByStickerId.has(c.id)) {
+                    hasChecklistLinks = true;
+                    break;
+                  }
+                  if (c.type !== 'sticker' && meta.itemLinkByCardId.has(c.id)) {
+                    hasChecklistLinks = true;
+                    break;
+                  }
+                }
+                if (!hasChecklistLinks && withMembers && selectedStickerIds.size > 0) {
+                  const { data: stickerMembers } = await supabase
+                    .from('cards')
+                    .select('id')
+                    .eq('room_id', roomId)
+                    .in('sticker_id', Array.from(selectedStickerIds))
+                    .is('deleted_at', null);
+                  if (Array.isArray(stickerMembers)) {
+                    for (const m of stickerMembers) {
+                      if (meta.itemLinkByCardId.has(m.id)) {
+                        hasChecklistLinks = true;
+                        break;
+                      }
+                    }
+                  }
+                }
+              } catch (metaErr) {
+                console.warn('Checklist metadata check error in move_cards_up:', metaErr);
+              }
+
+              const parentRoomTitle = (roomIdToTitle.get(parentRoomId) || st(userLang, 'format.parent_room')).trim();
+              const displayCount = withMembers ? combinedTargets.length : rpcCardIds.length;
+              const summary =
+                !withMembers && selectedStickers.length > 0 && rpcCardIds.length === selectedStickers.length
+                  ? selectedStickers.length === 1
+                    ? st(userLang, 'confirm.move_cards_up_sticker_only', {
+                        title: (selectedStickers[0].title || st(userLang, 'format.sticker')).trim(),
+                        roomTitle: parentRoomTitle,
+                      })
+                    : st(userLang, 'confirm.move_cards_up_stickers_only', {
+                        count: selectedStickers.length,
+                        roomTitle: parentRoomTitle,
+                      })
+                  : st(userLang, 'confirm.move_cards_up', {
+                      count: displayCount,
+                      roomTitle: parentRoomTitle,
+                    });
+
+              pendingConfirmations.set(`${userId}:${roomId}`, {
+                toolName: 'move_cards_up',
+                args: {
+                  ...args,
+                  with_members: withMembers,
+                  parent_room_id: parentRoomId,
+                  parent_room_title: parentRoomTitle,
+                  display_count: displayCount,
+                },
+                cardIds: rpcCardIds,
+                summary,
+                createdAt: Date.now(),
+              });
+
+              let confirmText = st(userLang, 'confirm.question', { summary });
+              if (hasChecklistLinks) {
+                confirmText += ' ' + st(userLang, 'confirm.move_cards_up_checklist_note');
+              }
+              actionReplies.push(confirmText);
             }
 
             // K. query_cards
@@ -6781,6 +8367,145 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                       );
                     }
                   }
+                }
+              }
+            }
+
+            // O2. translate_cards
+            else if (funcName === 'translate_cards') {
+              const targetLang: 'en' | 'ru' =
+                args.target_lang === 'en' || args.target_lang === 'ru'
+                  ? args.target_lang
+                  : userLang === 'ru'
+                  ? 'ru'
+                  : 'en';
+
+              const { data: dbRoomCards, error: rcErr } = await supabase
+                .from('cards')
+                .select('id, type, title, sticker_id, checklist_parent_id')
+                .eq('room_id', roomId)
+                .is('deleted_at', null)
+                .limit(500);
+
+              if (rcErr || !Array.isArray(dbRoomCards)) {
+                console.error('Error fetching cards for translate_cards:', rcErr);
+                actionReplies.push(st(userLang, 'translate.fetch_failed'));
+              } else {
+                const liveCards = dbRoomCards.filter((c: any) => !c.checklist_parent_id);
+                const liveById = new Map<string, any>();
+                for (const c of liveCards) {
+                  liveById.set(c.id, c);
+                }
+
+                const targetIdsSet = new Set<string>();
+                let resolvedStickerId: string | undefined;
+
+                if (args.all_in_room === true) {
+                  for (const c of liveCards) {
+                    targetIdsSet.add(c.id);
+                  }
+                }
+
+                if (typeof args.sticker_ref === 'string' && args.sticker_ref.trim()) {
+                  const cleanStickerRef = args.sticker_ref.trim();
+                  let matchedSticker: any = null;
+
+                  const canonicalLabel = normalizeCardRefLabel(cleanStickerRef);
+                  if (canonicalLabel) {
+                    const { data: refRow } = await supabase
+                      .from('card_refs')
+                      .select('card_id')
+                      .eq('room_id', roomId)
+                      .eq('label', canonicalLabel)
+                      .maybeSingle();
+                    if (refRow?.card_id) {
+                      const candidate = liveById.get(refRow.card_id);
+                      if (candidate?.type === 'sticker') {
+                        matchedSticker = candidate;
+                      }
+                    }
+                  }
+
+                  if (!matchedSticker) {
+                    const lowerRef = cleanStickerRef.toLowerCase();
+                    matchedSticker = liveCards.find(
+                      (c: any) =>
+                        c.type === 'sticker' && (c.title || '').trim().toLowerCase() === lowerRef
+                    );
+                    if (!matchedSticker) {
+                      const partialMatches = liveCards.filter(
+                        (c: any) =>
+                          c.type === 'sticker' && (c.title || '').toLowerCase().includes(lowerRef)
+                      );
+                      if (partialMatches.length === 1) {
+                        matchedSticker = partialMatches[0];
+                      }
+                    }
+                  }
+
+                  if (matchedSticker) {
+                    resolvedStickerId = matchedSticker.id;
+                    targetIdsSet.add(matchedSticker.id);
+                    for (const c of liveCards) {
+                      if (c.sticker_id === matchedSticker.id) {
+                        targetIdsSet.add(c.id);
+                      }
+                    }
+                  }
+                }
+
+                if (Array.isArray(args.card_refs) && args.card_refs.length > 0) {
+                  for (const ref of args.card_refs) {
+                    const cleanRef = String(ref || '').trim();
+                    if (!cleanRef) continue;
+                    const canonicalLabel = normalizeCardRefLabel(cleanRef) || cleanRef;
+                    const { data: refRow } = await supabase
+                      .from('card_refs')
+                      .select('card_id')
+                      .eq('room_id', roomId)
+                      .eq('label', canonicalLabel)
+                      .maybeSingle();
+                    if (refRow?.card_id && liveById.has(refRow.card_id)) {
+                      const resolved = liveById.get(refRow.card_id);
+                      targetIdsSet.add(resolved.id);
+                      if (resolved.type === 'sticker') {
+                        if (!resolvedStickerId && args.card_refs.length === 1) {
+                          resolvedStickerId = resolved.id;
+                        }
+                        for (const c of liveCards) {
+                          if (c.sticker_id === resolved.id) {
+                            targetIdsSet.add(c.id);
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+
+                if (
+                  args.use_selection === true &&
+                  Array.isArray(verifiedSelectedCards) &&
+                  verifiedSelectedCards.length > 0
+                ) {
+                  for (const sel of verifiedSelectedCards) {
+                    if (sel?.id && liveById.has(sel.id)) {
+                      targetIdsSet.add(sel.id);
+                    }
+                  }
+                }
+
+                const targetIds = Array.from(targetIdsSet);
+                if (targetIds.length === 0) {
+                  actionReplies.push(st(userLang, 'translate.none_matched'));
+                } else {
+                  clientActions.push({
+                    type: 'translate',
+                    room_id: roomId,
+                    card_ids: targetIds,
+                    target: targetLang,
+                    ...(resolvedStickerId ? { sticker_id: resolvedStickerId } : {}),
+                  });
+                  actionReplies.push(st(userLang, 'translate.started', { count: targetIds.length }));
                 }
               }
             }
@@ -8782,6 +10507,13 @@ ${bodyFormatted}
   // API Endpoint: /api/storage/upload
   app.post('/api/storage/upload', async (req, res) => {
     try {
+      const auth = await requireUser(req, res);
+      if (!auth) return;
+
+      const { user, supabase } = auth;
+      const userId = user.id;
+      const reqLang = await getUserLang(userId);
+
       const {
         cardId,
         fileName,
@@ -8793,14 +10525,76 @@ ${bodyFormatted}
         durationSec: reqDurationSec,
         cardTitles: reqCardTitles,
         roomId: reqRoomId,
-        userId: clientUserId,
         replaceCover,
         recropCover,
         targetAttachmentId,
         uploadOnly,
       } = req.body || {};
-      if (!fileBase64 || (!forChat && !cardId && !uploadOnly)) {
-        return res.status(400).json({ error: forChat ? 'fileBase64 is required' : (uploadOnly ? 'fileBase64 is required' : 'cardId and fileBase64 are required') });
+
+      const isChatMode = Boolean(forChat || forVoice);
+      if (typeof fileBase64 !== 'string' || !fileBase64 || (!isChatMode && !cardId && !uploadOnly)) {
+        return res.status(400).json({
+          error:
+            isChatMode || uploadOnly
+              ? st(reqLang, 'error.file_base64_required')
+              : st(reqLang, 'error.card_and_file_required'),
+        });
+      }
+
+      // Decode base64 and enforce 50 MB size limit before any storage upload or AI processing
+      const cleanBase64 = fileBase64.includes(',') ? fileBase64.split(',')[1] : fileBase64;
+      const buffer = Buffer.from(cleanBase64, 'base64');
+      if (buffer.length > MAX_UPLOAD_BYTES) {
+        return res.status(413).json({ error: st(reqLang, 'error.file_too_large_50mb') });
+      }
+
+      // Authorize based on upload mode BEFORE touching storage or DB
+      if (isChatMode) {
+        if (!reqRoomId || typeof reqRoomId !== 'string') {
+          return res.status(403).json({ error: st(reqLang, 'error.forbidden_room') });
+        }
+        const { data: hasAccess, error: accessErr } = await supabase.rpc('user_has_room_access', {
+          target_room_id: reqRoomId,
+          uid: userId,
+        });
+        if (accessErr || !hasAccess) {
+          return res.status(403).json({ error: st(reqLang, 'error.forbidden_room') });
+        }
+      } else if (uploadOnly) {
+        if (!reqRoomId || typeof reqRoomId !== 'string') {
+          return res.status(403).json({ error: st(reqLang, 'error.forbidden_room_edit') });
+        }
+        const { data: canEditRoom, error: permErr } = await supabase.rpc('user_can_edit_room', {
+          target_room_id: reqRoomId,
+          uid: userId,
+        });
+        if (permErr || canEditRoom !== true) {
+          return res.status(403).json({ error: st(reqLang, 'error.forbidden_room_edit') });
+        }
+      } else {
+        if (typeof cardId !== 'string' || !cardId) {
+          return res.status(403).json({ error: st(reqLang, 'error.forbidden_room_edit') });
+        }
+        const allowed = await canEditCard(cardId, userId, supabase);
+        if (!allowed) {
+          return res.status(403).json({ error: st(reqLang, 'error.forbidden_room_edit') });
+        }
+        if (recropCover && !targetAttachmentId) {
+          return res.status(403).json({ error: st(reqLang, 'error.attachment_mismatch') });
+        }
+        if (targetAttachmentId) {
+          if (typeof targetAttachmentId !== 'string') {
+            return res.status(403).json({ error: st(reqLang, 'error.attachment_mismatch') });
+          }
+          const { data: targetAtt, error: targetAttErr } = await supabase
+            .from('attachments')
+            .select('id, card_id, deleted_at')
+            .eq('id', targetAttachmentId)
+            .maybeSingle();
+          if (targetAttErr || !targetAtt || targetAtt.deleted_at || targetAtt.card_id !== cardId) {
+            return res.status(403).json({ error: st(reqLang, 'error.attachment_mismatch') });
+          }
+        }
       }
 
       const parsedDurationSec =
@@ -8811,13 +10605,8 @@ ${bodyFormatted}
           : undefined;
       const parsedCardTitles = Array.isArray(reqCardTitles) ? reqCardTitles : undefined;
 
-      const supabase = getSupabaseAdmin();
-      const safeName = sanitizeFileName(fileName || (forChat ? 'chat_file.bin' : 'attachment.png'));
+      const safeName = sanitizeFileName(fileName || (isChatMode ? 'chat_file.bin' : 'attachment.png'));
       const timestamp = Date.now();
-
-      // Strip data:mime/type;base64, prefix if present
-      const cleanBase64 = fileBase64.includes(',') ? fileBase64.split(',')[1] : fileBase64;
-      const buffer = Buffer.from(cleanBase64, 'base64');
 
       let rawMime = contentType ? contentType.split(';')[0].trim().toLowerCase() : '';
       let mimeType = rawMime || 'application/octet-stream';
@@ -8837,21 +10626,9 @@ ${bodyFormatted}
         else if (lowerName.endsWith('.webp')) mimeType = 'image/webp';
       }
 
-      // Mode: forChat
-      if (forChat) {
-        let uploadUserId = clientUserId || 'anonymous';
-        const authHeader = req.headers.authorization;
-        if (authHeader && authHeader.startsWith('Bearer ')) {
-          const token = authHeader.replace('Bearer ', '').trim();
-          try {
-            const { data: { user } } = await supabase.auth.getUser(token);
-            if (user?.id) {
-              uploadUserId = user.id;
-            }
-          } catch {}
-        }
-
-        const storagePath = `chat-uploads/${uploadUserId}/${timestamp}_${safeName}`;
+      // Mode: forChat / forVoice
+      if (isChatMode) {
+        const storagePath = `chat-uploads/${userId}/${timestamp}_${safeName}`;
         let { error: uploadError } = await supabase.storage
           .from('attachments')
           .upload(storagePath, buffer, {
@@ -8888,18 +10665,16 @@ ${bodyFormatted}
 
         let description: string | null = null;
         if (isVoiceMessage) {
-          // Task 2: Dedicated voice message transcription path
           description = await transcribeVoiceMessage(cleanBase64, mimeType, {
             durationSec: parsedDurationSec,
             cardTitles: parsedCardTitles,
-            userId: uploadUserId !== 'anonymous' ? uploadUserId : null,
-            roomId: reqRoomId || null,
+            userId,
+            roomId: reqRoomId,
           });
         } else {
-          // Media attachments in chat (images, PDF)
           description = await describeAttachment(cleanBase64, mimeType, {
-            userId: uploadUserId !== 'anonymous' ? uploadUserId : null,
-            roomId: reqRoomId || null,
+            userId,
+            roomId: reqRoomId,
             fileName: fileName || safeName,
             fileSize: buffer.length,
           });
@@ -8915,17 +10690,7 @@ ${bodyFormatted}
 
       // Mode: uploadOnly (stores media in bucket and returns { url, storage_path, content_type, name, description: null } for create_media_cards)
       if (uploadOnly) {
-        let uploadUserId = clientUserId || 'anonymous';
-        const authHeader = req.headers.authorization;
-        if (authHeader && authHeader.startsWith('Bearer ')) {
-          const token = authHeader.replace('Bearer ', '').trim();
-          try {
-            const { data: { user } } = await supabase.auth.getUser(token);
-            if (user?.id) uploadUserId = user.id;
-          } catch {}
-        }
-
-        const storagePath = `media-uploads/${uploadUserId}/${timestamp}_${safeName}`;
+        const storagePath = `media-uploads/${userId}/${timestamp}_${safeName}`;
         let { error: uploadError } = await supabase.storage
           .from('attachments')
           .upload(storagePath, buffer, {
@@ -8945,7 +10710,7 @@ ${bodyFormatted}
 
         if (uploadError) {
           console.error('Supabase storage upload error (uploadOnly):', uploadError);
-          return res.status(500).json({ error: 'Storage upload failed: ' + uploadError.message });
+          return res.status(500).json({ error: st(reqLang, 'error.storage_upload_failed', { message: uploadError.message }) });
         }
 
         const { data: pubData } = supabase.storage.from('attachments').getPublicUrl(storagePath);
@@ -8953,7 +10718,6 @@ ${bodyFormatted}
           ? fileName.replace(/\.[^/.]+$/, '')
           : safeName.replace(/\.[^/.]+$/, '');
 
-        // Client/uploadOnly leaves description null; server generates Gemini summary with fallback
         const textDescription: string | null = req.body?.description || null;
 
         return res.json({
@@ -8986,29 +10750,10 @@ ${bodyFormatted}
 
       if (uploadError) {
         console.error('Supabase storage upload error:', uploadError);
-        return res.status(500).json({ error: 'Storage upload failed: ' + uploadError.message });
+        return res.status(500).json({ error: st(reqLang, 'error.storage_upload_failed', { message: uploadError.message }) });
       }
 
       const { data: pubData } = supabase.storage.from('attachments').getPublicUrl(storagePath);
-
-      // Determine upload user ID
-      let uploadUserId = clientUserId;
-      const authHeader = req.headers.authorization;
-      if (authHeader && authHeader.startsWith('Bearer ')) {
-        const token = authHeader.replace('Bearer ', '').trim();
-        try {
-          const { data: { user } } = await supabase.auth.getUser(token);
-          if (user?.id) uploadUserId = user.id;
-        } catch {}
-      }
-      if (!uploadUserId || uploadUserId === 'anonymous') {
-        const { data: cardRow } = await supabase.from('cards').select('created_by').eq('id', cardId).maybeSingle();
-        if (cardRow?.created_by) uploadUserId = cardRow.created_by;
-      }
-      if (!uploadUserId) {
-        const { data: anyUser } = await supabase.from('users').select('id').limit(1).maybeSingle();
-        uploadUserId = anyUser?.id;
-      }
 
       let resultingCardId = cardId;
       let createdNewCard = false;
@@ -9018,10 +10763,9 @@ ${bodyFormatted}
       let movedOld = false;
 
       if (recropCover || targetAttachmentId) {
-        // Recrop existing cover attachment in-place
         const { data: recropRes, error: recropErr } = await supabase.rpc('recrop_card_cover', {
           target_attachment_id: targetAttachmentId,
-          requesting_user_id: uploadUserId,
+          requesting_user_id: userId,
           p_url: pubData.publicUrl,
           p_storage_path: storagePath,
           p_content_type: mimeType,
@@ -9029,7 +10773,7 @@ ${bodyFormatted}
 
         if (recropErr) {
           console.error('recrop_card_cover error in /api/storage/upload:', recropErr);
-          return res.status(500).json({ error: 'recrop_card_cover failed: ' + recropErr.message });
+          return res.status(500).json({ error: st(reqLang, 'error.recrop_failed', { message: recropErr.message }) });
         }
 
         const resAttId = recropRes?.attachment_id || targetAttachmentId;
@@ -9043,10 +10787,9 @@ ${bodyFormatted}
       }
 
       if (replaceCover) {
-        // 1. Call replace_card_cover RPC
         const { data: replaceRes, error: replaceErr } = await supabase.rpc('replace_card_cover', {
           target_card_id: cardId,
-          requesting_user_id: uploadUserId,
+          requesting_user_id: userId,
           p_url: pubData.publicUrl,
           p_storage_path: storagePath,
           p_content_type: mimeType,
@@ -9055,7 +10798,7 @@ ${bodyFormatted}
 
         if (replaceErr) {
           console.error('replace_card_cover error in /api/storage/upload:', replaceErr);
-          return res.status(500).json({ error: 'replace_card_cover failed: ' + replaceErr.message });
+          return res.status(500).json({ error: st(reqLang, 'error.replace_failed', { message: replaceErr.message }) });
         }
 
         attId = replaceRes?.new_attachment_id || null;
@@ -9065,10 +10808,9 @@ ${bodyFormatted}
       } else {
         const initialDescription: string | null = req.body?.description || null;
 
-        // 1. Call attach_media_to_card RPC
         const { data: attachRes, error: attachErr } = await supabase.rpc('attach_media_to_card', {
           target_card_id: cardId,
-          requesting_user_id: uploadUserId,
+          requesting_user_id: userId,
           p_url: pubData.publicUrl,
           p_storage_path: storagePath,
           p_content_type: mimeType,
@@ -9121,7 +10863,7 @@ ${bodyFormatted}
         createdAt: new Date().toISOString(),
       });
 
-      // 2. Async description generation using describeAttachment (fire-and-forget, does not block response)
+      // Async description generation using describeAttachment (fire-and-forget, does not block response)
       if (attId) {
         (async () => {
           const adminSb = getSupabaseAdmin();
@@ -9138,7 +10880,6 @@ ${bodyFormatted}
           }
 
           try {
-            // 90-second timeout protection for describeAttachment
             let timeoutHandle: NodeJS.Timeout | null = null;
             const timeoutPromise = new Promise<null>((resolve) => {
               timeoutHandle = setTimeout(() => {
@@ -9150,12 +10891,12 @@ ${bodyFormatted}
             const isAudio = mimeType.startsWith('audio/');
             const descPromise = isAudio
               ? transcribeCardAudio(cleanBase64, mimeType, {
-                  userId: uploadUserId || null,
+                  userId,
                   roomId: cardRoomId,
                   durationSec: parsedDurationSec,
                 })
               : describeAttachment(cleanBase64, mimeType, {
-                  userId: uploadUserId || null,
+                  userId,
                   roomId: cardRoomId,
                   attachmentId: attId,
                   fileName: fileName || safeName,
@@ -9167,7 +10908,6 @@ ${bodyFormatted}
             });
 
             if (descText) {
-              // 1. Write description into attachments table
               const { error: updateErr } = await adminSb
                 .from('attachments')
                 .update({ description: descText })
@@ -9177,27 +10917,24 @@ ${bodyFormatted}
                 console.error('Failed to update attachment description:', updateErr);
               }
 
-              // 2. Immediately re-calculate embedding for the card
               await updateCardEmbedding(resultingCardId, {
-                userId: uploadUserId || null,
+                userId,
                 roomId: cardRoomId,
               });
 
-              // 4. Finally, set is_processing = false (AFTER description and body are saved)
               await adminSb
                 .from('attachments')
                 .update({ is_processing: false })
                 .eq('id', attId);
             } else {
               console.warn(`describeAttachment returned empty or failed for attachment ${attId}`);
-              // Error, empty, or timeout: set is_processing = false
               await adminSb
                 .from('attachments')
                 .update({ is_processing: false })
                 .eq('id', attId);
 
               await updateCardEmbedding(resultingCardId, {
-                userId: uploadUserId || null,
+                userId,
                 roomId: cardRoomId,
               });
             }
@@ -9213,11 +10950,10 @@ ${bodyFormatted}
             }
           }
 
-          // If innerCardId was returned (previous cover moved into inner card), compute embedding for it
           if (innerCardId) {
             try {
               await updateCardEmbedding(innerCardId, {
-                userId: uploadUserId || null,
+                userId,
                 roomId: cardRoomId,
               });
             } catch (innerEmbErr) {
@@ -9236,61 +10972,62 @@ ${bodyFormatted}
   // Generates AI description / transcription for an attachment in background
   app.post('/api/attachments/process', async (req, res) => {
     try {
+      const auth = await requireUser(req, res);
+      if (!auth) return;
+
+      const { user, supabase } = auth;
+      const userId = user.id;
+      const reqLang = await getUserLang(userId);
+
       const {
         attachmentId,
         fileBase64,
         contentType: reqContentType,
         roomId: reqRoomId,
-        userId: clientUserId,
       } = req.body || {};
 
-      if (!attachmentId) {
-        return res.status(400).json({ error: 'attachmentId is required' });
+      if (!attachmentId || typeof attachmentId !== 'string') {
+        return res.status(400).json({ error: st(reqLang, 'error.attachment_id_required') });
       }
 
-      const reqAuthHeader = req.headers.authorization;
+      if (typeof fileBase64 === 'string' && fileBase64.length > 0) {
+        const preClean = fileBase64.includes(',') ? fileBase64.split(',')[1] : fileBase64;
+        if (Buffer.from(preClean, 'base64').length > MAX_UPLOAD_BYTES) {
+          return res.status(413).json({ error: st(reqLang, 'error.file_too_large_50mb') });
+        }
+      }
 
-      // Respond immediately to the client
+      const { data: attRow, error: attErr } = await supabase
+        .from('attachments')
+        .select('id, card_id, url, storage_path, content_type, description, deleted_at')
+        .eq('id', attachmentId)
+        .maybeSingle();
+
+      if (attErr || !attRow || attRow.deleted_at) {
+        return res.status(404).json({ error: st(reqLang, 'error.attachment_not_found') });
+      }
+
+      const cardId = attRow.card_id;
+      if (!cardId || !(await canEditCard(cardId, userId, supabase))) {
+        return res.status(403).json({ error: st(reqLang, 'error.forbidden_room_edit') });
+      }
+
+      // Respond immediately to the client only after auth & edit permission checks succeed
       res.json({ success: true, message: 'Processing started', attachmentId });
 
       // Run description & transcription in background
       (async () => {
         const adminSb = getSupabaseAdmin();
         try {
-          const { data: attRow, error: attErr } = await adminSb
-            .from('attachments')
-            .select('id, card_id, url, storage_path, content_type, description')
-            .eq('id', attachmentId)
-            .maybeSingle();
-
-          if (attErr || !attRow) {
-            console.warn(`Attachment ${attachmentId} not found for processing:`, attErr);
-            return;
-          }
-
-          const cardId = attRow.card_id;
           let cardRoomId = reqRoomId || null;
           if (!cardRoomId && cardId) {
             const { data: cRow } = await adminSb.from('cards').select('room_id').eq('id', cardId).maybeSingle();
             cardRoomId = cRow?.room_id || null;
           }
 
-          let uploadUserId = clientUserId || null;
-          if (!uploadUserId && reqAuthHeader && typeof reqAuthHeader === 'string' && reqAuthHeader.startsWith('Bearer ')) {
-            const token = reqAuthHeader.slice(7).trim();
-            if (token) {
-              try {
-                const { data: { user: tokenUser } } = await adminSb.auth.getUser(token);
-                if (tokenUser?.id) uploadUserId = tokenUser.id;
-              } catch {}
-            }
-          }
-          if (!uploadUserId && cardId) {
-            const { data: cRow } = await adminSb.from('cards').select('created_by').eq('id', cardId).maybeSingle();
-            uploadUserId = cRow?.created_by || null;
-          }
-
-          let cleanBase64 = fileBase64 ? (fileBase64.includes(',') ? fileBase64.split(',')[1] : fileBase64) : null;
+          let cleanBase64 = typeof fileBase64 === 'string' && fileBase64
+            ? (fileBase64.includes(',') ? fileBase64.split(',')[1] : fileBase64)
+            : null;
           const mimeType = (reqContentType || attRow.content_type || '').split(';')[0].trim().toLowerCase();
 
           // If base64 wasn't provided, download from storage
@@ -9326,11 +11063,11 @@ ${bodyFormatted}
           const isAudio = mimeType.startsWith('audio/');
           const descPromise = isAudio
             ? transcribeCardAudio(cleanBase64, mimeType, {
-                userId: uploadUserId,
+                userId,
                 roomId: cardRoomId,
               })
             : describeAttachment(cleanBase64, mimeType, {
-                userId: uploadUserId,
+                userId,
                 roomId: cardRoomId,
                 attachmentId,
                 fileName: attRow.storage_path
@@ -9344,21 +11081,16 @@ ${bodyFormatted}
           });
 
           if (descText) {
-            // Write description into attachments table
             await adminSb
               .from('attachments')
               .update({ description: descText })
               .eq('id', attachmentId);
 
-            // Re-calculate embedding for the card
-            if (cardId) {
-              await updateCardEmbedding(cardId, {
-                userId: uploadUserId,
-                roomId: cardRoomId,
-              });
-            }
+            await updateCardEmbedding(cardId, {
+              userId,
+              roomId: cardRoomId,
+            });
 
-            // Set is_processing = false (AFTER description is saved)
             await adminSb
               .from('attachments')
               .update({ is_processing: false })
@@ -9370,12 +11102,10 @@ ${bodyFormatted}
               .update({ is_processing: false })
               .eq('id', attachmentId);
 
-            if (cardId) {
-              await updateCardEmbedding(cardId, {
-                userId: uploadUserId,
-                roomId: cardRoomId,
-              });
-            }
+            await updateCardEmbedding(cardId, {
+              userId,
+              roomId: cardRoomId,
+            });
           }
         } catch (procErr: any) {
           console.error(`Error processing attachment ${attachmentId}:`, procErr?.message || procErr);
@@ -9389,7 +11119,9 @@ ${bodyFormatted}
       })();
     } catch (err: any) {
       console.error('/api/attachments/process error:', err);
-      res.status(500).json({ error: err.message || 'Internal server error' });
+      if (!res.headersSent) {
+        res.status(500).json({ error: err.message || 'Internal server error' });
+      }
     }
   });
 
@@ -9658,58 +11390,338 @@ ${bodyFormatted}
     }
   });
 
-  // API Endpoint: /api/storage/delete
-  app.post('/api/storage/delete', async (req, res) => {
+  // API Endpoint: POST /api/translate-card
+  app.post('/api/translate-card', async (req, res) => {
+    let reqLang: ServerLang = 'en';
     try {
-      const { storagePath, storagePaths } = req.body || {};
-      const pathsToDelete: string[] = [];
-      if (storagePath && typeof storagePath === 'string') pathsToDelete.push(storagePath);
-      if (Array.isArray(storagePaths)) pathsToDelete.push(...storagePaths.filter(Boolean));
+      const authHeader = req.headers.authorization;
+      if (!authHeader || typeof authHeader !== 'string' || !authHeader.startsWith('Bearer ')) {
+        return res.status(401).json({ error: st('en', 'error.unauthorized_missing_token') });
+      }
 
-      if (pathsToDelete.length === 0) {
-        return res.status(400).json({ error: 'storagePath or storagePaths array is required' });
+      const token = authHeader.slice(7).trim();
+      if (!token) {
+        return res.status(401).json({ error: st('en', 'error.unauthorized_empty_token') });
       }
 
       const supabase = getSupabaseAdmin();
-      const { data, error } = await supabase.storage.from('attachments').remove(pathsToDelete);
+      const {
+        data: { user },
+        error: authError,
+      } = await supabase.auth.getUser(token);
 
-      if (error) {
-        console.error('Supabase storage remove error:', error);
-        return res.status(500).json({ error: 'Failed to delete file from storage: ' + error.message });
+      if (authError || !user || !user.id) {
+        return res.status(401).json({ error: st('en', 'error.unauthorized_invalid_token') });
       }
 
-      return res.json({ success: true, deleted: data });
+      reqLang = await getUserLang(user.id);
+
+      const { card_id, target } = req.body || {};
+      if (typeof card_id !== 'string' || !card_id.trim() || (target !== 'en' && target !== 'ru')) {
+        return res.status(400).json({ error: st(reqLang, 'error.translate_invalid_params') });
+      }
+
+      const cleanCardId = card_id.trim();
+      const targetLang: ServerLang = target;
+
+      const { data: card, error: cardErr } = await supabase
+        .from('cards')
+        .select('id, room_id, child_room_id, type, title, body, title_translations, body_translations, checklist, checklist_translations, deleted_at')
+        .eq('id', cleanCardId)
+        .maybeSingle();
+
+      if (cardErr || !card || card.deleted_at) {
+        return res.status(404).json({ error: st(reqLang, 'error.card_not_found') });
+      }
+
+      const roomIdsToCheck = Array.from(
+        new Set([card.room_id, card.child_room_id].filter((r): r is string => Boolean(r)))
+      );
+      let allowed = false;
+      for (const rId of roomIdsToCheck) {
+        const { data: ok } = await supabase.rpc('user_has_room_access', {
+          target_room_id: rId,
+          uid: user.id,
+        });
+        if (ok) {
+          allowed = true;
+          break;
+        }
+      }
+      if (!allowed) {
+        return res.status(403).json({ error: st(reqLang, 'error.forbidden_room') });
+      }
+
+      const roomIdForLog = card.room_id || card.child_room_id || null;
+
+      // Load live attachments for non-sticker cards
+      const fetchLiveAttachments = async () => {
+        if (card.type === 'sticker') return [];
+        const { data: atts } = await supabase
+          .from('attachments')
+          .select('id, description, description_translations')
+          .eq('card_id', cleanCardId)
+          .is('deleted_at', null);
+        return Array.isArray(atts) ? atts : [];
+      };
+
+      const initialAttachments = await fetchLiveAttachments();
+      const initialState = inspectCardTranslationState(card as any, targetLang, initialAttachments);
+
+      const toAttachmentPayload = (atts: Array<{ id: string; description_translations?: any }>) => {
+        const map: Record<string, Record<string, string> | null> = {};
+        for (const a of atts) {
+          if (a && a.id) {
+            map[a.id] =
+              a.description_translations && typeof a.description_translations === 'object'
+                ? a.description_translations
+                : null;
+          }
+        }
+        return map;
+      };
+
+      if (initialState.untranslatedPieces.length === 0) {
+        return res.json({
+          finished: true,
+          remaining: 0,
+          translated: 0,
+          card: {
+            title_translations: card.title_translations || null,
+            body_translations: card.body_translations || null,
+            checklist_translations: card.checklist_translations || null,
+          },
+          attachments: toAttachmentPayload(initialAttachments),
+        });
+      }
+
+      // Build single batch: up to 30 pieces & 4000 chars total; any piece > 1500 chars goes alone
+      const batch: Array<{ k: string; text: string }> = [];
+      let batchChars = 0;
+      for (const piece of initialState.untranslatedPieces) {
+        const len = piece.text.length;
+        if (len > 1500) {
+          if (batch.length === 0) {
+            batch.push(piece);
+          }
+          break;
+        }
+        if (batch.length >= 30 || (batch.length > 0 && batchChars + len > 4000)) {
+          break;
+        }
+        batch.push(piece);
+        batchChars += len;
+      }
+
+      const sourceByKey = new Map<string, string>();
+      for (const p of batch) {
+        sourceByKey.set(p.k, p.text);
+      }
+
+      const targetLangName = targetLang === 'ru' ? 'Russian' : 'English';
+      const systemPrompt = `Translate each item in the input JSON array from its source language into ${targetLangName}. Keep markdown, line breaks, names, numbers, links and code unchanged. Return ONLY a valid JSON array of objects [{"k": "...", "text": "..."}] preserving exact "k" keys.`;
+      const model = 'gemini-3.5-flash-lite';
+      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+
+      const geminiData = await geminiPost(
+        endpoint,
+        {
+          systemInstruction: {
+            parts: [{ text: systemPrompt }],
+          },
+          contents: [
+            {
+              role: 'user',
+              parts: [{ text: JSON.stringify(batch) }],
+            },
+          ],
+          generationConfig: {
+            temperature: 0.2,
+            responseMimeType: 'application/json',
+          },
+        },
+        'translate'
+      );
+
+      logAiUsage({
+        userId: user.id,
+        roomId: roomIdForLog,
+        actionType: 'translate',
+        model,
+        usageMetadata: geminiData?.usageMetadata,
+      });
+
+      const rawOutput = (geminiData?.candidates?.[0]?.content?.parts || [])
+        .map((p: any) => (typeof p.text === 'string' ? p.text : ''))
+        .join('')
+        .trim();
+
+      let parsedItems: unknown = null;
+      if (rawOutput) {
+        const cleanedJson = rawOutput
+          .replace(/^```(?:json)?\s*/i, '')
+          .replace(/```\s*$/i, '')
+          .trim();
+        try {
+          parsedItems = JSON.parse(cleanedJson);
+        } catch {
+          parsedItems = null;
+        }
+      }
+
+      const translatedMap = new Map<string, string>();
+      if (Array.isArray(parsedItems)) {
+        for (const item of parsedItems) {
+          if (
+            item &&
+            typeof item === 'object' &&
+            typeof (item as any).k === 'string' &&
+            typeof (item as any).text === 'string'
+          ) {
+            const k = (item as any).k;
+            const translatedText = (item as any).text.trim();
+            if (sourceByKey.has(k) && translatedText.length > 0) {
+              translatedMap.set(k, translatedText);
+            }
+          }
+        }
+      }
+
+      if (translatedMap.size === 0) {
+        return res.status(502).json({ error: st(reqLang, 'error.failed_to_get_reply') });
+      }
+
+      // Persist hashed translations (title & checklist entries) atomically via RPC
+      let pTitle: { h: string; t: string } | null = null;
+      const pEntries: Record<string, { h: string; t: string }> = {};
+
+      const titleTrans = translatedMap.get('title');
+      if (titleTrans !== undefined) {
+        const src = sourceByKey.get('title') || '';
+        pTitle = { h: hashText(src), t: titleTrans };
+      }
+
+      for (const [k, translatedVal] of translatedMap.entries()) {
+        if (k.startsWith('entry:')) {
+          const entryKey = k.slice('entry:'.length);
+          const src = sourceByKey.get(k) || '';
+          if (entryKey) {
+            pEntries[entryKey] = { h: hashText(src), t: translatedVal };
+          }
+        }
+      }
+
+      if (pTitle !== null || Object.keys(pEntries).length > 0) {
+        const { error: rpcErr } = await supabase.rpc('save_card_translations', {
+          p_card: cleanCardId,
+          p_lang: targetLang,
+          p_title: pTitle,
+          p_entries: pEntries,
+        });
+        if (rpcErr) {
+          console.warn(`save_card_translations RPC error for card ${cleanCardId}:`, rpcErr.message);
+        }
+      }
+
+      // Persist body translation (read-merge-write without touching updated_at)
+      const bodyTrans = translatedMap.get('body');
+      if (bodyTrans !== undefined) {
+        const { data: freshBodyRow } = await supabase
+          .from('cards')
+          .select('body_translations')
+          .eq('id', cleanCardId)
+          .maybeSingle();
+
+        const baseBodyTranslations =
+          freshBodyRow?.body_translations && typeof freshBodyRow.body_translations === 'object'
+            ? freshBodyRow.body_translations
+            : card.body_translations && typeof card.body_translations === 'object'
+            ? card.body_translations
+            : {};
+
+        const { error: bodySaveErr } = await supabase
+          .from('cards')
+          .update({
+            body_translations: {
+              ...baseBodyTranslations,
+              [targetLang]: bodyTrans,
+            },
+          })
+          .eq('id', cleanCardId);
+
+        if (bodySaveErr) {
+          console.warn(`Failed to save body_translations for card ${cleanCardId}:`, bodySaveErr.message);
+        }
+      }
+
+      // Persist attachment description translations (read-merge-write without touching updated_at)
+      for (const [k, translatedVal] of translatedMap.entries()) {
+        if (!k.startsWith('attachment:')) continue;
+        const attId = k.slice('attachment:'.length);
+        if (!attId) continue;
+
+        const { data: freshAttRow } = await supabase
+          .from('attachments')
+          .select('description_translations')
+          .eq('id', attId)
+          .maybeSingle();
+
+        const baseAttTrans =
+          freshAttRow?.description_translations && typeof freshAttRow.description_translations === 'object'
+            ? freshAttRow.description_translations
+            : {};
+
+        const { error: attSaveErr } = await supabase
+          .from('attachments')
+          .update({
+            description_translations: {
+              ...baseAttTrans,
+              [targetLang]: translatedVal,
+            },
+          })
+          .eq('id', attId);
+
+        if (attSaveErr) {
+          console.warn(`Failed to save description_translations for attachment ${attId}:`, attSaveErr.message);
+        }
+      }
+
+      // Re-read card and live attachments to return fresh state & accurate remaining count
+      const [{ data: freshCard }, freshAttachments] = await Promise.all([
+        supabase
+          .from('cards')
+          .select('id, type, title, body, title_translations, body_translations, checklist, checklist_translations')
+          .eq('id', cleanCardId)
+          .maybeSingle(),
+        fetchLiveAttachments(),
+      ]);
+
+      const resolvedCard = freshCard || card;
+      const nextState = inspectCardTranslationState(resolvedCard as any, targetLang, freshAttachments);
+
+      return res.json({
+        finished: nextState.remaining === 0,
+        remaining: nextState.remaining,
+        translated: translatedMap.size,
+        card: {
+          title_translations: resolvedCard.title_translations || null,
+          body_translations: resolvedCard.body_translations || null,
+          checklist_translations: resolvedCard.checklist_translations || null,
+        },
+        attachments: toAttachmentPayload(freshAttachments),
+      });
     } catch (err: any) {
-      console.error('Storage delete handler error:', err);
-      return res.status(500).json({ error: err.message || 'Internal server error deleting file' });
-    }
-  });
+      console.error('API /api/translate-card error:', err);
+      const isRateLimit =
+        err instanceof GeminiRateLimitError ||
+        err?.status === 429 ||
+        err?.message?.includes('429') ||
+        /RESOURCE_EXHAUSTED/i.test(err?.message || '');
 
-  // API Endpoint: /api/storage/delete-card-folder
-  app.post('/api/storage/delete-card-folder', async (req, res) => {
-    try {
-      const { cardId } = req.body || {};
-      if (!cardId) {
-        return res.status(400).json({ error: 'cardId is required' });
+      if (isRateLimit) {
+        return res.status(429).json({ error: st(reqLang, 'error.rate_limit_exceeded') });
       }
-
-      const supabase = getSupabaseAdmin();
-      const folderPath = `cards/${cardId}/attachments`;
-      const { data: list, error: listError } = await supabase.storage
-        .from('attachments')
-        .list(folderPath, { limit: 100 });
-
-      if (listError) {
-        console.warn('Storage folder list warning:', listError);
-      } else if (list && list.length > 0) {
-        const paths = list.map((item) => `${folderPath}/${item.name}`);
-        await supabase.storage.from('attachments').remove(paths);
-      }
-
-      return res.json({ success: true });
-    } catch (err: any) {
-      console.error('Delete card folder error:', err);
-      return res.status(500).json({ error: err.message || 'Error deleting card files' });
+      return res.status(500).json({ error: st(reqLang, 'error.translate_failed') });
     }
   });
 

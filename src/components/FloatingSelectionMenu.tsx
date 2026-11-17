@@ -17,17 +17,27 @@ import {
   X,
   Layers,
   LogOut,
+  ArrowUpFromLine,
+  Languages,
 } from 'lucide-react';
 import { Card, Label, Profile, TaskStatus } from '../types';
 import { LabelPicker } from './LabelPicker';
 import { DateTimePickerPopover } from './DateTimePickerPopover';
 import { getSupabase } from '../lib/supabase';
 import { buildArrangeUnits } from '../utils/arrangeUnits';
+import { useCameraTransform } from '../utils/cameraStore';
+import { inspectCardTranslationState } from '../utils/cardTranslationPieces';
+import type { TextLang } from '../utils/textLang';
+import {
+  cancelBatchTranslation,
+  startBatchTranslation,
+  useBatchTranslationJob,
+  useRunningTranslationCardIds,
+} from '../utils/translationJobs';
 
 interface FloatingSelectionMenuProps {
   selectedCards: Card[];
   allCards?: Card[];
-  transform: { x: number; y: number; scale: number };
   labels: Label[];
   profiles?: Profile[];
   userId?: string | null;
@@ -44,6 +54,8 @@ interface FloatingSelectionMenuProps {
   onAlignTop: () => void;
   onAlignToGrid: () => void;
   onDuplicate: () => void;
+  onMoveUp?: () => void;
+  canMoveUp?: boolean;
   onDeleteSelected: () => void;
   onUpdateStatus?: (status: TaskStatus) => void;
   onUpdateAssignee?: (assigneeId: string | null) => void;
@@ -58,7 +70,6 @@ interface FloatingSelectionMenuProps {
 export const FloatingSelectionMenu: React.FC<FloatingSelectionMenuProps> = ({
   selectedCards,
   allCards = [],
-  transform,
   labels,
   profiles = [],
   userId,
@@ -75,12 +86,19 @@ export const FloatingSelectionMenu: React.FC<FloatingSelectionMenuProps> = ({
   onAlignTop,
   onAlignToGrid,
   onDuplicate,
+  onMoveUp,
+  canMoveUp,
   onDeleteSelected,
   onUpdateStatus,
   onUpdateAssignee,
   onUpdateDates,
 }) => {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const uiLang: TextLang = i18n.language === 'ru' ? 'ru' : 'en';
+  const transform = useCameraTransform();
+  const runningTranslationIds = useRunningTranslationCardIds();
+  const selectionBatchId = `selection:${selectedCards.map((c) => c.id).sort().join(',')}`;
+  const selectionBatchJob = useBatchTranslationJob(selectionBatchId);
   const [isLabelPickerOpen, setIsLabelPickerOpen] = useState(false);
   const [isStatusMenuOpen, setIsStatusMenuOpen] = useState(false);
   const [isAssigneeMenuOpen, setIsAssigneeMenuOpen] = useState(false);
@@ -173,15 +191,21 @@ export const FloatingSelectionMenu: React.FC<FloatingSelectionMenuProps> = ({
 
   const centerX = (minX + maxX) / 2;
 
-  // Calculate screen position to determine whether to show above or below
+  // Calculate screen position to determine whether to show above or below.
+  // For a single sticker, always place above its header.
   const screenTopY = minY * transform.scale + transform.y;
-  // If top of selection is closer than 75px to screen top, place below to avoid clipping/header overlap
-  const placeBelow = screenTopY < 75;
+  const placeBelow = isSingleSticker ? false : screenTopY < 75;
   const posY = placeBelow ? maxY + 12 : minY - 12;
 
   const hasTasks = normalCards.some((c) => c.type === 'task');
+  const hasRunningTranslation = selectedCards.some((c) =>
+    runningTranslationIds.has(((c as { source_card_id?: string | null }).source_card_id) || c.id)
+  );
+  const untranslatedSelectedIds = selectedCards
+    .filter((c) => inspectCardTranslationState(c, uiLang).remaining > 0)
+    .map((c) => c.id);
 
-  // Single selected shared pin case: ONLY "Leave room" button
+  // Single selected shared pin case: ONLY "Leave room" icon button
   if (isSingleSharedPin) {
     return (
       <div
@@ -203,17 +227,16 @@ export const FloatingSelectionMenu: React.FC<FloatingSelectionMenuProps> = ({
             id="btn-leave-shared-room"
             title={t('share.leaveRoom')}
             onClick={onLeaveRoom}
-            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-rose-600 hover:bg-rose-50 transition-colors text-xs font-medium cursor-pointer"
+            className="p-1.5 rounded-lg text-rose-600 hover:bg-rose-50 transition-colors cursor-pointer"
           >
-            <LogOut className="w-3.5 h-3.5" />
-            <span>{t('share.leaveRoom')}</span>
+            <LogOut className="w-4 h-4" />
           </button>
         </div>
       </div>
     );
   }
 
-  // Single selected sticker case
+  // Single selected sticker case (positioned above header, icon-only: Duplicate, Move up, Delete sticker)
   if (isSingleSticker) {
     return (
       <div
@@ -225,31 +248,53 @@ export const FloatingSelectionMenu: React.FC<FloatingSelectionMenuProps> = ({
           position: 'absolute',
           left: `${centerX}px`,
           top: `${posY}px`,
-          transform: placeBelow ? 'translate(-50%, 0)' : 'translate(-50%, -100%)',
+          transform: 'translate(-50%, -100%)',
         }}
         className="z-40 select-none animate-in fade-in zoom-in-95 duration-150"
       >
-        <div className="relative bg-white/95 backdrop-blur-md border border-neutral-200/90 shadow-[0_4px_20px_rgba(0,0,0,0.12)] rounded-xl px-2 py-1.5 flex items-center gap-1.5">
-          <span className="px-1.5 py-0.5 text-xs font-semibold text-neutral-600 bg-neutral-100 rounded-md select-none truncate max-w-[120px]">
-            {selectedCards[0].title || t('sticker.defaultTitle')}
-          </span>
+        <div className="relative bg-white/95 backdrop-blur-md border border-neutral-200/90 shadow-[0_4px_20px_rgba(0,0,0,0.12)] rounded-xl px-2 py-1.5 flex items-center gap-1">
+          <button
+            type="button"
+            title={t('selectionMenu.duplicate')}
+            onClick={onDuplicate}
+            className="p-1.5 rounded-lg text-neutral-600 hover:text-neutral-900 hover:bg-neutral-100 transition-colors cursor-pointer"
+          >
+            <Copy className="w-4 h-4" />
+          </button>
+          {canMoveUp && onMoveUp && (
+            <button
+              type="button"
+              id="btn-move-up-selected-sticker"
+              title={t('selectionMenu.moveUp')}
+              onClick={onMoveUp}
+              className="p-1.5 rounded-lg text-neutral-600 hover:text-neutral-900 hover:bg-neutral-100 transition-colors cursor-pointer"
+            >
+              <ArrowUpFromLine className="w-4 h-4" />
+            </button>
+          )}
           <button
             type="button"
             id="btn-delete-selected-sticker"
+            disabled={hasRunningTranslation}
             title={t('selectionMenu.deleteStickerTooltip')}
-            onClick={onDeleteSelected}
-            className="flex items-center gap-1 px-2 py-1 rounded-lg text-rose-600 hover:bg-rose-50 transition-colors text-xs font-medium cursor-pointer"
+            onClick={() => {
+              if (!hasRunningTranslation) onDeleteSelected();
+            }}
+            className={`p-1.5 rounded-lg transition-colors ${
+              hasRunningTranslation
+                ? 'text-neutral-300 opacity-40 cursor-not-allowed'
+                : 'text-neutral-600 hover:text-rose-600 hover:bg-rose-50 cursor-pointer'
+            }`}
           >
-            <Trash2 className="w-3.5 h-3.5" />
-            <span>{t('selectionMenu.deleteSticker')}</span>
+            <Trash2 className="w-4 h-4 text-rose-600" />
           </button>
         </div>
       </div>
     );
   }
 
-  // Single normal card case: ONLY two actions - "Duplicate" and "Delete"
-  if (normalCards.length === 1) {
+  // Single normal card case: Duplicate, Move up (when available), Delete
+  if (selectedCards.length === 1 && normalCards.length === 1) {
     return (
       <div
         ref={containerRef}
@@ -275,12 +320,32 @@ export const FloatingSelectionMenu: React.FC<FloatingSelectionMenuProps> = ({
             <Copy className="w-4 h-4" />
           </button>
 
-          {/* Action 2: Delete */}
+          {/* Action 2: Move up */}
+          {canMoveUp && onMoveUp && (
+            <button
+              type="button"
+              id="btn-move-up-selected"
+              title={t('selectionMenu.moveUp')}
+              onClick={onMoveUp}
+              className="p-1.5 rounded-lg text-neutral-600 hover:text-neutral-900 hover:bg-neutral-100 transition-colors cursor-pointer"
+            >
+              <ArrowUpFromLine className="w-4 h-4" />
+            </button>
+          )}
+
+          {/* Action 3: Delete */}
           <button
             type="button"
+            disabled={hasRunningTranslation}
             title={t('selectionMenu.delete')}
-            onClick={onDeleteSelected}
-            className="p-1.5 rounded-lg text-neutral-600 hover:text-rose-600 hover:bg-rose-50 transition-colors cursor-pointer"
+            onClick={() => {
+              if (!hasRunningTranslation) onDeleteSelected();
+            }}
+            className={`p-1.5 rounded-lg transition-colors ${
+              hasRunningTranslation
+                ? 'text-neutral-300 opacity-40 cursor-not-allowed'
+                : 'text-neutral-600 hover:text-rose-600 hover:bg-rose-50 cursor-pointer'
+            }`}
           >
             <Trash2 className="w-4 h-4 text-rose-600" />
           </button>
@@ -423,24 +488,77 @@ export const FloatingSelectionMenu: React.FC<FloatingSelectionMenuProps> = ({
             </>
           )}
 
-          {/* Duplicate button (normal cards >= 1) */}
-          {normalCards.length >= 1 && (
+          {/* Duplicate button (cards and/or stickers) */}
+          <button
+            type="button"
+            title={t('selectionMenu.duplicate')}
+            onClick={onDuplicate}
+            className="p-1.5 rounded-lg text-neutral-600 hover:text-neutral-900 hover:bg-neutral-100 transition-colors cursor-pointer"
+          >
+            <Copy className="w-4 h-4" />
+          </button>
+
+          {/* Translate button (shown when at least one selected item has untranslated text) */}
+          {(untranslatedSelectedIds.length > 0 || selectionBatchJob.running) && (
             <button
               type="button"
-              title={t('selectionMenu.duplicate')}
-              onClick={onDuplicate}
+              id="btn-translate-selected"
+              title={
+                selectionBatchJob.running && selectionBatchJob.totalCards > 0
+                  ? t('translate.cancelProgress', {
+                      done: selectionBatchJob.doneCards,
+                      total: selectionBatchJob.totalCards,
+                    })
+                  : t('selectionMenu.translateSelected', 'Translate selected')
+              }
+              onClick={() => {
+                if (selectionBatchJob.running) {
+                  cancelBatchTranslation(selectionBatchId);
+                } else {
+                  void startBatchTranslation(
+                    selectionBatchId,
+                    untranslatedSelectedIds,
+                    uiLang,
+                    userId
+                  );
+                }
+              }}
+              className={`p-1.5 rounded-lg transition-colors cursor-pointer ${
+                selectionBatchJob.running
+                  ? 'text-blue-600 bg-blue-50 hover:bg-blue-100'
+                  : 'text-neutral-600 hover:text-blue-600 hover:bg-blue-50'
+              }`}
+            >
+              <Languages className={`w-4 h-4 ${selectionBatchJob.running ? 'animate-pulse' : ''}`} />
+            </button>
+          )}
+
+          {/* Move up button */}
+          {canMoveUp && onMoveUp && (
+            <button
+              type="button"
+              id="btn-move-up-selected"
+              title={t('selectionMenu.moveUp')}
+              onClick={onMoveUp}
               className="p-1.5 rounded-lg text-neutral-600 hover:text-neutral-900 hover:bg-neutral-100 transition-colors cursor-pointer"
             >
-              <Copy className="w-4 h-4" />
+              <ArrowUpFromLine className="w-4 h-4" />
             </button>
           )}
 
           {/* Delete button */}
           <button
             type="button"
+            disabled={hasRunningTranslation}
             title={t('selectionMenu.delete')}
-            onClick={onDeleteSelected}
-            className="p-1.5 rounded-lg text-neutral-600 hover:text-rose-600 hover:bg-rose-50 transition-colors cursor-pointer"
+            onClick={() => {
+              if (!hasRunningTranslation) onDeleteSelected();
+            }}
+            className={`p-1.5 rounded-lg transition-colors ${
+              hasRunningTranslation
+                ? 'text-neutral-300 opacity-40 cursor-not-allowed'
+                : 'text-neutral-600 hover:text-rose-600 hover:bg-rose-50 cursor-pointer'
+            }`}
           >
             <Trash2 className="w-4 h-4 text-rose-600" />
           </button>

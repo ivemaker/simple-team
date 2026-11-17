@@ -1,5 +1,78 @@
 import { CardAttachment } from '../types';
 import i18n from '../i18n';
+import { getSupabase, isSupabaseConfigured } from './supabase';
+import { emitGlobalToast } from '../utils/translate';
+
+export class StorageRequestError extends Error {
+  status: number;
+  isUserFacing = true;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'StorageRequestError';
+    this.status = status;
+  }
+}
+
+async function getAuthHeaders(): Promise<Record<string, string>> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  try {
+    const supabase = getSupabase();
+    if (supabase) {
+      const {
+        data: { session },
+      } = await supabase.auth.getSession();
+      if (session?.access_token) {
+        headers['Authorization'] = `Bearer ${session.access_token}`;
+      }
+    }
+  } catch {}
+  return headers;
+}
+
+function getStorageErrorMessage(status: number, serverError?: string, fallbackMsg?: string): string {
+  if (status === 401) {
+    return i18n.t(
+      'errors.unauthorizedFileAction',
+      'Authorization required. Please reload and sign in again.'
+    );
+  }
+  if (status === 403) {
+    return i18n.t(
+      'errors.forbiddenFileAction',
+      'You do not have permission to upload or edit files here.'
+    );
+  }
+  if (status === 413) {
+    return i18n.t('errors.fileTooLarge50Mb', 'File exceeds the 50 MB size limit.');
+  }
+  return serverError || fallbackMsg || i18n.t('errors.uploadFailed', 'Failed to upload file');
+}
+
+async function throwStorageHttpError(response: Response, fallbackMsg?: string): Promise<never> {
+  let serverError: string | undefined;
+  try {
+    const errData = await response.json();
+    if (errData?.error && typeof errData.error === 'string') {
+      serverError = errData.error;
+    }
+  } catch {}
+
+  const message = getStorageErrorMessage(response.status, serverError, fallbackMsg);
+  if (response.status === 401 || response.status === 403 || response.status === 413) {
+    emitGlobalToast(message);
+  }
+  throw new StorageRequestError(message, response.status);
+}
+
+function readAsDataUrl(fileOrBlob: File | Blob): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result as string);
+    reader.onerror = (err) => reject(err);
+    reader.readAsDataURL(fileOrBlob);
+  });
+}
 
 export interface UploadAttachmentResult extends CardAttachment {
   createdNewCard?: boolean;
@@ -35,79 +108,64 @@ export async function uploadCardAttachment(
   }
 
   let finalDescription = description || null;
-  if (!finalDescription && fileOrBlob instanceof File && (contentType.startsWith('text/') || fileOrBlob.name.endsWith('.txt') || fileOrBlob.name.endsWith('.md'))) {
+  if (
+    !finalDescription &&
+    fileOrBlob instanceof File &&
+    (contentType.startsWith('text/') || fileOrBlob.name.endsWith('.txt') || fileOrBlob.name.endsWith('.md'))
+  ) {
     try {
       const text = await fileOrBlob.text();
       finalDescription = text.trim().slice(0, 300) || null;
     } catch {}
   }
 
-  // Convert File/Blob to base64
-  const base64 = await new Promise<string>((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      resolve(reader.result as string);
+  const base64 = await readAsDataUrl(fileOrBlob);
+
+  // Offline demo mode only (when Supabase is not configured)
+  if (!isSupabaseConfigured()) {
+    return {
+      id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      name,
+      url: base64,
+      type: contentType,
+      description: finalDescription,
+      size: fileOrBlob.size,
+      createdAt: new Date().toISOString(),
     };
-    reader.onerror = (err) => reject(err);
-    reader.readAsDataURL(fileOrBlob);
-  });
-
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  try {
-    const { getSupabase } = await import('./supabase');
-    const supabase = getSupabase();
-    if (supabase) {
-      const { data: { session } } = await supabase.auth.getSession();
-      if (session?.access_token) {
-        headers['Authorization'] = `Bearer ${session.access_token}`;
-      }
-    }
-  } catch {}
-
-  try {
-    const response = await fetch('/api/storage/upload', {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        cardId,
-        fileName: name,
-        fileBase64: base64,
-        contentType,
-        description: finalDescription,
-      }),
-    });
-
-    if (response.ok) {
-      const data = await response.json();
-      return {
-        id: data.id || `att_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-        card_id: data.cardId || cardId,
-        name: data.name || name,
-        url: data.url,
-        storagePath: data.storagePath,
-        type: contentType,
-        size: data.size || fileOrBlob.size,
-        description: data.description || finalDescription,
-        is_processing: data.is_processing !== undefined ? Boolean(data.is_processing) : true,
-        createdAt: data.createdAt || new Date().toISOString(),
-        createdNewCard: Boolean(data.createdNewCard),
-        actualCardId: data.cardId,
-        roomId: data.roomId,
-      };
-    }
-  } catch (err) {
-    console.warn('Backend storage upload error, falling back to local data URL:', err);
   }
 
-  // Fallback for offline demo mode or server failure: store inline data URL
+  const headers = await getAuthHeaders();
+  const response = await fetch('/api/storage/upload', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      cardId,
+      fileName: name,
+      fileBase64: base64,
+      contentType,
+      description: finalDescription,
+    }),
+  });
+
+  if (!response.ok) {
+    await throwStorageHttpError(response, i18n.t('errors.uploadFailed', 'Failed to upload file'));
+  }
+
+  const data = await response.json();
   return {
-    id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-    name,
-    url: base64,
+    id: data.id || `att_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    card_id: data.cardId || cardId,
+    name: data.name || name,
+    url: data.url,
+    storagePath: data.storagePath,
     type: contentType,
-    description: finalDescription,
-    size: fileOrBlob.size,
-    createdAt: new Date().toISOString(),
+    size: data.size || fileOrBlob.size,
+    description: data.description || finalDescription,
+    is_processing: data.is_processing !== undefined ? Boolean(data.is_processing) : true,
+    createdAt: data.createdAt || new Date().toISOString(),
+    createdNewCard: Boolean(data.createdNewCard),
+    actualCardId: data.cardId,
+    roomId: data.roomId,
   };
 }
 
@@ -145,69 +203,10 @@ export async function replaceCardCover(
     contentType = fileOrBlob instanceof File ? 'application/octet-stream' : 'image/png';
   }
 
-  // Convert File/Blob to base64
-  const base64 = await new Promise<string>((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      resolve(reader.result as string);
-    };
-    reader.onerror = (err) => reject(err);
-    reader.readAsDataURL(fileOrBlob);
-  });
+  const base64 = await readAsDataUrl(fileOrBlob);
 
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  try {
-    const { getSupabase } = await import('./supabase');
-    const supabase = getSupabase();
-    if (supabase) {
-      const { data: { session } } = await supabase.auth.getSession();
-      if (session?.access_token) {
-        headers['Authorization'] = `Bearer ${session.access_token}`;
-      }
-    }
-  } catch {}
-
-  try {
-    const response = await fetch('/api/storage/upload', {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        cardId,
-        fileName: name,
-        fileBase64: base64,
-        contentType,
-        replaceCover: true,
-      }),
-    });
-
-    if (response.ok) {
-      const data = await response.json();
-      return {
-        id: data.new_attachment_id || data.id || `att_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-        new_attachment_id: data.new_attachment_id || data.id,
-        inner_card_id: data.inner_card_id || data.innerCardId || null,
-        innerCardId: data.inner_card_id || data.innerCardId || null,
-        moved_old: Boolean(data.moved_old),
-        card_id: cardId,
-        name: data.name || name,
-        url: data.url,
-        storagePath: data.storagePath,
-        type: contentType,
-        size: data.size || fileOrBlob.size,
-        is_processing: true,
-        createdAt: data.createdAt || new Date().toISOString(),
-      };
-    } else {
-      let errMsg = i18n.t('errors.replaceCoverFailed', 'Failed to replace cover');
-      try {
-        const errData = await response.json();
-        if (errData?.error) errMsg = errData.error;
-      } catch {}
-      throw new Error(errMsg);
-    }
-  } catch (err: any) {
-    console.warn('Backend replaceCardCover error, falling back:', err);
-    // Fallback for offline demo mode or server failure: store inline data URL
+  // Offline demo mode only (when Supabase is not configured)
+  if (!isSupabaseConfigured()) {
     return {
       id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
       name,
@@ -217,6 +216,43 @@ export async function replaceCardCover(
       createdAt: new Date().toISOString(),
     };
   }
+
+  const headers = await getAuthHeaders();
+  const response = await fetch('/api/storage/upload', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      cardId,
+      fileName: name,
+      fileBase64: base64,
+      contentType,
+      replaceCover: true,
+    }),
+  });
+
+  if (!response.ok) {
+    await throwStorageHttpError(
+      response,
+      i18n.t('errors.replaceCoverFailed', 'Failed to replace cover')
+    );
+  }
+
+  const data = await response.json();
+  return {
+    id: data.new_attachment_id || data.id || `att_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    new_attachment_id: data.new_attachment_id || data.id,
+    inner_card_id: data.inner_card_id || data.innerCardId || null,
+    innerCardId: data.inner_card_id || data.innerCardId || null,
+    moved_old: Boolean(data.moved_old),
+    card_id: cardId,
+    name: data.name || name,
+    url: data.url,
+    storagePath: data.storagePath,
+    type: contentType,
+    size: data.size || fileOrBlob.size,
+    is_processing: true,
+    createdAt: data.createdAt || new Date().toISOString(),
+  };
 }
 
 /**
@@ -240,61 +276,43 @@ export async function recropCardCover(
     contentType = 'image/png';
   }
 
-  const base64 = await new Promise<string>((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(reader.result as string);
-    reader.onerror = (err) => reject(err);
-    reader.readAsDataURL(fileOrBlob);
-  });
+  const base64 = await readAsDataUrl(fileOrBlob);
 
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  try {
-    const { getSupabase } = await import('./supabase');
-    const supabase = getSupabase();
-    if (supabase) {
-      const { data: { session } } = await supabase.auth.getSession();
-      if (session?.access_token) {
-        headers['Authorization'] = `Bearer ${session.access_token}`;
-      }
-    }
-  } catch {}
-
-  try {
-    const response = await fetch('/api/storage/upload', {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        cardId,
-        targetAttachmentId,
-        fileName: name,
-        fileBase64: base64,
-        contentType,
-        recropCover: true,
-      }),
-    });
-
-    if (response.ok) {
-      const data = await response.json();
-      return {
-        attachment_id: data.attachment_id || targetAttachmentId,
-        url: data.url,
-        storagePath: data.storagePath,
-      };
-    } else {
-      let errMsg = i18n.t('errors.cropCoverFailed', 'Failed to crop cover');
-      try {
-        const errData = await response.json();
-        if (errData?.error) errMsg = errData.error;
-      } catch {}
-      throw new Error(errMsg);
-    }
-  } catch (err: any) {
-    console.warn('Backend recropCardCover error, falling back:', err);
+  // Offline demo mode only (when Supabase is not configured)
+  if (!isSupabaseConfigured()) {
     return {
       attachment_id: targetAttachmentId,
       url: base64,
     };
   }
+
+  const headers = await getAuthHeaders();
+  const response = await fetch('/api/storage/upload', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      cardId,
+      targetAttachmentId,
+      fileName: name,
+      fileBase64: base64,
+      contentType,
+      recropCover: true,
+    }),
+  });
+
+  if (!response.ok) {
+    await throwStorageHttpError(
+      response,
+      i18n.t('errors.cropCoverFailed', 'Failed to crop cover')
+    );
+  }
+
+  const data = await response.json();
+  return {
+    attachment_id: data.attachment_id || targetAttachmentId,
+    url: data.url,
+    storagePath: data.storagePath,
+  };
 }
 
 export interface ChatAttachmentResult {
@@ -308,6 +326,7 @@ export interface ChatAttachmentResult {
 export interface ChatAttachmentUploadOptions {
   durationSec?: number;
   cardTitles?: string[];
+  roomId?: string;
 }
 
 /**
@@ -334,37 +353,23 @@ export async function uploadChatAttachment(
     else if (lowerName.endsWith('.jpg') || lowerName.endsWith('.jpeg')) contentType = 'image/jpeg';
   }
   if (!contentType) {
-    contentType = fileOrBlob instanceof File ? 'application/octet-stream' : 'application/octet-stream';
+    contentType = 'application/octet-stream';
   }
 
-  // Convert File/Blob to base64
-  const base64 = await new Promise<string>((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      resolve(reader.result as string);
-    };
-    reader.onerror = (err) => reject(err);
-    reader.readAsDataURL(fileOrBlob);
-  });
-
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  try {
-    const { getSupabase } = await import('./supabase');
-    const supabase = getSupabase();
-    if (supabase) {
-      const { data: { session } } = await supabase.auth.getSession();
-      if (session?.access_token) {
-        headers['Authorization'] = `Bearer ${session.access_token}`;
-      }
-    }
-  } catch {}
+  const base64 = await readAsDataUrl(fileOrBlob);
+  const headers = await getAuthHeaders();
 
   const response = await fetch('/api/storage/upload', {
     method: 'POST',
     headers,
     body: JSON.stringify({
       forChat: true,
-      forVoice: Boolean(options?.durationSec !== undefined || name.includes('voice_message') || contentType.startsWith('audio/')),
+      forVoice: Boolean(
+        options?.durationSec !== undefined ||
+          name.includes('voice_message') ||
+          contentType.startsWith('audio/')
+      ),
+      roomId: options?.roomId,
       fileName: name,
       fileBase64: base64,
       contentType,
@@ -374,12 +379,7 @@ export async function uploadChatAttachment(
   });
 
   if (!response.ok) {
-    let errMsg = i18n.t('errors.uploadFailed', 'Failed to upload file');
-    try {
-      const errData = await response.json();
-      if (errData?.error) errMsg = errData.error;
-    } catch {}
-    throw new Error(errMsg);
+    await throwStorageHttpError(response, i18n.t('errors.uploadFailed', 'Failed to upload file'));
   }
 
   const data = await response.json();
@@ -390,40 +390,6 @@ export async function uploadChatAttachment(
     storagePath: data.storagePath || '',
     name,
   };
-}
-
-/**
- * Remove an attachment from Supabase Storage
- */
-export async function deleteCardAttachment(attachment: CardAttachment): Promise<void> {
-  if (!attachment || !attachment.storagePath) return;
-
-  try {
-    await fetch('/api/storage/delete', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ storagePath: attachment.storagePath }),
-    });
-  } catch (err) {
-    console.error('Error deleting attachment from storage:', err);
-  }
-}
-
-/**
- * Delete all attachments associated with a card folder in Supabase Storage
- */
-export async function deleteCardAttachmentsFolder(cardId: string): Promise<void> {
-  if (!cardId) return;
-
-  try {
-    await fetch('/api/storage/delete-card-folder', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ cardId }),
-    });
-  } catch (err) {
-    console.error('Error deleting card folder from storage:', err);
-  }
 }
 
 export interface RawMediaUploadResult {
@@ -441,7 +407,8 @@ export interface RawMediaUploadResult {
  */
 export async function uploadRawMedia(
   file: File,
-  onProgress?: (percent: number) => void
+  onProgress?: (percent: number) => void,
+  roomId?: string
 ): Promise<RawMediaUploadResult> {
   const name = file.name;
   let contentType = file.type ? file.type.split(';')[0].trim().toLowerCase() : '';
@@ -460,32 +427,12 @@ export async function uploadRawMedia(
   }
 
   onProgress?.(15);
-
-  // Convert File to base64
-  const base64 = await new Promise<string>((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(reader.result as string);
-    reader.onerror = (err) => reject(err);
-    reader.readAsDataURL(file);
-  });
-
+  const base64 = await readAsDataUrl(file);
   onProgress?.(45);
 
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  try {
-    const { getSupabase } = await import('./supabase');
-    const supabase = getSupabase();
-    if (supabase) {
-      const { data: { session } } = await supabase.auth.getSession();
-      if (session?.access_token) {
-        headers['Authorization'] = `Bearer ${session.access_token}`;
-      }
-    }
-  } catch {}
-
+  const headers = await getAuthHeaders();
   onProgress?.(60);
 
-  // Client does NOT pre-set text description; server generates Gemini summary with fallback
   const fileDescription: string | null = null;
 
   const response = await fetch('/api/storage/upload', {
@@ -493,6 +440,7 @@ export async function uploadRawMedia(
     headers,
     body: JSON.stringify({
       uploadOnly: true,
+      roomId,
       fileName: name,
       fileBase64: base64,
       contentType,
@@ -501,12 +449,10 @@ export async function uploadRawMedia(
   });
 
   if (!response.ok) {
-    let errMsg = `${i18n.t('errors.uploadFailed', 'Failed to upload file')}: ${name}`;
-    try {
-      const errData = await response.json();
-      if (errData?.error) errMsg = errData.error;
-    } catch {}
-    throw new Error(errMsg);
+    await throwStorageHttpError(
+      response,
+      `${i18n.t('errors.uploadFailed', 'Failed to upload file')}: ${name}`
+    );
   }
 
   onProgress?.(90);
@@ -527,24 +473,14 @@ export async function uploadRawMedia(
  */
 export async function triggerAttachmentProcess(
   attachmentId: string,
-  options?: { fileBase64?: string; contentType?: string; roomId?: string; userId?: string }
+  options?: { fileBase64?: string; contentType?: string; roomId?: string }
 ): Promise<void> {
   if (!attachmentId) return;
 
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  try {
-    const { getSupabase } = await import('./supabase');
-    const supabase = getSupabase();
-    if (supabase) {
-      const { data: { session } } = await supabase.auth.getSession();
-      if (session?.access_token) {
-        headers['Authorization'] = `Bearer ${session.access_token}`;
-      }
-    }
-  } catch {}
+  const headers = await getAuthHeaders();
 
   try {
-    await fetch('/api/attachments/process', {
+    const response = await fetch('/api/attachments/process', {
       method: 'POST',
       headers,
       body: JSON.stringify({
@@ -552,11 +488,13 @@ export async function triggerAttachmentProcess(
         fileBase64: options?.fileBase64,
         contentType: options?.contentType,
         roomId: options?.roomId,
-        userId: options?.userId,
       }),
     });
+
+    if (!response.ok && (response.status === 401 || response.status === 403 || response.status === 413)) {
+      emitGlobalToast(getStorageErrorMessage(response.status));
+    }
   } catch (err) {
     console.warn(`triggerAttachmentProcess error for ${attachmentId}:`, err);
   }
 }
-

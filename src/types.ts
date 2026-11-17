@@ -134,11 +134,21 @@ export interface AppKnowledge {
   updated_at?: string;
 }
 
+export interface HashedTranslation {
+  h: string;
+  t: string;
+}
+
+export type HashedTranslationsMap = Partial<Record<'en' | 'ru', HashedTranslation>>;
+
+export type ChecklistTranslationsMap = Partial<Record<'en' | 'ru', Record<string, HashedTranslation>>>;
+
 export interface Card {
   id: string;
   room_id: string;
   child_room_id?: string | null;
   title: string;
+  title_translations?: HashedTranslationsMap | null;
   body: string;
   body_translations?: Record<string, string> | null;
   pos_x: number;
@@ -155,6 +165,7 @@ export interface Card {
   has_due_time?: boolean;
   effective_due?: string | null;
   checklist?: ChecklistGroup[] | ChecklistItem[] | SerializedChecklistGroup[] | null;
+  checklist_translations?: ChecklistTranslationsMap | null;
   checklist_parent_id?: string | null;
   label_id?: string | null;
   labels?: { name: string; color?: string } | null;

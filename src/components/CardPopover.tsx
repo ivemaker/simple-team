@@ -1,5 +1,6 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { getCameraSnapshot, subscribeCamera } from '../utils/cameraStore';
 
 export interface CardPopoverProps {
   isOpen: boolean;
@@ -97,6 +98,8 @@ export const CardPopover: React.FC<CardPopoverProps> = ({
 
     setCoords({ left: Math.round(left), top: Math.round(top) });
   };
+  const updatePositionRef = useRef(updatePosition);
+  updatePositionRef.current = updatePosition;
 
   useLayoutEffect(() => {
     if (!isOpen) {
@@ -158,7 +161,26 @@ export const CardPopover: React.FC<CardPopoverProps> = ({
     window.addEventListener('card-drag-start', handleCardDragOrRoom as EventListener);
     window.addEventListener('room-changed', handleCardDragOrRoom as EventListener);
 
+    let prevCamera = getCameraSnapshot();
+    const unsubCamera = subscribeCamera(() => {
+      const nextCamera = getCameraSnapshot();
+      if (
+        nextCamera.x === prevCamera.x &&
+        nextCamera.y === prevCamera.y &&
+        nextCamera.scale === prevCamera.scale
+      ) {
+        return;
+      }
+      prevCamera = nextCamera;
+      if (closeOnPanZoom) {
+        onClose();
+      } else {
+        updatePositionRef.current();
+      }
+    });
+
     return () => {
+      unsubCamera();
       window.removeEventListener('pointerdown', handlePointerDownOutside, true);
       window.removeEventListener('keydown', handleKeyDown, true);
       window.removeEventListener('wheel', handlePanZoom, true);

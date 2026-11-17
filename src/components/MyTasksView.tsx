@@ -2,6 +2,7 @@ import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Card, Room, TaskStatus, ChecklistGroup } from '../types';
 import { getSupabase } from '../lib/supabase';
+import { CARD_COLUMNS } from '../lib/cardColumns';
 import { resolveRoomBreadcrumbs } from '../utils/roomHierarchy';
 import { TaskStatusPill } from './TaskStatusPill';
 import { ArrowLeft, CheckSquare, Calendar, FolderTree, AlertCircle, CheckCircle2, ListTodo } from 'lucide-react';
@@ -145,7 +146,7 @@ export const MyTasksView: React.FC<MyTasksViewProps> = ({
               // Fallback to cards table if RPC fails
               const { data: fallbackCards } = await supabase
                 .from('cards')
-                .select('*')
+                .select(CARD_COLUMNS)
                 .eq('type', 'task')
                 .eq('assignee_id', userId)
                 .is('deleted_at', null);
@@ -321,7 +322,7 @@ export const MyTasksView: React.FC<MyTasksViewProps> = ({
       if (supabase) {
         const { data } = await supabase
           .from('cards')
-          .select('*')
+          .select(CARD_COLUMNS)
           .eq('id', task.card_id)
           .maybeSingle();
         targetCard = (data as Card) || null;

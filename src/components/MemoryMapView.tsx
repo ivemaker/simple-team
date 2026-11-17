@@ -5,6 +5,7 @@ import { translateDbError } from '../i18n/dbErrors';
 import { displayRootTitle } from '../utils/displayRootTitle';
 import { Card, MemoryChunk, AgentMessage, TaskStatus } from '../types';
 import { getSupabase } from '../lib/supabase';
+import { CARD_COLUMNS } from '../lib/cardColumns';
 import { formatMskDate } from '../lib/dateUtils';
 import { TranslatableText } from './TranslatableText';
 import {
@@ -175,7 +176,7 @@ export const MemoryMapView: React.FC<MemoryMapViewProps> = ({
         // Fallback to standard cards query
         const { data: rawCards } = await supabase
           .from('cards')
-          .select('*')
+          .select(CARD_COLUMNS)
           .eq('room_id', roomId)
           .is('deleted_at', null);
 

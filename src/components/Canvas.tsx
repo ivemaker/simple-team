@@ -4,6 +4,7 @@ import { LanguageSwitch } from "./LanguageSwitch";
 import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 import { Card, Room, BreadcrumbItem, CanvasTransform, Profile, SharedPinCard, CardAttachment, Label, TaskStatus, RoomPreview, RoomMemberInfo, ChecklistItem, ChecklistGroup, StickerLayout } from '../types';
 import { CardItem } from './CardItem';
+import { CardLite } from './CardLite';
 import { MediaPreviewModal } from './MediaPreviewModal';
 import { FloatingSelectionMenu } from './FloatingSelectionMenu';
 import { Breadcrumbs } from './Breadcrumbs';
@@ -16,6 +17,7 @@ import { resolveRoomBreadcrumbs } from '../utils/roomHierarchy';
 import { displayRootTitle } from '../utils/displayRootTitle';
 import { calculateHomeView } from '../utils/canvasMath';
 import { cameraController } from '../utils/cameraController';
+import { publishCameraSnapshot, useCameraTransform } from '../utils/cameraStore';
 import { computeArrangedPositions, ArrangeMode, CardPositionItem } from '../utils/arrangeCards';
 import {
   buildArrangeUnits,
@@ -33,9 +35,10 @@ import {
 } from '../utils/arrangeUnits';
 import { parseCardContent } from '../utils/cardMetadata';
 import { getSupabase } from '../lib/supabase';
+import { CARD_COLUMNS, CARD_COLUMNS_WITH_LABEL } from '../lib/cardColumns';
 import { getNextAvailableCardTitle } from '../lib/cardTitleService';
-import { deleteCardAttachmentsFolder, uploadRawMedia, triggerAttachmentProcess, uploadCardAttachment, RawMediaUploadResult } from '../lib/storageService';
-import { fetchRoomsPreview, fetchRoomsMembers } from '../lib/cardMediaService';
+import { uploadRawMedia, triggerAttachmentProcess, uploadCardAttachment, RawMediaUploadResult } from '../lib/storageService';
+import { fetchRoomsPreview, fetchRoomsMembers, fetchAttachmentsForCards, mapAttachmentRow } from '../lib/cardMediaService';
 import { fetchSingleRoomMembers } from '../lib/roomMembersService';
 import {
   moveChecklistItem,
@@ -48,6 +51,8 @@ import {
   cardsToChecklistItems,
   normalizeChecklist,
   visibleToRawPosition,
+  LONG_CHECKLIST_LIMIT,
+  setChecklistExpandedLocal,
 } from '../lib/checklistService';
 
 import * as htmlToImage from 'html-to-image';
@@ -56,6 +61,15 @@ import { StickerItem } from './StickerItem';
 import { ConfirmDialog } from './ConfirmDialog';
 import { Minus, Plus, RotateCcw, RotateCw, LogOut, CheckSquare, Bot, UserPlus, Users, BarChart3, Network, Shield, Camera, X, Loader2, ChevronDown, Layers, Upload, Check, AlertCircle, HelpCircle, Keyboard, MousePointer, Zap } from 'lucide-react';
 import { APP_VERSION } from '../version';
+import {
+  isCardTranslationRunning,
+  registerCardLookupHandler,
+  registerCardTranslationPatchHandler,
+  startBatchTranslation,
+} from '../utils/translationJobs';
+import type { TextLang } from '../utils/textLang';
+
+const CARD_UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 interface CanvasProps {
   userEmail?: string;
@@ -149,6 +163,11 @@ function getRoomMemoryCache(roomId: string): RoomMemoryCacheEntry | undefined {
   return entry;
 }
 
+const ZoomIndicator: React.FC = React.memo(() => {
+  const cam = useCameraTransform();
+  return <>{Math.round(cam.scale * 100)}%</>;
+});
+
 export const Canvas: React.FC<CanvasProps> = ({
   userEmail,
   userId,
@@ -159,7 +178,7 @@ export const Canvas: React.FC<CanvasProps> = ({
   initialFocusTarget,
   onClearInitialFocusTarget,
 }) => {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   // Current active room state
   const [currentRoomId, setCurrentRoomId] = useState<string | null>(null);
   const [userRootRoomId, setUserRootRoomId] = useState<string | null>(null);
@@ -178,36 +197,41 @@ export const Canvas: React.FC<CanvasProps> = ({
   const [isRoomLoading, setIsRoomLoading] = useState(false);
   const roomLoadSeqRef = useRef<number>(0);
 
-  // Zoom / Pan state
-  const [transform, setTransform] = useState<CanvasTransform>({ x: 0, y: 0, scale: 1 });
-  const scaleRef = useRef<number>(transform.scale);
-  scaleRef.current = transform.scale;
-  const pendingTransformRef = useRef<CanvasTransform | null>(null);
+  // Zoom / Pan state: live camera in transformRef + committedTransform for viewport culling
+  const [committedTransform, setCommittedTransform] = useState<CanvasTransform>({ x: 0, y: 0, scale: 1 });
+  const [isLiteZoomMode, setIsLiteZoomMode] = useState<boolean>(false);
+  const committedTransformRef = useRef<CanvasTransform>(committedTransform);
+  committedTransformRef.current = committedTransform;
+  const transformRef = useRef<CanvasTransform>({ x: 0, y: 0, scale: 1 });
+  const scaleRef = useRef<number>(1);
   const transformRafRef = useRef<number | null>(null);
+  const commitIdleTimerRef = useRef<number | null>(null);
 
-  const scheduleTransform = useCallback((updater: (prev: CanvasTransform) => CanvasTransform) => {
-    const current = pendingTransformRef.current || transformRef.current;
-    const next = updater(current);
-    pendingTransformRef.current = next;
-    transformRef.current = next;
-    scaleRef.current = next.scale;
-
-    if (transformRafRef.current === null) {
-      transformRafRef.current = requestAnimationFrame(() => {
-        transformRafRef.current = null;
-        if (pendingTransformRef.current) {
-          setTransform(pendingTransformRef.current);
-          pendingTransformRef.current = null;
-        }
-      });
-    }
-  }, []);
+  const [viewportSize, setViewportSize] = useState<{ w: number; h: number }>(() => ({
+    w: typeof window !== 'undefined' ? window.innerWidth : 1920,
+    h: typeof window !== 'undefined' ? window.innerHeight : 1080,
+  }));
 
   useEffect(() => {
+    let resizeRaf: number | null = null;
+    const handleResize = () => {
+      if (resizeRaf !== null) return;
+      resizeRaf = requestAnimationFrame(() => {
+        resizeRaf = null;
+        setViewportSize({ w: window.innerWidth, h: window.innerHeight });
+      });
+    };
+    window.addEventListener('resize', handleResize);
     return () => {
+      window.removeEventListener('resize', handleResize);
+      if (resizeRaf !== null) cancelAnimationFrame(resizeRaf);
       if (transformRafRef.current !== null) {
         cancelAnimationFrame(transformRafRef.current);
         transformRafRef.current = null;
+      }
+      if (commitIdleTimerRef.current !== null) {
+        clearTimeout(commitIdleTimerRef.current);
+        commitIdleTimerRef.current = null;
       }
     };
   }, []);
@@ -234,6 +258,10 @@ export const Canvas: React.FC<CanvasProps> = ({
     currentX: number;
     currentY: number;
   } | null>(null);
+  const [stickerCaptureHighlightIds, setStickerCaptureHighlightIds] = useState<Set<string>>(
+    () => new Set()
+  );
+  const stickerDrawHighlightRafRef = useRef<number | null>(null);
   const [highlightedStickerId, setHighlightedStickerId] = useState<string | null>(null);
   const [hoveredStickerId, setHoveredStickerId] = useState<string | null>(null);
   const hoveredStickerIdRef = useRef<string | null>(null);
@@ -242,6 +270,7 @@ export const Canvas: React.FC<CanvasProps> = ({
 
   // Measured card heights for client-side column sticker layout (throttled to <= 1 rAF per frame)
   const measuredHeightsRef = useRef<Map<string, number>>(new Map());
+  const measuredImageAspectsRef = useRef<Map<string, number>>(new Map());
   const [heightsVersion, setHeightsVersion] = useState(0);
   const heightsRafRef = useRef<number | null>(null);
 
@@ -251,8 +280,91 @@ export const Canvas: React.FC<CanvasProps> = ({
         cancelAnimationFrame(heightsRafRef.current);
         heightsRafRef.current = null;
       }
+      if (stickerDrawHighlightRafRef.current !== null) {
+        cancelAnimationFrame(stickerDrawHighlightRafRef.current);
+        stickerDrawHighlightRafRef.current = null;
+      }
     };
   }, []);
+
+  // Incrementally patch cards, sharedPins, and roomMemoryCache when a translation batch completes
+  useEffect(() => {
+    return registerCardTranslationPatchHandler((payload) => {
+      const { cardId, card: cardPatch, attachments: attPatch } = payload;
+
+      const patchCardRecord = <T extends Card>(c: T): T => {
+        const nextAttachments = c.attachments
+          ? c.attachments.map((att) =>
+              att.id && attPatch[att.id] !== undefined
+                ? { ...att, description_translations: attPatch[att.id] }
+                : att
+            )
+          : c.attachments;
+        const nextMedia =
+          c.media && c.media.id && attPatch[c.media.id] !== undefined
+            ? { ...c.media, description_translations: attPatch[c.media.id] }
+            : c.media;
+
+        return {
+          ...c,
+          title_translations: cardPatch.title_translations,
+          body_translations: cardPatch.body_translations,
+          checklist_translations: cardPatch.checklist_translations,
+          attachments: nextAttachments,
+          media: nextMedia,
+        };
+      };
+
+      setCards((prev) => {
+        let changed = false;
+        const next = prev.map((c) => {
+          if (c.id !== cardId) return c;
+          changed = true;
+          return patchCardRecord(c);
+        });
+        if (changed) {
+          cardsRef.current = next;
+        }
+        return changed ? next : prev;
+      });
+
+      setSharedPins((prev) => {
+        let changed = false;
+        const next = prev.map((pin) => {
+          if ((pin.source_card_id || pin.id) !== cardId) return pin;
+          changed = true;
+          return patchCardRecord(pin);
+        });
+        return changed ? next : prev;
+      });
+
+      roomMemoryCache.forEach((entry) => {
+        const idx = entry.cards.findIndex((c) => c.id === cardId);
+        if (idx !== -1) {
+          entry.cards[idx] = patchCardRecord(entry.cards[idx]);
+        }
+      });
+    });
+  }, []);
+
+  useEffect(() => {
+    return registerCardLookupHandler((cardId) => {
+      const localCard = effectiveCardsRef.current.find((c) => c.id === cardId);
+      if (localCard) return localCard;
+      const pin = sharedPinsRef.current.find((p) => (p.source_card_id || p.id) === cardId);
+      return pin;
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!stickerDrawBox) {
+      if (stickerDrawHighlightRafRef.current !== null) {
+        cancelAnimationFrame(stickerDrawHighlightRafRef.current);
+        stickerDrawHighlightRafRef.current = null;
+      }
+      setStickerCaptureHighlightIds((prev) => (prev.size === 0 ? prev : new Set()));
+    }
+  }, [stickerDrawBox]);
 
   const handleColumnHeight = useCallback((cardId: string, height: number) => {
     if (measuredHeightsRef.current.get(cardId) === height) return;
@@ -263,6 +375,14 @@ export const Canvas: React.FC<CanvasProps> = ({
         setHeightsVersion((v) => v + 1);
       });
     }
+  }, []);
+
+  const handleCardMeasuredHeight = useCallback((cardId: string, height: number) => {
+    measuredHeightsRef.current.set(cardId, height);
+  }, []);
+
+  const handleCardImageAspect = useCallback((cardId: string, aspect: number) => {
+    measuredImageAspectsRef.current.set(cardId, aspect);
   }, []);
 
   const dragLayoutLockRef = useRef<DragLayoutLock | null>(null);
@@ -364,25 +484,15 @@ export const Canvas: React.FC<CanvasProps> = ({
     return map;
   }, [stickerCards]);
 
-  // Projected bounds for sticker highlighted as drag target (only for freeform stickers)
-  const projectedStickerBounds = useMemo(() => {
-    if (!highlightedStickerId) return null;
-    const sticker = effectiveCards.find((c) => c.id === highlightedStickerId);
-    if (!sticker || sticker.sticker_layout === 'column') return null;
-    const draggedNormalCardIds = Array.from(draggingCardIds).filter((id) =>
-      effectiveCards.some((c) => c.id === id && c.type !== 'sticker')
-    );
-    if (draggedNormalCardIds.length === 0) return null;
-
-    const tempPosMap = new Map<string, { pos_x: number; pos_y: number; width?: number; height?: number }>();
-    draggedNormalCardIds.forEach((id) => {
-      const c = effectiveCards.find((card) => card.id === id);
-      if (c) {
-        tempPosMap.set(id, { pos_x: c.pos_x, pos_y: c.pos_y, width: c.width, height: c.height });
-      }
-    });
-    return computeExpandedStickerBounds(sticker, effectiveCards, tempPosMap, draggedNormalCardIds);
-  }, [highlightedStickerId, effectiveCards, draggingCardIds]);
+  // Projected bounds for freeform sticker highlighted as drag target (computed during DOM drag without mutating cards)
+  const [dragProjectedBounds, setDragProjectedBounds] = useState<{
+    stickerId: string;
+    pos_x: number;
+    pos_y: number;
+    width: number;
+    height: number;
+  } | null>(null);
+  const [editingCardIds, setEditingCardIds] = useState<Set<string>>(new Set());
 
   // Helper to find the smallest live sticker covering a canvas point
   const findStickerAtCanvasCoords = useCallback(
@@ -440,36 +550,53 @@ export const Canvas: React.FC<CanvasProps> = ({
     text: string;
     onUndo?: () => void;
     undoLabel?: string;
+    onSecondary?: () => void;
+    secondaryLabel?: string;
   }
   const [toastState, setToastState] = useState<ToastState | null>(null);
   const toastTimerRef = useRef<any>(null);
 
-  const showToast = useCallback((msg: string, onUndo?: () => void, undoLabel?: string) => {
-    let cleanMsg = msg;
-    if (!onUndo) {
-      const msgWithoutQuotes = msg.replace(/«[^»]*»|"[^"]*"/g, "");
-      const lower = msgWithoutQuotes.toLowerCase();
-      if (
-        lower.includes("\u043d\u0435\u0442 \u043f\u0440\u0430\u0432") ||
-        lower.includes("permission denied") ||
-        lower.includes("row-level security") ||
-        lower.includes("42501") ||
-        lower.includes("no edit permission") ||
-        lower.includes("no permission")
-      ) {
-        cleanMsg = i18n.t("toasts.viewOnlyRejected", "View only: action rejected");
+  const showToast = useCallback(
+    (
+      msg: string,
+      onUndo?: () => void,
+      undoLabel?: string,
+      onSecondary?: () => void,
+      secondaryLabel?: string
+    ) => {
+      let cleanMsg = msg;
+      if (!onUndo) {
+        const msgWithoutQuotes = msg.replace(/«[^»]*»|"[^"]*"/g, "");
+        const lower = msgWithoutQuotes.toLowerCase();
+        if (
+          lower.includes("\u043d\u0435\u0442 \u043f\u0440\u0430\u0432") ||
+          lower.includes("permission denied") ||
+          lower.includes("row-level security") ||
+          lower.includes("42501") ||
+          lower.includes("no edit permission") ||
+          lower.includes("no permission")
+        ) {
+          cleanMsg = i18n.t("toasts.viewOnlyRejected", "View only: action rejected");
+        }
       }
-    }
-    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
-    setToastState({ text: cleanMsg, onUndo, undoLabel });
-    toastTimerRef.current = setTimeout(() => {
-      setToastState(null);
-    }, onUndo ? 6000 : 2500);
-  }, []);
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+      const hasActions = Boolean(onUndo || onSecondary);
+      setToastState({ text: cleanMsg, onUndo, undoLabel, onSecondary, secondaryLabel });
+      toastTimerRef.current = setTimeout(() => {
+        setToastState(null);
+      }, hasActions ? 6000 : 2500);
+    },
+    []
+  );
 
   // "My Tasks" full screen state
   const [showMyTasks, setShowMyTasks] = useState(false);
   const pendingCardFocusRef = useRef<Card | null>(null);
+  const pendingMultiCardFocusRef = useRef<{
+    roomId: string;
+    cardIds: string[];
+    fallbackCardId?: string | null;
+  } | null>(null);
 
   // Room role for current user: 'owner' | 'editor' | 'viewer'
   const [currentRoomRole, setCurrentRoomRole] = useState<'owner' | 'editor' | 'viewer' | null>('owner');
@@ -519,6 +646,9 @@ export const Canvas: React.FC<CanvasProps> = ({
   // Tombstones & Locks against UI flickering (Task 2a & 2b)
   const recentlyDeletedRef = useRef<Map<string, number>>(new Map());
   const pendingCardsRef = useRef<Set<string>>(new Set());
+  const optimisticTempCardIdsRef = useRef<Set<string>>(new Set());
+  const requestedAttachmentCardIdsRef = useRef<Set<string>>(new Set());
+  const attachmentBackfillTimerRef = useRef<number | null>(null);
   const reloadSeqRef = useRef<number>(0);
   const [confirmingCardDropIds, setConfirmingCardDropIds] = useState<Set<string>>(new Set());
   const [confirmDialog, setConfirmDialog] = useState<{
@@ -580,9 +710,10 @@ export const Canvas: React.FC<CanvasProps> = ({
       try {
         const { data, error } = await supabase
           .from('cards')
-          .select('*, labels:label_id(name, color)')
+          .select(CARD_COLUMNS_WITH_LABEL)
           .in('id', validIds)
-          .is('deleted_at', null);
+          .is('deleted_at', null)
+          .returns<Card[]>();
 
         if (error) {
           console.warn('Error refetching specific cards:', error);
@@ -899,8 +1030,6 @@ export const Canvas: React.FC<CanvasProps> = ({
   const cameraAnimRef = useRef<number | null>(null);
 
   const containerRef = useRef<HTMLDivElement>(null);
-  const transformRef = useRef<CanvasTransform>(transform);
-  transformRef.current = transform;
 
   const currentRoomIdRef = useRef<string | null>(currentRoomId);
   currentRoomIdRef.current = currentRoomId;
@@ -920,6 +1049,134 @@ export const Canvas: React.FC<CanvasProps> = ({
 
   const [isCanvasFlashing, setIsCanvasFlashing] = useState(false);
   const canvasFlashTimerRef = useRef<number | null>(null);
+
+  // Debounce timer for camera position saving (~400ms)
+  const saveCameraTimerRef = useRef<number | null>(null);
+
+  const applyCameraToDom = useCallback((t: CanvasTransform) => {
+    if (cardsContainerRef.current) {
+      cardsContainerRef.current.style.transform = `translate3d(${t.x}px, ${t.y}px, 0) scale(${t.scale})`;
+    }
+    if (containerRef.current) {
+      const gridSpacing = 28 * t.scale;
+      const bgOffsetX = ((t.x % gridSpacing) + gridSpacing) % gridSpacing;
+      const bgOffsetY = ((t.y % gridSpacing) + gridSpacing) % gridSpacing;
+      containerRef.current.style.backgroundSize = `${gridSpacing}px ${gridSpacing}px`;
+      containerRef.current.style.backgroundPosition = `${bgOffsetX}px ${bgOffsetY}px`;
+    }
+    publishCameraSnapshot(t);
+  }, []);
+
+  const applyCommittedTransform = useCallback((next: CanvasTransform) => {
+    committedTransformRef.current = next;
+    setCommittedTransform(next);
+    if (cardsContainerRef.current) {
+      const safeScale = Math.max(0.01, next.scale);
+      const liteTitleScale = Math.min(2.6, Math.max(1, 0.55 / safeScale));
+      cardsContainerRef.current.style.setProperty('--lite-title-scale', String(liteTitleScale));
+    }
+    setIsLiteZoomMode((prev) => {
+      if (next.scale < 0.38) return true;
+      if (next.scale > 0.42) return false;
+      return prev;
+    });
+  }, []);
+
+  const commitTransformIfNeeded = useCallback((next: CanvasTransform, forceCommit = false) => {
+    const last = committedTransformRef.current;
+    const winW = typeof window !== 'undefined' ? window.innerWidth : 1200;
+    const winH = typeof window !== 'undefined' ? window.innerHeight : 800;
+    const movedTooFar =
+      Math.abs(next.x - last.x) > winW * 0.5 ||
+      Math.abs(next.y - last.y) > winH * 0.5;
+    const scaleChangedTooMuch =
+      last.scale > 0
+        ? Math.abs(next.scale - last.scale) / last.scale > 0.2
+        : next.scale !== last.scale;
+
+    if (forceCommit || movedTooFar || scaleChangedTooMuch) {
+      if (commitIdleTimerRef.current !== null) {
+        clearTimeout(commitIdleTimerRef.current);
+        commitIdleTimerRef.current = null;
+      }
+      if (next.x !== last.x || next.y !== last.y || next.scale !== last.scale) {
+        applyCommittedTransform(next);
+      }
+      return;
+    }
+
+    if (commitIdleTimerRef.current !== null) {
+      clearTimeout(commitIdleTimerRef.current);
+    }
+    commitIdleTimerRef.current = window.setTimeout(() => {
+      commitIdleTimerRef.current = null;
+      const latest = transformRef.current;
+      const prevCommitted = committedTransformRef.current;
+      if (
+        latest.x !== prevCommitted.x ||
+        latest.y !== prevCommitted.y ||
+        latest.scale !== prevCommitted.scale
+      ) {
+        applyCommittedTransform(latest);
+      }
+    }, 120);
+  }, [applyCommittedTransform]);
+
+  const schedulePersistCamera = useCallback(() => {
+    if (!currentRoomIdRef.current) return;
+    if (saveCameraTimerRef.current) {
+      clearTimeout(saveCameraTimerRef.current);
+    }
+    saveCameraTimerRef.current = window.setTimeout(() => {
+      saveCameraTimerRef.current = null;
+      if (currentRoomIdRef.current) {
+        persistCamera(currentRoomIdRef.current, transformRef.current);
+      }
+    }, 400);
+  }, []);
+
+  const setCameraTransform = useCallback(
+    (
+      nextOrUpdater: CanvasTransform | ((prev: CanvasTransform) => CanvasTransform),
+      options?: { commitNow?: boolean; persist?: boolean }
+    ) => {
+      if (transformRafRef.current !== null) {
+        cancelAnimationFrame(transformRafRef.current);
+        transformRafRef.current = null;
+      }
+      const next =
+        typeof nextOrUpdater === 'function'
+          ? nextOrUpdater(transformRef.current)
+          : nextOrUpdater;
+      transformRef.current = next;
+      scaleRef.current = next.scale;
+      applyCameraToDom(next);
+      commitTransformIfNeeded(next, Boolean(options?.commitNow));
+      if (options?.persist !== false) {
+        schedulePersistCamera();
+      }
+    },
+    [applyCameraToDom, commitTransformIfNeeded, schedulePersistCamera]
+  );
+
+  const scheduleTransform = useCallback(
+    (updater: (prev: CanvasTransform) => CanvasTransform) => {
+      const next = updater(transformRef.current);
+      transformRef.current = next;
+      scaleRef.current = next.scale;
+
+      if (transformRafRef.current === null) {
+        transformRafRef.current = requestAnimationFrame(() => {
+          transformRafRef.current = null;
+          const latest = transformRef.current;
+          applyCameraToDom(latest);
+          commitTransformIfNeeded(latest, false);
+          schedulePersistCamera();
+        });
+      }
+    },
+    [applyCameraToDom, commitTransformIfNeeded, schedulePersistCamera]
+  );
 
   // Newly created cards reveal animation state (opacity 0 -> 1 and scale 0.96 -> 1 over 220ms at 70% camera flight)
   const [newlyCreatedHiddenCardIds, setNewlyCreatedHiddenCardIds] = useState<Set<string>>(new Set());
@@ -956,7 +1213,7 @@ export const Canvas: React.FC<CanvasProps> = ({
     cameraController.setContext({
       getTransform: () => transformRef.current,
       setTransform: (next) => {
-        setTransform(next);
+        setCameraTransform(next);
       },
       getCards: () => [...effectiveCardsRef.current, ...sharedPinsRef.current],
       getRoomId: () => currentRoomIdRef.current,
@@ -973,7 +1230,7 @@ export const Canvas: React.FC<CanvasProps> = ({
     return () => {
       cameraController.setContext(null);
     };
-  }, [handleTriggerArrivalHighlight, handleTriggerCanvasFlash]);
+  }, [setCameraTransform, handleTriggerArrivalHighlight, handleTriggerCanvasFlash]);
 
   const isAnyCardDraggingRef = useRef(false);
 
@@ -999,9 +1256,6 @@ export const Canvas: React.FC<CanvasProps> = ({
     return false;
   }, []);
 
-  // Debounce timer for camera position saving (~400ms)
-  const saveCameraTimerRef = useRef<number | null>(null);
-
   // Synchronously save camera on demand or before leaving room
   const saveCurrentCameraNow = useCallback(() => {
     if (saveCameraTimerRef.current) {
@@ -1013,32 +1267,20 @@ export const Canvas: React.FC<CanvasProps> = ({
     }
   }, []);
 
-  // Save camera on transform changes with ~400ms debounce
   useEffect(() => {
-    if (!currentRoomId) return;
-
-    if (saveCameraTimerRef.current) {
-      clearTimeout(saveCameraTimerRef.current);
-    }
-
-    saveCameraTimerRef.current = window.setTimeout(() => {
-      if (currentRoomIdRef.current) {
-        persistCamera(currentRoomIdRef.current, transformRef.current);
-      }
-    }, 400);
-
     return () => {
       if (saveCameraTimerRef.current) {
         clearTimeout(saveCameraTimerRef.current);
+        saveCameraTimerRef.current = null;
       }
     };
-  }, [transform, currentRoomId]);
+  }, [currentRoomId]);
 
   // Apply camera position (stored or home view) for a room immediately
   const applyRoomCamera = useCallback((targetRoomId: string, preloadedCards?: Card[]) => {
     const saved = loadSavedCamera(targetRoomId);
     if (saved) {
-      setTransform(saved);
+      setCameraTransform(saved, { commitNow: true });
       return;
     }
 
@@ -1051,8 +1293,8 @@ export const Canvas: React.FC<CanvasProps> = ({
 
     const roomCards = computeEffectiveLayout(rawRoomCards, measuredHeightsRef.current);
     const homeCam = calculateHomeView(roomCards);
-    setTransform(homeCam);
-  }, [isOfflineDemo]);
+    setCameraTransform(homeCam, { commitNow: true });
+  }, [isOfflineDemo, setCameraTransform]);
 
   // Switch to room with instant clearing of previous room elements and instant memory cache retrieval
   const switchToRoom = useCallback(
@@ -1102,13 +1344,15 @@ export const Canvas: React.FC<CanvasProps> = ({
       try {
         const { data: prefetchedCards, error } = await supabase
           .from('cards')
-          .select('*, labels:label_id(name, color)')
+          .select(CARD_COLUMNS_WITH_LABEL)
           .eq('room_id', targetRoomId)
           .is('deleted_at', null)
-          .order('created_at', { ascending: true });
+          .order('created_at', { ascending: true })
+          .returns<Card[]>();
 
         if (error || !prefetchedCards) return;
 
+        const cardIds = prefetchedCards.map((c: any) => c.id).filter(Boolean) as string[];
         const childRoomIds = prefetchedCards
           .map((c: any) => c.child_room_id)
           .filter(Boolean) as string[];
@@ -1116,17 +1360,33 @@ export const Canvas: React.FC<CanvasProps> = ({
         let prefetchedPreviews: Record<string, RoomPreview> = {};
         let prefetchedMembers: Record<string, RoomMemberInfo[]> = {};
 
-        if (childRoomIds.length > 0) {
-          const [previews, membersMap] = await Promise.all([
-            fetchRoomsPreview(childRoomIds, userId),
-            fetchRoomsMembers(childRoomIds),
-          ]);
-          if (previews) prefetchedPreviews = previews;
-          if (membersMap) prefetchedMembers = membersMap;
-        }
+        const [attMap, previews, membersMap] = await Promise.all([
+          cardIds.length > 0
+            ? fetchAttachmentsForCards(cardIds, t('card.attachmentDefaultName'))
+            : Promise.resolve({} as Record<string, CardAttachment[]>),
+          childRoomIds.length > 0
+            ? fetchRoomsPreview(childRoomIds, userId)
+            : Promise.resolve({} as Record<string, RoomPreview>),
+          childRoomIds.length > 0
+            ? fetchRoomsMembers(childRoomIds)
+            : Promise.resolve({} as Record<string, RoomMemberInfo[]>),
+        ]);
+
+        if (previews) prefetchedPreviews = previews;
+        if (membersMap) prefetchedMembers = membersMap;
+
+        const hydratedCards = prefetchedCards.map((c: any) => {
+          const list = attMap[c.id];
+          if (list === undefined) return c;
+          return {
+            ...c,
+            attachments: list,
+            media: list[0] || null,
+          };
+        });
 
         setRoomMemoryCache(targetRoomId, {
-          cards: prefetchedCards,
+          cards: hydratedCards,
           previews: prefetchedPreviews,
           members: prefetchedMembers,
           savedAt: Date.now(),
@@ -1140,8 +1400,8 @@ export const Canvas: React.FC<CanvasProps> = ({
 
   // 4–6 skeleton placeholder cards in center of visible viewport
   const skeletonPositions = useMemo(() => {
-    const cx = (-transform.x + window.innerWidth / 2) / transform.scale;
-    const cy = (-transform.y + window.innerHeight / 2) / transform.scale;
+    const cx = (-committedTransform.x + viewportSize.w / 2) / committedTransform.scale;
+    const cy = (-committedTransform.y + viewportSize.h / 2) / committedTransform.scale;
     return [
       { x: cx - 280, y: cy - 180, width: 250, height: 170, titleWidth: 65, bodyWidth: 80, hasChecklist: true },
       { x: cx, y: cy - 200, width: 260, height: 210, titleWidth: 50, bodyWidth: 90, hasChecklist: true },
@@ -1149,7 +1409,7 @@ export const Canvas: React.FC<CanvasProps> = ({
       { x: cx - 260, y: cy + 40, width: 250, height: 190, titleWidth: 80, bodyWidth: 75, hasChecklist: true },
       { x: cx + 30, y: cy + 50, width: 250, height: 160, titleWidth: 55, bodyWidth: 85, hasChecklist: false },
     ];
-  }, [transform.x, transform.y, transform.scale]);
+  }, [committedTransform.x, committedTransform.y, committedTransform.scale, viewportSize.w, viewportSize.h]);
 
   // ----------------------------------------------------
   // Room Snapshot for Sketch Background Handlers
@@ -1162,11 +1422,11 @@ export const Canvas: React.FC<CanvasProps> = ({
 
   const handleCancelRoomSnapshot = useCallback(() => {
     if (savedCameraBeforeSnapshotRef.current) {
-      setTransform(savedCameraBeforeSnapshotRef.current);
+      setCameraTransform(savedCameraBeforeSnapshotRef.current, { commitNow: true });
     }
     setIsSnapshotMode(false);
     setSnapshotTargetCardId(null);
-  }, []);
+  }, [setCameraTransform]);
 
   const handlePerformRoomSnapshot = useCallback(async () => {
     const containerNode = containerRef.current;
@@ -1233,7 +1493,7 @@ export const Canvas: React.FC<CanvasProps> = ({
       });
 
       if (savedCameraBeforeSnapshotRef.current) {
-        setTransform(savedCameraBeforeSnapshotRef.current);
+        setCameraTransform(savedCameraBeforeSnapshotRef.current, { commitNow: true });
       }
 
       if (blob && snapshotTargetCardId) {
@@ -1244,13 +1504,13 @@ export const Canvas: React.FC<CanvasProps> = ({
     } catch (err) {
       console.error('Room snapshot capture failed:', err);
       if (savedCameraBeforeSnapshotRef.current) {
-        setTransform(savedCameraBeforeSnapshotRef.current);
+        setCameraTransform(savedCameraBeforeSnapshotRef.current, { commitNow: true });
       }
       setIsSnapshotMode(false);
     } finally {
       setIsCapturingSnapshot(false);
     }
-  }, [snapshotTargetCardId]);
+  }, [snapshotTargetCardId, setCameraTransform]);
 
   const panStartRef = useRef<{ clientX: number; clientY: number; startX: number; startY: number } | null>(null);
   const touchPointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
@@ -1667,6 +1927,7 @@ export const Canvas: React.FC<CanvasProps> = ({
           room_id: currentRoomId || userRootRoomId || '',
           child_room_id: targetRoomId,
           title: cardTitle,
+          title_translations: pin.title_translations || null,
           body: cleanBody,
           body_translations: pin.body_translations || null,
           pos_x: px,
@@ -1677,6 +1938,7 @@ export const Canvas: React.FC<CanvasProps> = ({
           type: (pin.type as any) || 'note',
           status: pin.status || null,
           checklist: pin.checklist || null,
+          checklist_translations: pin.checklist_translations || null,
           label_id: pin.label_id || null,
           assignee_id: pin.assignee_id || null,
           assignee_email: pin.assignee_email || null,
@@ -1864,13 +2126,25 @@ export const Canvas: React.FC<CanvasProps> = ({
                 return {
                   ...pin,
                   title: row.title !== undefined ? row.title : pin.title,
+                  title_translations:
+                    row.title_translations !== undefined
+                      ? row.title_translations
+                      : pin.title_translations,
                   body: parsed.cleanBody,
+                  body_translations:
+                    row.body_translations !== undefined
+                      ? row.body_translations
+                      : pin.body_translations,
                   width: row.width !== undefined ? row.width : pin.width,
                   height: row.height !== undefined ? row.height : pin.height,
                   auto_height: row.auto_height !== undefined ? (row.auto_height !== false) : pin.auto_height,
                   type: row.type !== undefined ? row.type : pin.type,
                   status: row.status !== undefined ? row.status : pin.status,
                   checklist: row.checklist !== undefined ? row.checklist : pin.checklist,
+                  checklist_translations:
+                    row.checklist_translations !== undefined
+                      ? row.checklist_translations
+                      : pin.checklist_translations,
                   label_id: row.label_id !== undefined ? row.label_id : pin.label_id,
                   assignee_id: row.assignee_id !== undefined ? row.assignee_id : pin.assignee_id,
                   start_at: row.start_at !== undefined ? row.start_at : pin.start_at,
@@ -1990,6 +2264,12 @@ export const Canvas: React.FC<CanvasProps> = ({
     const targetRoomId = currentRoomId;
     const loadSeq = ++roomLoadSeqRef.current;
 
+    requestedAttachmentCardIdsRef.current.clear();
+    if (attachmentBackfillTimerRef.current !== null) {
+      clearTimeout(attachmentBackfillTimerRef.current);
+      attachmentBackfillTimerRef.current = null;
+    }
+
     // Rebuild breadcrumbs
     buildBreadcrumbsRef.current(targetRoomId);
 
@@ -2030,7 +2310,28 @@ export const Canvas: React.FC<CanvasProps> = ({
         { id: 'colleague-1', email: 'alex@simpleteam.io' },
         { id: 'colleague-2', email: 'maria@simpleteam.io' },
       ]);
-      if (pendingCardFocusRef.current) {
+      if (pendingMultiCardFocusRef.current && pendingMultiCardFocusRef.current.roomId === targetRoomId) {
+        const focusReq = pendingMultiCardFocusRef.current;
+        pendingMultiCardFocusRef.current = null;
+        const availableIds = new Set(roomCards.map((c) => c.id));
+        const matchedIds = focusReq.cardIds.filter((id) => availableIds.has(id));
+        const focusIds =
+          matchedIds.length > 0
+            ? matchedIds
+            : focusReq.fallbackCardId && availableIds.has(focusReq.fallbackCardId)
+            ? [focusReq.fallbackCardId]
+            : [];
+        if (focusIds.length > 0) {
+          setSelectedCardIds(new Set(focusIds));
+          setSelectedCardId(focusIds[0] || null);
+          setTimeout(() => {
+            triggerCardPositionAnimation(focusIds);
+            cameraController.flyToCards(focusIds, { force: false });
+          }, 80);
+        } else if (!loadSavedCamera(targetRoomId)) {
+          setCameraTransform(calculateHomeView(computeEffectiveLayout(roomCards, measuredHeightsRef.current)), { commitNow: true });
+        }
+      } else if (pendingCardFocusRef.current) {
         const target = pendingCardFocusRef.current;
         pendingCardFocusRef.current = null;
         setSelectedCardId(target.id);
@@ -2038,7 +2339,7 @@ export const Canvas: React.FC<CanvasProps> = ({
           handleFocusOnCard(target);
         }, 80);
       } else if (!loadSavedCamera(targetRoomId)) {
-        setTransform(calculateHomeView(computeEffectiveLayout(roomCards, measuredHeightsRef.current)));
+        setCameraTransform(calculateHomeView(computeEffectiveLayout(roomCards, measuredHeightsRef.current)), { commitNow: true });
       }
       return;
     }
@@ -2052,10 +2353,11 @@ export const Canvas: React.FC<CanvasProps> = ({
       try {
         const { data, error } = await supabase
           .from('cards')
-          .select('*, labels:label_id(name, color)')
+          .select(CARD_COLUMNS_WITH_LABEL)
           .eq('room_id', targetRoomId)
           .is('deleted_at', null)
-          .order('created_at', { ascending: true });
+          .order('created_at', { ascending: true })
+          .returns<Card[]>();
 
         // Discard stale response if room navigated away or newer loadSeq initiated
         if (!isMounted || currentRoomIdRef.current !== targetRoomId || roomLoadSeqRef.current !== loadSeq) {
@@ -2066,7 +2368,21 @@ export const Canvas: React.FC<CanvasProps> = ({
           console.error('Error fetching cards for room:', error);
           setIsRoomLoading(false);
         } else if (data) {
-          setCards(data);
+          setCards((prev) => {
+            const prevMap = new Map(prev.map((c) => [c.id, c]));
+            return data.map((c: any) => {
+              const existing = prevMap.get(c.id);
+              if (existing && existing.attachments !== undefined) {
+                return {
+                  ...c,
+                  media: existing.media,
+                  attachments: existing.attachments,
+                  coverDisabled: existing.coverDisabled,
+                };
+              }
+              return c;
+            });
+          });
           setIsRoomLoading(false);
 
           // Update memory cache
@@ -2079,6 +2395,54 @@ export const Canvas: React.FC<CanvasProps> = ({
           existingEntry.cards = data;
           existingEntry.savedAt = Date.now();
           setRoomMemoryCache(targetRoomId, existingEntry);
+
+          // Fetch attachments in parallel batches of 150 IDs right after cards load
+          const loadedCardIds = (data || [])
+            .filter((c: any) => c.type !== 'sticker' && c.id)
+            .map((c: any) => c.id) as string[];
+          if (loadedCardIds.length > 0) {
+            loadedCardIds.forEach((id) => requestedAttachmentCardIdsRef.current.add(id));
+            fetchAttachmentsForCards(loadedCardIds, t('card.attachmentDefaultName'))
+              .then((attMap) => {
+                if (!isMounted || currentRoomIdRef.current !== targetRoomId || roomLoadSeqRef.current !== loadSeq) {
+                  return;
+                }
+                loadedCardIds.forEach((id) => {
+                  if (attMap[id] === undefined) {
+                    requestedAttachmentCardIdsRef.current.delete(id);
+                  }
+                });
+                setCards((prev) =>
+                  prev.map((c) => {
+                    const list = attMap[c.id];
+                    if (list === undefined) return c;
+                    return {
+                      ...c,
+                      attachments: list,
+                      media: list[0] || null,
+                    };
+                  })
+                );
+                const latestEntry = getRoomMemoryCache(targetRoomId);
+                if (latestEntry) {
+                  latestEntry.cards = latestEntry.cards.map((c) => {
+                    const list = attMap[c.id];
+                    if (list === undefined) return c;
+                    return {
+                      ...c,
+                      attachments: list,
+                      media: list[0] || null,
+                    };
+                  });
+                  setRoomMemoryCache(targetRoomId, latestEntry);
+                }
+              })
+              .catch(() => {
+                if (currentRoomIdRef.current === targetRoomId) {
+                  loadedCardIds.forEach((id) => requestedAttachmentCardIdsRef.current.delete(id));
+                }
+              });
+          }
 
           // Fetch child room previews and members for cards that have child rooms
           const childRoomIds = (data || []).map((c: any) => c.child_room_id).filter(Boolean) as string[];
@@ -2099,7 +2463,28 @@ export const Canvas: React.FC<CanvasProps> = ({
             });
           }
 
-          if (pendingCardFocusRef.current) {
+          if (pendingMultiCardFocusRef.current && pendingMultiCardFocusRef.current.roomId === targetRoomId) {
+            const focusReq = pendingMultiCardFocusRef.current;
+            pendingMultiCardFocusRef.current = null;
+            const availableIds = new Set(data.map((c: Card) => c.id));
+            const matchedIds = focusReq.cardIds.filter((id) => availableIds.has(id));
+            const focusIds =
+              matchedIds.length > 0
+                ? matchedIds
+                : focusReq.fallbackCardId && availableIds.has(focusReq.fallbackCardId)
+                ? [focusReq.fallbackCardId]
+                : [];
+            if (focusIds.length > 0) {
+              setSelectedCardIds(new Set(focusIds));
+              setSelectedCardId(focusIds[0] || null);
+              setTimeout(() => {
+                triggerCardPositionAnimation(focusIds);
+                cameraController.flyToCards(focusIds, { force: false });
+              }, 80);
+            } else if (!loadSavedCamera(targetRoomId)) {
+              setCameraTransform(calculateHomeView(computeEffectiveLayout(data, measuredHeightsRef.current)), { commitNow: true });
+            }
+          } else if (pendingCardFocusRef.current) {
             const target = pendingCardFocusRef.current;
             pendingCardFocusRef.current = null;
             setSelectedCardId(target.id);
@@ -2108,7 +2493,7 @@ export const Canvas: React.FC<CanvasProps> = ({
               handleFocusOnCard(effectiveTarget);
             }, 80);
           } else if (!loadSavedCamera(targetRoomId)) {
-            setTransform(calculateHomeView(computeEffectiveLayout(data, measuredHeightsRef.current)));
+            setCameraTransform(calculateHomeView(computeEffectiveLayout(data, measuredHeightsRef.current)), { commitNow: true });
           }
         }
       } catch (err) {
@@ -2240,33 +2625,10 @@ export const Canvas: React.FC<CanvasProps> = ({
             const rawAtt = payload.new as any;
             if (!rawAtt?.card_id) return;
 
-            const storagePath = rawAtt.storage_path || '';
-            let fileName = t("card.attachmentDefaultName");
-            if (storagePath) {
-              const parts = storagePath.split('/');
-              const lastPart = parts[parts.length - 1] || '';
-              fileName = lastPart.replace(/^\d+_/, '') || lastPart;
-            } else if (rawAtt.url) {
-              try {
-                const u = new URL(rawAtt.url);
-                const parts = u.pathname.split('/');
-                fileName = parts[parts.length - 1] || t("card.attachmentDefaultName");
-              } catch {
-                fileName = t("card.attachmentDefaultName");
-              }
-            }
-
-            const updatedAtt: CardAttachment = {
-              id: rawAtt.id,
-              card_id: rawAtt.card_id,
-              name: fileName,
-              url: rawAtt.url,
-              storagePath: rawAtt.storage_path,
-              type: rawAtt.content_type || 'application/octet-stream',
-              description: rawAtt.description || null,
-              is_processing: Boolean(rawAtt.is_processing),
-              createdAt: rawAtt.created_at || new Date().toISOString(),
-            };
+            const updatedAtt: CardAttachment = mapAttachmentRow(
+              rawAtt,
+              t("card.attachmentDefaultName")
+            );
 
             setCards((prev) => {
               const target = prev.find((c) => c.id === rawAtt.card_id);
@@ -2319,8 +2681,99 @@ export const Canvas: React.FC<CanvasProps> = ({
     return () => {
       isMounted = false;
       supabase.removeChannel(channel);
+      if (attachmentBackfillTimerRef.current !== null) {
+        clearTimeout(attachmentBackfillTimerRef.current);
+        attachmentBackfillTimerRef.current = null;
+      }
     };
   }, [currentRoomId, isOfflineDemo]);
+
+  // Safety net: backfill attachments for cards added after room load (Realtime INSERT/UPDATE, duplicate, agent, checklist_item_to_card, etc.)
+  useEffect(() => {
+    if (!currentRoomId || isOfflineDemo) return;
+
+    const missingIds = cards
+      .filter(
+        (c) =>
+          c.type !== 'sticker' &&
+          c.attachments === undefined &&
+          CARD_UUID_REGEX.test(c.id) &&
+          !c.id.startsWith('temp-') &&
+          !optimisticTempCardIdsRef.current.has(c.id) &&
+          !requestedAttachmentCardIdsRef.current.has(c.id)
+      )
+      .map((c) => c.id);
+
+    if (missingIds.length === 0) return;
+
+    if (attachmentBackfillTimerRef.current !== null) return;
+
+    const targetRoomId = currentRoomId;
+    attachmentBackfillTimerRef.current = window.setTimeout(() => {
+      attachmentBackfillTimerRef.current = null;
+      if (currentRoomIdRef.current !== targetRoomId) return;
+
+      const batchIds = cardsRef.current
+        .filter(
+          (c) =>
+            c.type !== 'sticker' &&
+            c.attachments === undefined &&
+            CARD_UUID_REGEX.test(c.id) &&
+            !c.id.startsWith('temp-') &&
+            !optimisticTempCardIdsRef.current.has(c.id) &&
+            !requestedAttachmentCardIdsRef.current.has(c.id)
+        )
+        .map((c) => c.id);
+
+      if (batchIds.length === 0) return;
+
+      batchIds.forEach((id) => requestedAttachmentCardIdsRef.current.add(id));
+
+      fetchAttachmentsForCards(batchIds, t('card.attachmentDefaultName'))
+        .then((attMap) => {
+          if (currentRoomIdRef.current !== targetRoomId) return;
+
+          batchIds.forEach((id) => {
+            if (attMap[id] === undefined) {
+              requestedAttachmentCardIdsRef.current.delete(id);
+            }
+          });
+
+          setCards((prev) =>
+            prev.map((c) => {
+              const list = attMap[c.id];
+              if (list === undefined) return c;
+              if (c.attachments !== undefined && list.length === 0) return c;
+              return {
+                ...c,
+                attachments: list,
+                media: list[0] || null,
+              };
+            })
+          );
+
+          const latestEntry = getRoomMemoryCache(targetRoomId);
+          if (latestEntry) {
+            latestEntry.cards = latestEntry.cards.map((c) => {
+              const list = attMap[c.id];
+              if (list === undefined) return c;
+              if (c.attachments !== undefined && list.length === 0) return c;
+              return {
+                ...c,
+                attachments: list,
+                media: list[0] || null,
+              };
+            });
+            setRoomMemoryCache(targetRoomId, latestEntry);
+          }
+        })
+        .catch(() => {
+          if (currentRoomIdRef.current === targetRoomId) {
+            batchIds.forEach((id) => requestedAttachmentCardIdsRef.current.delete(id));
+          }
+        });
+    }, 150);
+  }, [cards, currentRoomId, isOfflineDemo, t]);
 
   // Current room members list (fetched ONCE on entering room, re-fetched only on share/role change)
   useEffect(() => {
@@ -2685,6 +3138,9 @@ export const Canvas: React.FC<CanvasProps> = ({
     switchToRoom(roomId, false);
   };
 
+  const handleNavigateBreadcrumbRef = useRef(handleNavigateBreadcrumb);
+  handleNavigateBreadcrumbRef.current = handleNavigateBreadcrumb;
+
   // Instant navigation via "Back" button (browser history stack semantics)
   const handleGoBack = () => {
     saveCurrentCameraNow();
@@ -3045,6 +3501,9 @@ export const Canvas: React.FC<CanvasProps> = ({
       };
 
       // Optimistically add to state
+      if (!isOfflineDemo) {
+        optimisticTempCardIdsRef.current.add(tempId);
+      }
       setCards((prev) => [...prev, newCard]);
       setSelectedCardId(tempId);
       setSelectedCardIds(new Set([tempId]));
@@ -3056,7 +3515,10 @@ export const Canvas: React.FC<CanvasProps> = ({
       }
 
       const supabase = getSupabase();
-      if (!supabase) return;
+      if (!supabase) {
+        optimisticTempCardIdsRef.current.delete(tempId);
+        return;
+      }
 
       setSyncStatus('saving');
       try {
@@ -3074,7 +3536,7 @@ export const Canvas: React.FC<CanvasProps> = ({
             sticker_id: stickerId,
             created_by: userId || null,
           })
-          .select()
+          .select(CARD_COLUMNS)
           .single();
 
         if (error) {
@@ -3097,6 +3559,7 @@ export const Canvas: React.FC<CanvasProps> = ({
       } catch (err) {
         console.error('Insert error:', err);
       } finally {
+        optimisticTempCardIdsRef.current.delete(tempId);
         setSyncStatus('synced');
       }
     },
@@ -3153,8 +3616,9 @@ export const Canvas: React.FC<CanvasProps> = ({
     const clickScreenY = e.clientY;
 
     // Convert screen coordinates to world coordinates
-    const worldX = Math.round((clickScreenX - transform.x) / transform.scale);
-    const worldY = Math.round((clickScreenY - transform.y) / transform.scale);
+    const curTransform = transformRef.current;
+    const worldX = Math.round((clickScreenX - curTransform.x) / curTransform.scale);
+    const worldY = Math.round((clickScreenY - curTransform.y) / curTransform.scale);
 
     await createNoteCardAt(worldX, worldY, null);
   };
@@ -3249,6 +3713,16 @@ export const Canvas: React.FC<CanvasProps> = ({
       const resObj = (data || {}) as any;
       const newStickerId =
         resObj.sticker_id || resObj.id || (typeof data === 'string' ? data : null);
+      const capturedMemberIds: string[] = Array.isArray(resObj.member_ids)
+        ? resObj.member_ids.map((id: any) => String(id)).filter(Boolean)
+        : [];
+
+      if (newStickerId && capturedMemberIds.length > 0) {
+        const capturedSet = new Set(capturedMemberIds);
+        setCards((prev) =>
+          prev.map((c) => (capturedSet.has(c.id) ? { ...c, sticker_id: newStickerId } : c))
+        );
+      }
 
       await reloadCurrentRoomCards();
 
@@ -3800,8 +4274,80 @@ export const Canvas: React.FC<CanvasProps> = ({
         currentX: startClientX,
         currentY: startClientY,
       });
+      setStickerCaptureHighlightIds((prev) => (prev.size === 0 ? prev : new Set()));
+
+      let latestMoveClientX = startClientX;
+      let latestMoveClientY = startClientY;
+
+      const computeStickerCaptureHighlights = (clientX: number, clientY: number) => {
+        const distance = Math.hypot(clientX - startClientX, clientY - startClientY);
+        if (distance < 10) {
+          setStickerCaptureHighlightIds((prev) => (prev.size === 0 ? prev : new Set()));
+          return;
+        }
+
+        const curScale = transformRef.current.scale;
+        const curX = transformRef.current.x;
+        const curY = transformRef.current.y;
+
+        const left = Math.min(startClientX, clientX);
+        const right = Math.max(startClientX, clientX);
+        const top = Math.min(startClientY, clientY);
+        const bottom = Math.max(startClientY, clientY);
+
+        const canvasLeft = (left - curX) / curScale;
+        const canvasRight = (right - curX) / curScale;
+        const canvasTop = (top - curY) / curScale;
+        const canvasBottom = (bottom - curY) / curScale;
+
+        const effCards = effectiveCardsRef.current;
+        const liveStickerIds = new Set(
+          effCards.filter((c) => c.type === 'sticker' && !c.deleted_at).map((c) => c.id)
+        );
+        const nextHighlighted = new Set<string>();
+
+        for (const card of effCards) {
+          if (card.deleted_at) continue;
+          if (card.type === 'sticker') continue;
+          if (card.checklist_parent_id) continue;
+          if (card.sticker_id && liveStickerIds.has(card.sticker_id)) continue;
+
+          const cardW = card.width && card.width > 0 ? card.width : 240;
+          const measuredH = measuredHeightsRef.current.get(card.id);
+          const cardH =
+            card.height && card.height > 0
+              ? card.height
+              : measuredH && measuredH > 0
+              ? measuredH
+              : card.type === 'task'
+              ? 110
+              : 80;
+          const cx = card.pos_x + cardW / 2;
+          const cy = card.pos_y + cardH / 2;
+
+          if (cx >= canvasLeft && cx <= canvasRight && cy >= canvasTop && cy <= canvasBottom) {
+            nextHighlighted.add(card.id);
+          }
+        }
+
+        setStickerCaptureHighlightIds((prev) => {
+          if (prev.size === nextHighlighted.size) {
+            let same = true;
+            for (const id of prev) {
+              if (!nextHighlighted.has(id)) {
+                same = false;
+                break;
+              }
+            }
+            if (same) return prev;
+          }
+          return nextHighlighted;
+        });
+      };
 
       const handleStickerBoxMove = (moveEv: PointerEvent) => {
+        latestMoveClientX = moveEv.clientX;
+        latestMoveClientY = moveEv.clientY;
         setStickerDrawBox((prev) => {
           if (!prev) return null;
           return {
@@ -3810,9 +4356,21 @@ export const Canvas: React.FC<CanvasProps> = ({
             currentY: moveEv.clientY,
           };
         });
+
+        if (stickerDrawHighlightRafRef.current === null) {
+          stickerDrawHighlightRafRef.current = requestAnimationFrame(() => {
+            stickerDrawHighlightRafRef.current = null;
+            computeStickerCaptureHighlights(latestMoveClientX, latestMoveClientY);
+          });
+        }
       };
 
       const handleStickerBoxUp = (upEv: PointerEvent) => {
+        if (stickerDrawHighlightRafRef.current !== null) {
+          cancelAnimationFrame(stickerDrawHighlightRafRef.current);
+          stickerDrawHighlightRafRef.current = null;
+        }
+        setStickerCaptureHighlightIds((prev) => (prev.size === 0 ? prev : new Set()));
         setStickerDrawBox(null);
         setActiveTool('select');
         window.removeEventListener('pointermove', handleStickerBoxMove);
@@ -3982,13 +4540,12 @@ export const Canvas: React.FC<CanvasProps> = ({
     const handlePointerUp = () => {
       setIsPanning(false);
       panStartRef.current = null;
-      if (pendingTransformRef.current) {
-        setTransform(pendingTransformRef.current);
-        pendingTransformRef.current = null;
-      }
       if (transformRafRef.current !== null) {
         cancelAnimationFrame(transformRafRef.current);
         transformRafRef.current = null;
+        applyCameraToDom(transformRef.current);
+        commitTransformIfNeeded(transformRef.current, false);
+        schedulePersistCamera();
       }
       window.removeEventListener('pointermove', handlePointerMove);
       window.removeEventListener('pointerup', handlePointerUp);
@@ -4048,7 +4605,7 @@ export const Canvas: React.FC<CanvasProps> = ({
       const touches = Array.from(touchPointersRef.current.values()) as Array<{ x: number; y: number }>;
       const dist = Math.hypot(touches[0].x - touches[1].x, touches[0].y - touches[1].y);
       initialPinchDistRef.current = dist;
-      initialPinchScaleRef.current = transform.scale;
+      initialPinchScaleRef.current = transformRef.current.scale;
       initialPinchCenterRef.current = {
         x: (touches[0].x + touches[1].x) / 2,
         y: (touches[0].y + touches[1].y) / 2,
@@ -4087,13 +4644,12 @@ export const Canvas: React.FC<CanvasProps> = ({
     if (touchPointersRef.current.size < 2) {
       initialPinchDistRef.current = null;
       initialPinchCenterRef.current = null;
-      if (pendingTransformRef.current) {
-        setTransform(pendingTransformRef.current);
-        pendingTransformRef.current = null;
-      }
       if (transformRafRef.current !== null) {
         cancelAnimationFrame(transformRafRef.current);
         transformRafRef.current = null;
+        applyCameraToDom(transformRef.current);
+        commitTransformIfNeeded(transformRef.current, false);
+        schedulePersistCamera();
       }
     }
   };
@@ -4118,7 +4674,7 @@ export const Canvas: React.FC<CanvasProps> = ({
         window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
       if (prefersReducedMotion) {
-        setTransform(target);
+        setCameraTransform(target, { commitNow: true });
         return;
       }
 
@@ -4127,8 +4683,6 @@ export const Canvas: React.FC<CanvasProps> = ({
 
       // Cubic-bezier(0.32, 0.72, 0, 1) approximation function
       const easeCubicBezier = (t: number) => {
-        // Soft Apple-like ease-out curve
-        const p1 = 0.72;
         // Simple cubic bezier evaluation for (0.32, 0.72, 0, 1)
         // At t=0 -> 0, at t=1 -> 1, fast gentle decelerating curve:
         return 1 - Math.pow(1 - t, 3.2);
@@ -4143,7 +4697,7 @@ export const Canvas: React.FC<CanvasProps> = ({
         const currentY = start.y + (target.y - start.y) * eased;
         const currentScale = start.scale + (target.scale - start.scale) * eased;
 
-        setTransform({
+        setCameraTransform({
           x: Math.round(currentX * 10) / 10,
           y: Math.round(currentY * 10) / 10,
           scale: currentScale,
@@ -4158,7 +4712,7 @@ export const Canvas: React.FC<CanvasProps> = ({
 
       cameraAnimRef.current = requestAnimationFrame(step);
     },
-    []
+    [setCameraTransform]
   );
 
   // Key H - "Show All" (Fit all cards in current room with ~10% margin)
@@ -4232,18 +4786,56 @@ export const Canvas: React.FC<CanvasProps> = ({
     [effectiveCards, handleFocusOnCard]
   );
 
-  // Effective selected card IDs in current room (excluding shared pins and stickers)
+  // Effective selected card IDs in current room (excluding shared pins; includes stickers)
   const effectiveSelectedCardIds = useMemo(() => {
     const ids = new Set<string>();
     selectedCardIds.forEach((id) => ids.add(id));
     if (selectedCardId) ids.add(selectedCardId);
-    return Array.from(ids).filter((id) => cards.some((c) => c.id === id && c.type !== 'sticker'));
+    return Array.from(ids).filter((id) => cards.some((c) => c.id === id));
   }, [selectedCardIds, selectedCardId, cards]);
 
-  // Apply agent client actions (select_cards, focus etc.)
+  // Apply agent client actions (select_cards, focus, translate etc.)
   const handleApplyClientActions = useCallback(
-    (actions: Array<{ type: string; room_id: string; card_ids: string[]; mode?: 'replace' | 'add' }>) => {
+    (
+      actions: Array<{
+        type: string;
+        room_id: string;
+        card_ids: string[];
+        mode?: 'replace' | 'add';
+        target?: 'en' | 'ru';
+        sticker_id?: string;
+      }>
+    ) => {
       for (const act of actions) {
+        if (act.type === 'translate') {
+          if (act.room_id !== currentRoomIdRef.current) {
+            continue;
+          }
+          const rawCardIds = Array.isArray(act.card_ids) ? act.card_ids : [];
+          if (rawCardIds.length === 0) continue;
+          const targetLang: TextLang =
+            act.target === 'en' || act.target === 'ru'
+              ? act.target
+              : i18n.language === 'ru'
+              ? 'ru'
+              : 'en';
+          const lockIds = act.sticker_id
+            ? Array.from(
+                new Set([
+                  act.sticker_id,
+                  ...rawCardIds,
+                  ...effectiveCardsRef.current
+                    .filter((c) => c.sticker_id === act.sticker_id && !c.deleted_at)
+                    .map((c) => c.id),
+                ])
+              )
+            : rawCardIds;
+          const batchId = act.sticker_id
+            ? `sticker:${act.sticker_id}`
+            : `agent:${act.room_id}:${Date.now()}`;
+          void startBatchTranslation(batchId, rawCardIds, targetLang, userId, lockIds);
+          continue;
+        }
         if (act.type === 'focus') {
           if (act.room_id !== currentRoomIdRef.current) {
             continue;
@@ -4310,7 +4902,7 @@ export const Canvas: React.FC<CanvasProps> = ({
         }
       }
     },
-    [animateCameraTo, triggerCardPositionAnimation]
+    [animateCameraTo, i18n.language, triggerCardPositionAnimation, userId]
   );
 
   // Navigate from "My Tasks" screen directly to a card's room and focus on the card (and optionally checklist item)
@@ -4336,6 +4928,19 @@ export const Canvas: React.FC<CanvasProps> = ({
 
       // 4. Select and focus on the target card
       setSelectedCardId(targetCard.id);
+
+      // Ensure long checklist (>40 items) expands if target item is beyond index 39
+      if (subtaskTarget?.listId && subtaskTarget?.itemId) {
+        const tGroups = normalizeChecklist(targetCard.checklist);
+        const tGroup = tGroups.find((g) => g.id === subtaskTarget.listId);
+        const vis = (tGroup?.items || []).filter((it: any) => !it.hidden);
+        const visIdx = vis.findIndex(
+          (it: any) => it.id === subtaskTarget.itemId || it.card_id === subtaskTarget.itemId
+        );
+        if (visIdx >= LONG_CHECKLIST_LIMIT || (visIdx === -1 && vis.length > LONG_CHECKLIST_LIMIT)) {
+          setChecklistExpandedLocal(userId, subtaskTarget.listId, true);
+        }
+      }
 
       const triggerSubtaskHighlight = (delay = 150) => {
         if (!subtaskTarget?.itemId) return;
@@ -4365,7 +4970,7 @@ export const Canvas: React.FC<CanvasProps> = ({
         triggerSubtaskHighlight(350);
       }
     },
-    [isOfflineDemo, roomsCache, handleFocusOnCard, switchToRoom, saveCurrentCameraNow]
+    [isOfflineDemo, roomsCache, handleFocusOnCard, switchToRoom, saveCurrentCameraNow, userId]
   );
 
   // Focus initial card / room target if specified from external screens (e.g. Memory Map)
@@ -4391,7 +4996,7 @@ export const Canvas: React.FC<CanvasProps> = ({
       if (supabase) {
         supabase
           .from('cards')
-          .select('*')
+          .select(CARD_COLUMNS)
           .eq('id', cardId)
           .maybeSingle()
           .then(({ data }) => {
@@ -4436,7 +5041,7 @@ export const Canvas: React.FC<CanvasProps> = ({
       try {
         const { data, error } = await supabase
           .from('cards')
-          .select('*')
+          .select(CARD_COLUMNS)
           .eq('room_id', currentRoomId)
           .is('deleted_at', null)
           .order('created_at', { ascending: true });
@@ -4487,6 +5092,49 @@ export const Canvas: React.FC<CanvasProps> = ({
             return new Set([...prev].filter((id) => validIds.has(id)));
           });
           setSelectedCardId((prev) => (prev && validIds.has(prev) ? prev : (newCardId || null)));
+
+          const reloadedIds = filteredData
+            .filter((c: any) => c.type !== 'sticker' && c.id)
+            .map((c: any) => c.id) as string[];
+          if (reloadedIds.length > 0) {
+            reloadedIds.forEach((id) => requestedAttachmentCardIdsRef.current.add(id));
+            fetchAttachmentsForCards(reloadedIds, t('card.attachmentDefaultName'))
+              .then((attMap) => {
+                if (seq !== reloadSeqRef.current) return;
+                reloadedIds.forEach((id) => {
+                  if (attMap[id] === undefined) {
+                    requestedAttachmentCardIdsRef.current.delete(id);
+                  }
+                });
+                setCards((prev) =>
+                  prev.map((c) => {
+                    const list = attMap[c.id];
+                    if (list === undefined) return c;
+                    return {
+                      ...c,
+                      attachments: list,
+                      media: list[0] || null,
+                    };
+                  })
+                );
+                const latestEntry = getRoomMemoryCache(currentRoomId);
+                if (latestEntry) {
+                  latestEntry.cards = latestEntry.cards.map((c) => {
+                    const list = attMap[c.id];
+                    if (list === undefined) return c;
+                    return {
+                      ...c,
+                      attachments: list,
+                      media: list[0] || null,
+                    };
+                  });
+                  setRoomMemoryCache(currentRoomId, latestEntry);
+                }
+              })
+              .catch(() => {
+                reloadedIds.forEach((id) => requestedAttachmentCardIdsRef.current.delete(id));
+              });
+          }
 
           const childRoomIds = (filteredData || []).map((c: any) => c.child_room_id).filter(Boolean) as string[];
           if (childRoomIds.length > 0) {
@@ -4717,7 +5365,7 @@ export const Canvas: React.FC<CanvasProps> = ({
           case 'move':
             return t('toasts.moveCardRedone');
           case 'batch_update':
-            return (counts.removedCount || 0) > 0 ? t('toasts.deleteRedone') : t('toasts.changeCardsRedone');
+            return (counts.removedCount || 0) > 0 ? t('toasts.deleteRedone') : t('toasts.redone');
           case 'resize':
             return t('toasts.resizeCardRedone');
           case 'merge':
@@ -4965,7 +5613,7 @@ export const Canvas: React.FC<CanvasProps> = ({
         try {
           const { data: fetchedCard } = await supabase
             .from('cards')
-            .select('*')
+            .select(CARD_COLUMNS)
             .eq('id', actionCardId)
             .eq('room_id', actionRoomId)
             .is('deleted_at', null)
@@ -5455,9 +6103,11 @@ export const Canvas: React.FC<CanvasProps> = ({
   const requestDeleteCards = useCallback(
     (ids: string[]) => {
       if (ids.length === 0 || !canEditRoom) return;
-      if (ids.length === 1) {
+      const deletableIds = ids.filter((id) => !isCardTranslationRunning(id));
+      if (deletableIds.length === 0) return;
+      if (deletableIds.length === 1) {
         // 1 card: handleDeleteCard handles checklist sticker dialog vs direct delete
-        const single = cardsRef.current.find((c) => c.id === ids[0]);
+        const single = cardsRef.current.find((c) => c.id === deletableIds[0]);
         if (single?.type === 'sticker') {
           const listMeta = checklistStickerMapRef.current.get(single.id);
           if (listMeta) {
@@ -5484,19 +6134,19 @@ export const Canvas: React.FC<CanvasProps> = ({
           executeDeleteStickerKeepCards(single);
           return;
         }
-        executeDeleteCards(ids);
+        executeDeleteCards(deletableIds);
       } else {
         // 2 or more cards: ConfirmDialog «Удалить N карточек?» (Task 1в)
         setConfirmDialog({
           isOpen: true,
-          title: t("canvas.deleteCardsConfirmTitle", { count: ids.length }),
+          title: t("canvas.deleteCardsConfirmTitle", { count: deletableIds.length }),
           message: t("canvas.deleteCardsConfirmMessage"),
           confirmLabel: t("common.delete"),
           cancelLabel: t("common.cancel"),
           isDestructive: true,
           onConfirm: () => {
             setConfirmDialog(null);
-            executeDeleteCards(ids);
+            executeDeleteCards(deletableIds);
           },
         });
       }
@@ -5507,6 +6157,7 @@ export const Canvas: React.FC<CanvasProps> = ({
   const handleDeleteCard = useCallback(
     (id: string) => {
       if (!canEditRoom) return;
+      if (isCardTranslationRunning(id)) return;
       const target = cardsRef.current.find((c) => c.id === id);
       if (target?.type === 'sticker') {
         const listMeta = checklistStickerMapRef.current.get(target.id);
@@ -5600,6 +6251,25 @@ export const Canvas: React.FC<CanvasProps> = ({
           targetCardId: targetCardId || undefined,
           targetListId: targetListId || null,
           position: null,
+        };
+      }
+
+      // Check "Show all (N)" row on long checklists (>40 items)
+      const showAllEl = elements
+        .map((el) => (el.hasAttribute('data-checklist-show-all') ? el : el.closest('[data-checklist-show-all]')))
+        .find(Boolean) as HTMLElement | undefined;
+
+      if (showAllEl) {
+        const targetCardId = showAllEl.getAttribute('data-card-id') || showAllEl.closest('[data-card-item]')?.getAttribute('data-card-id');
+        const targetListId = showAllEl.getAttribute('data-checklist-show-all');
+        const targetCard = targetCardId ? cardsRef.current.find((c) => c.id === targetCardId) : null;
+        const tGroup = targetCard ? normalizeChecklist(targetCard.checklist).find((g) => g.id === targetListId) : null;
+        const visCount = tGroup ? (tGroup.items || []).filter((it: any) => !it.hidden).length : LONG_CHECKLIST_LIMIT;
+        return {
+          type: 'item_slot' as const,
+          targetCardId: targetCardId || undefined,
+          targetListId: targetListId || null,
+          position: visCount,
         };
       }
 
@@ -5703,7 +6373,7 @@ export const Canvas: React.FC<CanvasProps> = ({
       else if (lastClientY > window.innerHeight - margin) dy = -speed;
 
       if (dx !== 0 || dy !== 0) {
-        setTransform((prev) => ({
+        setCameraTransform((prev) => ({
           ...prev,
           x: prev.x + dx,
           y: prev.y + dy,
@@ -5861,6 +6531,16 @@ export const Canvas: React.FC<CanvasProps> = ({
         let tGroupIdx = tGroups.findIndex((g) => g.id === targetListId);
         if (tGroupIdx === -1) tGroupIdx = 0;
         const targetGroup = tGroups[tGroupIdx];
+
+        if (targetGroup) {
+          const visCount = (targetGroup.items || []).filter((it: any) => !it.hidden).length;
+          if (
+            (visiblePos !== null && visiblePos >= LONG_CHECKLIST_LIMIT) ||
+            (visiblePos === null && visCount >= LONG_CHECKLIST_LIMIT)
+          ) {
+            setChecklistExpandedLocal(userId, targetGroup.id, true);
+          }
+        }
 
         let rawPosition: number | null = null;
         if (visiblePos !== null && targetGroup) {
@@ -6430,7 +7110,21 @@ export const Canvas: React.FC<CanvasProps> = ({
         clientY: number;
       } | null = null;
 
-      const handlePointerMove = (moveEv: PointerEvent) => {
+      let dragRafId: number | null = null;
+      let latestMoveEv: PointerEvent | null = null;
+      let prevDragProjectedKey: string | null = null;
+
+      const clearDragDomTransforms = () => {
+        movingCardIds.forEach((mId) => {
+          const wrapEl = document.getElementById(`drag-wrap-${mId}`);
+          if (wrapEl) {
+            wrapEl.style.transform = '';
+            wrapEl.style.willChange = '';
+          }
+        });
+      };
+
+      const processPointerMoveFrame = (moveEv: PointerEvent) => {
         const screenDx = moveEv.clientX - startClientX;
         const screenDy = moveEv.clientY - startClientY;
 
@@ -6459,9 +7153,23 @@ export const Canvas: React.FC<CanvasProps> = ({
           const canvasDx = Math.round(screenDx / currentScale);
           const canvasDy = Math.round(screenDy / currentScale);
 
-          const tempMoved = new Map<string, { pos_x: number; pos_y: number }>();
+          // Move card/sticker DOM wrappers directly without React re-render
+          movingCardIds.forEach((mId) => {
+            const wrapEl = document.getElementById(`drag-wrap-${mId}`);
+            if (wrapEl) {
+              wrapEl.style.transform = `translate3d(${canvasDx}px, ${canvasDy}px, 0)`;
+              wrapEl.style.willChange = 'transform';
+            }
+          });
+
+          const tempMoved = new Map<string, { pos_x: number; pos_y: number; width?: number; height?: number }>();
           startPositions.forEach((start, cId) => {
-            tempMoved.set(cId, { pos_x: start.pos_x + canvasDx, pos_y: start.pos_y + canvasDy });
+            const preEff = preDragEffMap.get(cId);
+            tempMoved.set(cId, {
+              pos_x: start.pos_x + canvasDx,
+              pos_y: start.pos_y + canvasDy,
+              ...(preEff ? { width: preEff.width, height: preEff.height } : {}),
+            });
           });
 
           // Delayed target detection for card absorption into checklist or moving into card
@@ -6543,6 +7251,36 @@ export const Canvas: React.FC<CanvasProps> = ({
                           targetCardId,
                           targetListId: targetListId || null,
                           position: null,
+                          allSimple: allDraggedAreSimple,
+                          clientX: moveEv.clientX,
+                          clientY: moveEv.clientY,
+                        };
+                        break;
+                      }
+                    }
+                  }
+                }
+              }
+
+              // Priority 2.5: Check "Show all (N)" row on long checklists
+              if (!candidate) {
+                for (const el of elements) {
+                  const showAllEl = el.hasAttribute('data-checklist-show-all')
+                    ? (el as HTMLElement)
+                    : (el.closest('[data-checklist-show-all]') as HTMLElement | null);
+                  if (showAllEl) {
+                    const targetCardId = showAllEl.getAttribute('data-card-id') || showAllEl.closest('[data-card-item]')?.getAttribute('data-card-id');
+                    if (targetCardId && !movingCardIds.has(targetCardId)) {
+                      const targetCard = cardsRef.current.find((c) => c.id === targetCardId);
+                      if (targetCard && targetCard.type !== 'sticker') {
+                        const targetListId = showAllEl.getAttribute('data-checklist-show-all');
+                        const tGroup = normalizeChecklist(targetCard.checklist).find((g) => g.id === targetListId);
+                        const visCount = tGroup ? (tGroup.items || []).filter((it: any) => !it.hidden).length : LONG_CHECKLIST_LIMIT;
+                        candidate = {
+                          type: 'checklist_slot',
+                          targetCardId,
+                          targetListId: targetListId || null,
+                          position: visCount,
                           allSimple: allDraggedAreSimple,
                           clientX: moveEv.clientX,
                           clientY: moveEv.clientY,
@@ -6713,7 +7451,7 @@ export const Canvas: React.FC<CanvasProps> = ({
             }
           }
 
-          // Highlight target sticker and column insertion indicator during normal card drag
+          // Highlight target sticker, projected freeform sticker bounds, and column insertion indicator during normal card drag
           if (draggedNormalCards.length > 0 && !hasStickersOrPins) {
             const primaryCard = draggedNormalCards.find((c) => c.id === cardId) || draggedNormalCards[0];
             const pStart = startPositions.get(primaryCard.id);
@@ -6727,7 +7465,41 @@ export const Canvas: React.FC<CanvasProps> = ({
               const candidateId = colTarget
                 ? colTarget.sticker.id
                 : findStickerUnderPoint(curCenterX, curCenterY, tempMoved);
-              setHighlightedStickerId(candidateId);
+              setHighlightedStickerId((prev) => (prev === candidateId ? prev : candidateId));
+
+              if (candidateId) {
+                const targetSticker = preDragEffCards.find((s) => s.id === candidateId && s.type === 'sticker');
+                if (targetSticker && targetSticker.sticker_layout !== 'column') {
+                  const bounds = computeExpandedStickerBounds(
+                    targetSticker,
+                    preDragEffCards,
+                    tempMoved,
+                    draggedNormalCards.map((c) => c.id)
+                  );
+                  if (bounds.changed) {
+                    const key = `${candidateId}:${bounds.pos_x}:${bounds.pos_y}:${bounds.width}:${bounds.height}`;
+                    if (key !== prevDragProjectedKey) {
+                      prevDragProjectedKey = key;
+                      setDragProjectedBounds({
+                        stickerId: candidateId,
+                        pos_x: bounds.pos_x,
+                        pos_y: bounds.pos_y,
+                        width: bounds.width,
+                        height: bounds.height,
+                      });
+                    }
+                  } else if (prevDragProjectedKey !== null) {
+                    prevDragProjectedKey = null;
+                    setDragProjectedBounds(null);
+                  }
+                } else if (prevDragProjectedKey !== null) {
+                  prevDragProjectedKey = null;
+                  setDragProjectedBounds(null);
+                }
+              } else if (prevDragProjectedKey !== null) {
+                prevDragProjectedKey = null;
+                setDragProjectedBounds(null);
+              }
 
               if (canEditRoom && colTarget && !activeCardDragHoverTargetRef.current) {
                 const ind = computeColumnInsertion(colTarget.sticker, colTarget.refY);
@@ -6755,37 +7527,37 @@ export const Canvas: React.FC<CanvasProps> = ({
               }
             }
           } else {
-            setHighlightedStickerId(null);
+            setHighlightedStickerId((prev) => (prev === null ? null : null));
+            if (prevDragProjectedKey !== null) {
+              prevDragProjectedKey = null;
+              setDragProjectedBounds(null);
+            }
             setColumnDropIndicator((prev) => (prev === null ? null : null));
           }
+        }
+      };
 
-          setCards((prev) =>
-            prev.map((c) => {
-              const start = startPositions.get(c.id);
-              if (!start) return c;
-              return {
-                ...c,
-                pos_x: start.pos_x + canvasDx,
-                pos_y: start.pos_y + canvasDy,
-              };
-            })
-          );
-
-          setSharedPins((prev) =>
-            prev.map((pin) => {
-              const start = startPositions.get(pin.id);
-              if (!start) return pin;
-              return {
-                ...pin,
-                pos_x: start.pos_x + canvasDx,
-                pos_y: start.pos_y + canvasDy,
-              };
-            })
-          );
+      const handlePointerMove = (moveEv: PointerEvent) => {
+        latestMoveEv = moveEv;
+        if (!hasMoved) {
+          const dist = Math.hypot(moveEv.clientX - startClientX, moveEv.clientY - startClientY);
+          if (dist < 6) return;
+        }
+        if (dragRafId === null) {
+          dragRafId = requestAnimationFrame(() => {
+            dragRafId = null;
+            if (latestMoveEv) {
+              processPointerMoveFrame(latestMoveEv);
+            }
+          });
         }
       };
 
       const handlePointerUp = async (upEv: PointerEvent) => {
+        if (dragRafId !== null) {
+          cancelAnimationFrame(dragRafId);
+          dragRafId = null;
+        }
         window.removeEventListener('pointermove', handlePointerMove);
         window.removeEventListener('pointerup', handlePointerUp);
         window.removeEventListener('pointercancel', handlePointerUp);
@@ -6793,6 +7565,7 @@ export const Canvas: React.FC<CanvasProps> = ({
         draggingCardIdsRef.current.clear();
         setDraggingCardIds(new Set());
         setHighlightedStickerId(null);
+        setDragProjectedBounds(null);
         setColumnDropIndicator(null);
 
         if (hoverTimer) {
@@ -6804,6 +7577,7 @@ export const Canvas: React.FC<CanvasProps> = ({
         setActiveCardDragHoverTarget(null);
 
         if (!hasMoved) {
+          clearDragDomTransforms();
           // г) Клик без модификаторов по карточке внутри группы на pointerup сужает выделение до неё одной (как в Figma).
           if (shouldNarrowOnPointerUp) {
             setSelectedCardIds(new Set([cardId]));
@@ -6849,11 +7623,16 @@ export const Canvas: React.FC<CanvasProps> = ({
 
                 const group = currentGroups[targetGroupIdx];
                 const existingItems = group.items || [];
-                if (dropHoverTarget.position !== undefined && dropHoverTarget.position !== null && group) {
-                  rawPosition = visibleToRawPosition(group, dropHoverTarget.position);
-                } else if (group) {
-                  const visCount = existingItems.filter((it: any) => !it.hidden).length;
-                  rawPosition = visibleToRawPosition(group, visCount);
+                const visCount = existingItems.filter((it: any) => !it.hidden).length;
+                const targetVisPos =
+                  dropHoverTarget.position !== undefined && dropHoverTarget.position !== null
+                    ? dropHoverTarget.position
+                    : visCount;
+                if (group) {
+                  rawPosition = visibleToRawPosition(group, targetVisPos);
+                  if (targetVisPos >= LONG_CHECKLIST_LIMIT && visCount + movingCards.length > LONG_CHECKLIST_LIMIT) {
+                    setChecklistExpandedLocal(userId, group.id, true);
+                  }
                 }
 
                 const pos = (rawPosition !== null && rawPosition !== undefined)
@@ -6870,6 +7649,7 @@ export const Canvas: React.FC<CanvasProps> = ({
                   idx === targetGroupIdx ? { ...g, items: updatedItems } : g
                 );
 
+                clearDragDomTransforms();
                 setCards((prev) =>
                   prev
                     .filter((c) => !movingCardIds.has(c.id))
@@ -6883,6 +7663,8 @@ export const Canvas: React.FC<CanvasProps> = ({
                 setSelectedCardId((prev) => (prev && movingCardIds.has(prev) ? null : prev));
                 draggingCardIdsRef.current.clear();
                 setDraggingCardIds(new Set());
+              } else {
+                clearDragDomTransforms();
               }
 
               pendingCardsRef.current.add(dropHoverTarget.targetCardId);
@@ -6924,6 +7706,7 @@ export const Canvas: React.FC<CanvasProps> = ({
                 userId,
               });
 
+              clearDragDomTransforms();
               // Immediately remove moved cards from local state and selection
               setCards((prev) => prev.filter((c) => !movingCardIds.has(c.id)));
               setSelectedCardIds((prev) => {
@@ -6950,6 +7733,7 @@ export const Canvas: React.FC<CanvasProps> = ({
               return;
             } catch (err: any) {
               console.error('Failed to move cards inside card:', err);
+              clearDragDomTransforms();
               setCards((prev) =>
                 prev.map((c) => preDragRawCardsMap.get(c.id) || c)
               );
@@ -6970,13 +7754,7 @@ export const Canvas: React.FC<CanvasProps> = ({
         const canvasDy = Math.round(screenDy / currentScale);
 
         if (canvasDx === 0 && canvasDy === 0) {
-          setCards((prev) => prev.map((c) => preDragRawCardsMap.get(c.id) || c));
-          setSharedPins((prev) =>
-            prev.map((pin) => {
-              const start = startPositions.get(pin.id);
-              return start ? { ...pin, pos_x: start.pos_x, pos_y: start.pos_y } : pin;
-            })
-          );
+          clearDragDomTransforms();
           return;
         }
 
@@ -7045,7 +7823,7 @@ export const Canvas: React.FC<CanvasProps> = ({
                   newOrder.every((c, idx) => c.id === existingOrdered[idx].id);
 
                 if (isNoOpOrder) {
-                  setCards((prev) => prev.map((c) => preDragRawCardsMap.get(c.id) || c));
+                  clearDragDomTransforms();
                   return;
                 }
 
@@ -7156,6 +7934,7 @@ export const Canvas: React.FC<CanvasProps> = ({
                   curY += effH + COLUMN_CARD_GAP;
                 }
 
+                clearDragDomTransforms();
                 setCards((prev) =>
                   prev.map((c) => {
                     const mv = colOptimisticMoves.get(c.id);
@@ -7409,8 +8188,12 @@ export const Canvas: React.FC<CanvasProps> = ({
           });
         }
 
-        if (normalMoves.length === 0 && pinMoves.length === 0 && extractOps.length === 0) return;
+        if (normalMoves.length === 0 && pinMoves.length === 0 && extractOps.length === 0) {
+          clearDragDomTransforms();
+          return;
+        }
 
+        clearDragDomTransforms();
         // Локальный стейт обновляется сразу (оптимистично)
         if (normalMoves.length > 0 || extractOps.length > 0) {
           const movesById = new Map(normalMoves.map((item) => [item.id, item]));
@@ -7689,13 +8472,56 @@ export const Canvas: React.FC<CanvasProps> = ({
 
       const { data: updatedCards, error: fetchErr } = await supabase
         .from('cards')
-        .select('*, labels:label_id(name, color)')
+        .select(CARD_COLUMNS_WITH_LABEL)
         .eq('room_id', currentRoomId)
         .is('deleted_at', null)
-        .order('created_at', { ascending: true });
+        .order('created_at', { ascending: true })
+        .returns<Card[]>();
 
       if (!fetchErr && updatedCards) {
-        setCards(updatedCards);
+        setCards((prev) => {
+          const prevMap = new Map(prev.map((c) => [c.id, c]));
+          return updatedCards.map((c) => {
+            const existing = prevMap.get(c.id);
+            if (existing && existing.attachments !== undefined) {
+              return {
+                ...c,
+                media: existing.media,
+                attachments: existing.attachments,
+                coverDisabled: existing.coverDisabled,
+              };
+            }
+            return c;
+          });
+        });
+        const groupedIds = updatedCards
+          .filter((c) => c.type !== 'sticker' && c.id)
+          .map((c) => c.id);
+        if (groupedIds.length > 0) {
+          groupedIds.forEach((id) => requestedAttachmentCardIdsRef.current.add(id));
+          fetchAttachmentsForCards(groupedIds, t('card.attachmentDefaultName'))
+            .then((attMap) => {
+              groupedIds.forEach((id) => {
+                if (attMap[id] === undefined) {
+                  requestedAttachmentCardIdsRef.current.delete(id);
+                }
+              });
+              setCards((prev) =>
+                prev.map((c) => {
+                  const list = attMap[c.id];
+                  if (list === undefined) return c;
+                  return {
+                    ...c,
+                    attachments: list,
+                    media: list[0] || null,
+                  };
+                })
+              );
+            })
+            .catch(() => {
+              groupedIds.forEach((id) => requestedAttachmentCardIdsRef.current.delete(id));
+            });
+        }
       }
 
       const newCardId = (data as any)?.new_card_id;
@@ -7983,7 +8809,7 @@ export const Canvas: React.FC<CanvasProps> = ({
   const handleBulkAlignGrid = useCallback(() => applyCardArrangement('grid'), [applyCardArrangement]);
 
   const handleBulkDuplicate = useCallback(async () => {
-    const selected = cards.filter((c) => (selectedCardIds.has(c.id) || c.id === selectedCardId) && c.type !== 'sticker');
+    const selected = cards.filter((c) => selectedCardIds.has(c.id) || c.id === selectedCardId);
     if (selected.length === 0 || !currentRoomId) return;
 
     if (isOfflineDemo) {
@@ -7994,7 +8820,12 @@ export const Canvas: React.FC<CanvasProps> = ({
     const supabase = getSupabase();
     if (!supabase) return;
 
-    const cardIds = selected.map((c) => c.id);
+    const selectedStickerIds = new Set(
+      selected.filter((c) => c.type === 'sticker').map((c) => c.id)
+    );
+    const cardIds = selected
+      .filter((c) => c.type === 'sticker' || !c.sticker_id || !selectedStickerIds.has(c.sticker_id))
+      .map((c) => c.id);
     setSyncStatus('saving');
 
     try {
@@ -8015,6 +8846,7 @@ export const Canvas: React.FC<CanvasProps> = ({
         : (Array.isArray(resObj.pairs) ? resObj.pairs.map((p: any) => p.new_id).filter(Boolean) : []);
 
       await reloadCurrentRoomCards();
+      await updateParentChecklistStickerIds();
 
       if (newCardIds.length > 0) {
         setSelectedCardIds(new Set(newCardIds));
@@ -8032,7 +8864,243 @@ export const Canvas: React.FC<CanvasProps> = ({
     } finally {
       setSyncStatus('synced');
     }
-  }, [cards, selectedCardIds, selectedCardId, currentRoomId, isOfflineDemo, userId, reloadCurrentRoomCards, showToast, checkActionLogState, handleUndo]);
+  }, [cards, selectedCardIds, selectedCardId, currentRoomId, isOfflineDemo, userId, reloadCurrentRoomCards, updateParentChecklistStickerIds, showToast, checkActionLogState, handleUndo, t]);
+
+  const currentBreadcrumb = breadcrumbs.length > 0 ? breadcrumbs[breadcrumbs.length - 1] : null;
+  const parentBreadcrumb = breadcrumbs.length >= 2 ? breadcrumbs[breadcrumbs.length - 2] : null;
+  const canMoveUp = Boolean(
+    canEditRoom &&
+    !isPersonalRoot &&
+    currentRoomId &&
+    breadcrumbs.length >= 2 &&
+    currentBreadcrumb?.roomId === currentRoomId &&
+    !currentBreadcrumb?.isShared &&
+    parentBreadcrumb?.roomId
+  );
+
+  const handleMoveCardsUp = useCallback(() => {
+    const selected = cards.filter((c) => selectedCardIds.has(c.id) || c.id === selectedCardId);
+    if (!canMoveUp || selected.length === 0 || !currentRoomId || !parentBreadcrumb?.roomId) return;
+
+    const selectedStickers = selected.filter((c) => c.type === 'sticker');
+    const selectedStickerIds = new Set(selectedStickers.map((s) => s.id));
+    const rpcCardIds = selected
+      .filter((c) => c.type === 'sticker' || !c.sticker_id || !selectedStickerIds.has(c.sticker_id))
+      .map((c) => c.id);
+
+    const stickersWithMembers = selectedStickers.filter((s) =>
+      cards.some((c) => c.type !== 'sticker' && !c.deleted_at && c.sticker_id === s.id)
+    );
+
+    const hasChecklistListSticker = selectedStickers.some((s) =>
+      checklistStickerMapRef.current.has(s.id)
+    );
+    const hasStandaloneChecklistItems = selected.some(
+      (c) =>
+        c.type !== 'sticker' &&
+        (!c.sticker_id || !selectedStickerIds.has(c.sticker_id)) &&
+        checklistCardToItemMapRef.current.has(c.id)
+    );
+    const hasMemberChecklistItems = cards.some(
+      (c) =>
+        c.type !== 'sticker' &&
+        !c.deleted_at &&
+        c.sticker_id &&
+        selectedStickerIds.has(c.sticker_id) &&
+        checklistCardToItemMapRef.current.has(c.id)
+    );
+
+    const warningMessage =
+      hasChecklistListSticker && !hasStandaloneChecklistItems
+        ? t('selectionMenu.moveUpListStickerWarning')
+        : hasChecklistListSticker || hasStandaloneChecklistItems || hasMemberChecklistItems
+        ? t('selectionMenu.moveUpChecklistWarning')
+        : undefined;
+
+    const dialogTitle =
+      selected.length === 1 && selectedStickers.length === 1
+        ? t('selectionMenu.moveUpConfirmStickerTitle', {
+            title: selectedStickers[0].title || t('sticker.defaultTitle'),
+            roomTitle: parentBreadcrumb.title || '',
+          })
+        : t('selectionMenu.moveUpConfirmTitle', {
+            count: selected.length,
+            roomTitle: parentBreadcrumb.title || '',
+          });
+
+    const executeMoveUp = async (withMembers: boolean) => {
+      setConfirmDialog(null);
+
+      if (isOfflineDemo) {
+        showToast(t('toasts.moveUpOnlyOnline'));
+        return;
+      }
+
+      const supabase = getSupabase();
+      if (!supabase) return;
+
+      const effCards = effectiveCardsRef.current;
+      const pMoves = !withMembers
+        ? effCards
+            .filter(
+              (c) =>
+                c.type !== 'sticker' &&
+                !c.deleted_at &&
+                c.sticker_id &&
+                selectedStickerIds.has(c.sticker_id)
+            )
+            .map((m) => ({
+              id: m.id,
+              pos_x: Math.round(m.pos_x),
+              pos_y: Math.round(m.pos_y),
+              width: Math.round(m.width || 240),
+              height: Math.round(m.height || (m.type === 'task' ? 110 : 80)),
+            }))
+        : [];
+
+      setSyncStatus('saving');
+      try {
+        const { data, error } = await supabase.rpc('move_cards_up', {
+          card_ids: rpcCardIds,
+          requesting_user_id: userId,
+          p_log_room: currentRoomId,
+          p_with_members: withMembers,
+          p_moves: pMoves,
+        });
+
+        if (error) {
+          console.error('move_cards_up RPC error:', error);
+          showToast(translateDbError(error));
+          return;
+        }
+
+        const resObj = (data || {}) as any;
+        const targetRoomId: string = resObj.target_room_id || parentBreadcrumb.roomId;
+        const doorCardId: string | null = resObj.door_card_id || null;
+
+        const directSet = new Set(rpcCardIds);
+        const moveMap = new Map(pMoves.map((mv) => [mv.id, mv]));
+        const allRemovedIds = new Set<string>();
+        cardsRef.current.forEach((c) => {
+          if (
+            directSet.has(c.id) ||
+            (withMembers && c.sticker_id && selectedStickerIds.has(c.sticker_id))
+          ) {
+            allRemovedIds.add(c.id);
+          }
+        });
+
+        const applyLocalMoveUp = (list: Card[]) =>
+          list
+            .filter((c) => !allRemovedIds.has(c.id))
+            .map((c) => {
+              if (!withMembers) {
+                const mv = moveMap.get(c.id);
+                if (mv) {
+                  return {
+                    ...c,
+                    pos_x: mv.pos_x,
+                    pos_y: mv.pos_y,
+                    width: mv.width,
+                    height: mv.height,
+                    sticker_id: null,
+                  };
+                }
+                if (c.sticker_id && selectedStickerIds.has(c.sticker_id)) {
+                  return { ...c, sticker_id: null };
+                }
+              }
+              return c;
+            });
+
+        setCards((prev) => applyLocalMoveUp(prev));
+        setSelectedCardIds(new Set());
+        setSelectedCardId(null);
+
+        if (selectedStickerIds.size > 0) {
+          setParentChecklistGroups((prev) =>
+            prev.filter((g) => !g.sticker_id || !selectedStickerIds.has(g.sticker_id))
+          );
+        }
+
+        const curCache = getRoomMemoryCache(currentRoomId);
+        if (curCache) {
+          curCache.cards = applyLocalMoveUp(curCache.cards);
+          curCache.savedAt = Date.now();
+          setRoomMemoryCache(currentRoomId, curCache);
+        }
+        if (targetRoomId) {
+          roomMemoryCache.delete(targetRoomId);
+        }
+
+        await updateParentChecklistStickerIds();
+        checkActionLogState();
+
+        const focusCardIds = Array.from(allRemovedIds);
+        showToast(
+          t('toasts.movedUp'),
+          handleUndo,
+          t('toasts.undoAction'),
+          targetRoomId
+            ? () => {
+                pendingMultiCardFocusRef.current = {
+                  roomId: targetRoomId,
+                  cardIds: focusCardIds,
+                  fallbackCardId: doorCardId,
+                };
+                roomMemoryCache.delete(targetRoomId);
+                handleNavigateBreadcrumbRef.current(targetRoomId);
+              }
+            : undefined,
+          targetRoomId ? t('toasts.goAction') : undefined
+        );
+      } catch (err: any) {
+        console.error('Move cards up error:', err);
+        showToast(translateDbError(err));
+      } finally {
+        setSyncStatus('synced');
+      }
+    };
+
+    if (stickersWithMembers.length > 0) {
+      setConfirmDialog({
+        isOpen: true,
+        title: dialogTitle,
+        message: warningMessage,
+        secondaryLabel: t('selectionMenu.moveUpStickerOnly'),
+        secondaryIsDestructive: false,
+        confirmLabel: t('selectionMenu.moveUpWithContents'),
+        cancelLabel: t('common.cancel'),
+        isDestructive: false,
+        onSecondary: () => executeMoveUp(false),
+        onConfirm: () => executeMoveUp(true),
+      });
+    } else {
+      setConfirmDialog({
+        isOpen: true,
+        title: dialogTitle,
+        message: warningMessage,
+        confirmLabel: t('selectionMenu.moveUpConfirmButton'),
+        cancelLabel: t('common.cancel'),
+        isDestructive: false,
+        onConfirm: () => executeMoveUp(true),
+      });
+    }
+  }, [
+    cards,
+    selectedCardIds,
+    selectedCardId,
+    canMoveUp,
+    currentRoomId,
+    parentBreadcrumb,
+    isOfflineDemo,
+    userId,
+    showToast,
+    handleUndo,
+    updateParentChecklistStickerIds,
+    checkActionLogState,
+    t,
+  ]);
 
   const handleBulkDelete = useCallback(() => {
     const selected = cards.filter((c) => selectedCardIds.has(c.id) || c.id === selectedCardId);
@@ -8426,6 +9494,11 @@ export const Canvas: React.FC<CanvasProps> = ({
           return;
         }
         if (activeTool !== 'select') {
+          if (stickerDrawHighlightRafRef.current !== null) {
+            cancelAnimationFrame(stickerDrawHighlightRafRef.current);
+            stickerDrawHighlightRafRef.current = null;
+          }
+          setStickerCaptureHighlightIds((prev) => (prev.size === 0 ? prev : new Set()));
           setActiveTool('select');
           setStickerDrawBox(null);
           return;
@@ -8564,7 +9637,7 @@ export const Canvas: React.FC<CanvasProps> = ({
   }, [handleShowAllCards, handleFocusOnCard, handleUndo, handleRedo]);
 
   const zoomIn = () => {
-    setTransform((prev) => {
+    setCameraTransform((prev) => {
       const newScale = Math.min(prev.scale * 1.25, 2.5);
       const cx = window.innerWidth / 2;
       const cy = window.innerHeight / 2;
@@ -8577,7 +9650,7 @@ export const Canvas: React.FC<CanvasProps> = ({
   };
 
   const zoomOut = () => {
-    setTransform((prev) => {
+    setCameraTransform((prev) => {
       const newScale = Math.max(prev.scale / 1.25, 0.2);
       const cx = window.innerWidth / 2;
       const cy = window.innerHeight / 2;
@@ -8593,11 +9666,12 @@ export const Canvas: React.FC<CanvasProps> = ({
     handleShowAllCards();
   };
 
-  // Background dot grid
+  // Background dot grid (live DOM updated via transformRef)
   const dotSize = 1;
-  const gridSpacing = 28 * transform.scale;
-  const bgOffsetX = ((transform.x % gridSpacing) + gridSpacing) % gridSpacing;
-  const bgOffsetY = ((transform.y % gridSpacing) + gridSpacing) % gridSpacing;
+  const liveCam = transformRef.current;
+  const gridSpacing = 28 * liveCam.scale;
+  const bgOffsetX = ((liveCam.x % gridSpacing) + gridSpacing) % gridSpacing;
+  const bgOffsetY = ((liveCam.y % gridSpacing) + gridSpacing) % gridSpacing;
 
   // Batch media files creation from drag & drop or paste on canvas
   const handleBatchCreateMediaFiles = async (
@@ -8659,6 +9733,7 @@ export const Canvas: React.FC<CanvasProps> = ({
       placeholderId: string;
       data?: RawMediaUploadResult;
       error?: string;
+      status?: number;
     }> = [];
 
     // Parallel upload of files in storage
@@ -8670,11 +9745,15 @@ export const Canvas: React.FC<CanvasProps> = ({
             prev.map((p) => (p.id === phId ? { ...p, progress: 30 } : p))
           );
 
-          const res = await uploadRawMedia(file, (percent) => {
-            setUploadPlaceholders((prev) =>
-              prev.map((p) => (p.id === phId ? { ...p, progress: percent } : p))
-            );
-          });
+          const res = await uploadRawMedia(
+            file,
+            (percent) => {
+              setUploadPlaceholders((prev) =>
+                prev.map((p) => (p.id === phId ? { ...p, progress: percent } : p))
+              );
+            },
+            currentRoomId
+          );
 
           setUploadPlaceholders((prev) =>
             prev.map((p) => (p.id === phId ? { ...p, progress: 95 } : p))
@@ -8683,7 +9762,12 @@ export const Canvas: React.FC<CanvasProps> = ({
           uploadResults.push({ file, placeholderId: phId, data: res });
         } catch (err: any) {
           console.error(`Failed to upload ${file.name}:`, err);
-          uploadResults.push({ file, placeholderId: phId, error: err.message || 'Upload error' });
+          uploadResults.push({
+            file,
+            placeholderId: phId,
+            error: err.message || 'Upload error',
+            status: typeof err?.status === 'number' ? err.status : undefined,
+          });
         }
       })
     );
@@ -8692,8 +9776,13 @@ export const Canvas: React.FC<CanvasProps> = ({
     const failed = uploadResults.filter((r) => r.error || !r.data);
 
     if (failed.length > 0) {
-      const failedNames = failed.map((f) => f.file.name).join(', ');
-      showToast(t('toasts.uploadFailedFiles', { files: failedNames }));
+      const handledByGlobalToast = failed.every(
+        (f) => f.status === 401 || f.status === 403 || f.status === 413
+      );
+      if (!handledByGlobalToast) {
+        const failedNames = failed.map((f) => f.file.name).join(', ');
+        showToast(t('toasts.uploadFailedFiles', { files: failedNames }));
+      }
     }
 
     if (successful.length === 0) {
@@ -8760,7 +9849,6 @@ export const Canvas: React.FC<CanvasProps> = ({
             fileBase64: item?.data?.fileBase64,
             contentType: item?.data?.content_type,
             roomId: currentRoomId,
-            userId: currentUserId,
           }).catch((err) => {
             console.warn(`triggerAttachmentProcess failed for attachment ${attId}:`, err);
           });
@@ -8803,8 +9891,9 @@ export const Canvas: React.FC<CanvasProps> = ({
 
     const clientX = e.clientX;
     const clientY = e.clientY;
-    const canvasX = Math.round((clientX - transform.x) / transform.scale);
-    const canvasY = Math.round((clientY - transform.y) / transform.scale);
+    const curTrDrag = transformRef.current;
+    const canvasX = Math.round((clientX - curTrDrag.x) / curTrDrag.scale);
+    const canvasY = Math.round((clientY - curTrDrag.y) / curTrDrag.scale);
 
     let count = 1;
     if (e.dataTransfer.items && e.dataTransfer.items.length > 0) {
@@ -8850,8 +9939,9 @@ export const Canvas: React.FC<CanvasProps> = ({
 
     const clientX = e.clientX;
     const clientY = e.clientY;
-    const canvasX = Math.round((clientX - transform.x) / transform.scale);
-    const canvasY = Math.round((clientY - transform.y) / transform.scale);
+    const curTrDrop = transformRef.current;
+    const canvasX = Math.round((clientX - curTrDrop.x) / curTrDrop.scale);
+    const canvasY = Math.round((clientY - curTrDrop.y) / curTrDrop.scale);
 
     const targetStickerId = findStickerAtCanvasCoords(canvasX, canvasY);
 
@@ -9046,7 +10136,9 @@ export const Canvas: React.FC<CanvasProps> = ({
           showToast(t('toasts.insertedIntoTarget', { title: singleTargetCard.title || t('card.card', { defaultValue: 'card' }) }), handleUndo);
         } catch (err: any) {
           console.error('Failed to attach files to card:', err);
-          showToast(err?.message ? `${t('toasts.tableAttachError')}: ${translateDbError(err)}` : t('toasts.tableAttachError'));
+          if (!(err?.status === 401 || err?.status === 403 || err?.status === 413)) {
+            showToast(err?.isUserFacing ? err.message : (err?.message ? `${t('toasts.tableAttachError')}: ${translateDbError(err)}` : t('toasts.tableAttachError')));
+          }
         }
         return;
       }
@@ -9133,6 +10225,24 @@ export const Canvas: React.FC<CanvasProps> = ({
     setPreviewAttachment(att);
   }, []);
 
+  const handleAttachmentsLoaded = useCallback((cardId: string, list: CardAttachment[]) => {
+    setCards((prev) =>
+      prev.map((c) =>
+        c.id === cardId ? { ...c, attachments: list, media: list[0] || null } : c
+      )
+    );
+    const roomId = currentRoomIdRef.current;
+    if (roomId) {
+      const entry = getRoomMemoryCache(roomId);
+      if (entry) {
+        entry.cards = entry.cards.map((c) =>
+          c.id === cardId ? { ...c, attachments: list, media: list[0] || null } : c
+        );
+        setRoomMemoryCache(roomId, entry);
+      }
+    }
+  }, []);
+
   const handleClearCapturedSnapshotBlob = useCallback(() => {
     setCapturedSnapshotBlob(null);
   }, []);
@@ -9161,54 +10271,144 @@ export const Canvas: React.FC<CanvasProps> = ({
     handleOpenSharedRoom(card as SharedPinCard, domRect || undefined);
   }, [handleOpenSharedRoom]);
 
-  // Viewport culling when room has more than 60 cards:
-  // Renders cards/stickers intersecting viewport expanded by 1 screen in each direction.
-  // Always renders selected, dragging, and actively editing cards.
-  const totalItemsCount = cards.length + sharedPins.length;
+  // Always-on viewport culling (expanded by 1 viewport in every direction from committedTransform).
+  // Always keeps selected, dragging, editing, newly created, snapshot target, highlighted sticker, and new pins.
+  const expandedViewportBounds = useMemo(() => {
+    const curScale = committedTransform.scale || 1;
+    const curX = committedTransform.x;
+    const curY = committedTransform.y;
+    return {
+      minX: (-viewportSize.w - curX) / curScale,
+      maxX: (2 * viewportSize.w - curX) / curScale,
+      minY: (-viewportSize.h - curY) / curScale,
+      maxY: (2 * viewportSize.h - curY) / curScale,
+    };
+  }, [committedTransform.x, committedTransform.y, committedTransform.scale, viewportSize.w, viewportSize.h]);
 
-  const isCardInExpandedViewport = useCallback((item: Card | SharedPinCard) => {
-    const viewportW = typeof window !== 'undefined' ? window.innerWidth : 1920;
-    const viewportH = typeof window !== 'undefined' ? window.innerHeight : 1080;
-    const curScale = transform.scale;
-    const curX = transform.x;
-    const curY = transform.y;
+  const membersByStickerId = useMemo(() => {
+    const map = new Map<string, Card[]>();
+    for (const c of normalCards) {
+      if (c.deleted_at || !c.sticker_id) continue;
+      let list = map.get(c.sticker_id);
+      if (!list) {
+        list = [];
+        map.set(c.sticker_id, list);
+      }
+      list.push(c);
+    }
+    return map;
+  }, [normalCards]);
 
-    const viewMinX = (-viewportW - curX) / curScale;
-    const viewMaxX = (2 * viewportW - curX) / curScale;
-    const viewMinY = (-viewportH - curY) / curScale;
-    const viewMaxY = (2 * viewportH - curY) / curScale;
+  const visibleStickers = useMemo(() => {
+    const { minX, maxX, minY, maxY } = expandedViewportBounds;
+    return stickerCards
+      .filter((s) => {
+        if (
+          selectedCardIds.has(s.id) ||
+          selectedCardId === s.id ||
+          draggingCardIds.has(s.id) ||
+          editingCardIds.has(s.id) ||
+          s.id === highlightedStickerId ||
+          animatingCardIds.has(s.id)
+        ) {
+          return true;
+        }
+        const w = s.width || 480;
+        const h = s.height || 320;
+        return s.pos_x <= maxX && s.pos_x + w >= minX && s.pos_y <= maxY && s.pos_y + h >= minY;
+      })
+      .sort((a, b) => {
+        const areaA = (a.width || 480) * (a.height || 320);
+        const areaB = (b.width || 480) * (b.height || 320);
+        return areaB - areaA;
+      });
+  }, [
+    stickerCards,
+    expandedViewportBounds,
+    selectedCardIds,
+    selectedCardId,
+    draggingCardIds,
+    editingCardIds,
+    highlightedStickerId,
+    animatingCardIds,
+  ]);
 
-    const w = item.width || 240;
-    const h = item.height || 160;
-    const right = item.pos_x + w;
-    const bottom = item.pos_y + h;
+  const visibleNormalCards = useMemo(() => {
+    const { minX, maxX, minY, maxY } = expandedViewportBounds;
+    return normalCards.filter((c) => {
+      if (
+        selectedCardIds.has(c.id) ||
+        selectedCardId === c.id ||
+        draggingCardIds.has(c.id) ||
+        editingCardIds.has(c.id) ||
+        c.id === newlyCreatedCardId ||
+        c.id === snapshotTargetCardId ||
+        stickerCaptureHighlightIds.has(c.id) ||
+        animatingCardIds.has(c.id)
+      ) {
+        return true;
+      }
+      const w = c.width || 240;
+      const h = c.height || 160;
+      return c.pos_x <= maxX && c.pos_x + w >= minX && c.pos_y <= maxY && c.pos_y + h >= minY;
+    });
+  }, [
+    normalCards,
+    expandedViewportBounds,
+    selectedCardIds,
+    selectedCardId,
+    draggingCardIds,
+    editingCardIds,
+    newlyCreatedCardId,
+    snapshotTargetCardId,
+    stickerCaptureHighlightIds,
+    animatingCardIds,
+  ]);
 
-    return item.pos_x <= viewMaxX && right >= viewMinX && item.pos_y <= viewMaxY && bottom >= viewMinY;
-  }, [transform.x, transform.y, transform.scale]);
+  const visibleSharedPins = useMemo(() => {
+    const { minX, maxX, minY, maxY } = expandedViewportBounds;
+    return sharedPins.filter((pin) => {
+      if (
+        selectedCardIds.has(pin.id) ||
+        selectedCardId === pin.id ||
+        draggingCardIds.has(pin.id) ||
+        editingCardIds.has(pin.id) ||
+        pin.isNewlyPlaced ||
+        pin.pos_x === null ||
+        pin.pos_y === null
+      ) {
+        return true;
+      }
+      const w = pin.width || 240;
+      const h = pin.height || 160;
+      return pin.pos_x <= maxX && pin.pos_x + w >= minX && pin.pos_y <= maxY && pin.pos_y + h >= minY;
+    });
+  }, [
+    sharedPins,
+    expandedViewportBounds,
+    selectedCardIds,
+    selectedCardId,
+    draggingCardIds,
+    editingCardIds,
+  ]);
 
-  const shouldRenderNormalCard = useCallback((c: Card) => {
-    if (totalItemsCount <= 60) return true;
-    if (selectedCardIds.has(c.id) || selectedCardId === c.id) return true;
-    if (draggingCardIds.has(c.id)) return true;
-    if (c.id === newlyCreatedCardId || c.id === snapshotTargetCardId) return true;
-    return isCardInExpandedViewport(c);
-  }, [totalItemsCount, selectedCardIds, selectedCardId, draggingCardIds, newlyCreatedCardId, snapshotTargetCardId, isCardInExpandedViewport]);
-
-  const shouldRenderSharedPin = useCallback((pin: SharedPinCard) => {
-    if (totalItemsCount <= 60) return true;
-    if (selectedCardIds.has(pin.id) || selectedCardId === pin.id) return true;
-    if (draggingCardIds.has(pin.id)) return true;
-    if (pin.isNewlyPlaced || pin.pos_x === null || pin.pos_y === null) return true;
-    return isCardInExpandedViewport(pin);
-  }, [totalItemsCount, selectedCardIds, selectedCardId, draggingCardIds, isCardInExpandedViewport]);
-
-  const shouldRenderSticker = useCallback((s: Card) => {
-    if (totalItemsCount <= 60) return true;
-    if (selectedCardIds.has(s.id) || selectedCardId === s.id) return true;
-    if (draggingCardIds.has(s.id)) return true;
-    if (s.id === highlightedStickerId) return true;
-    return isCardInExpandedViewport(s);
-  }, [totalItemsCount, selectedCardIds, selectedCardId, draggingCardIds, highlightedStickerId, isCardInExpandedViewport]);
+  const updateEditingCardFromDom = useCallback(() => {
+    const activeEl = document.activeElement as HTMLElement | null;
+    let activeId: string | null = null;
+    if (
+      activeEl &&
+      cardsContainerRef.current?.contains(activeEl) &&
+      (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA' || activeEl.isContentEditable)
+    ) {
+      const cardEl = activeEl.closest('[data-card-id], [data-sticker-id]') as HTMLElement | null;
+      activeId = cardEl?.getAttribute('data-card-id') || cardEl?.getAttribute('data-sticker-id') || null;
+    }
+    setEditingCardIds((prev) => {
+      if (!activeId) return prev.size === 0 ? prev : new Set();
+      if (prev.size === 1 && prev.has(activeId)) return prev;
+      return new Set([activeId]);
+    });
+  }, []);
 
   const currentRoomTitle = breadcrumbs[breadcrumbs.length - 1]?.title || t('common.canvas', { defaultValue: 'Canvas' });
 
@@ -9273,10 +10473,10 @@ export const Canvas: React.FC<CanvasProps> = ({
         <div
           className="fixed pointer-events-none z-50 rounded-2xl border-2 border-dashed border-indigo-500/80 bg-white/70 shadow-xl backdrop-blur-xs flex flex-col items-center justify-center transition-none"
           style={{
-            left: `${canvasFileDragOver.clientX - 120 * transform.scale}px`,
-            top: `${canvasFileDragOver.clientY - 80 * transform.scale}px`,
-            width: `${240 * transform.scale}px`,
-            height: `${160 * transform.scale}px`,
+            left: `${canvasFileDragOver.clientX - 120 * transformRef.current.scale}px`,
+            top: `${canvasFileDragOver.clientY - 80 * transformRef.current.scale}px`,
+            width: `${240 * transformRef.current.scale}px`,
+            height: `${160 * transformRef.current.scale}px`,
           }}
         >
           <div className="flex items-center gap-1.5 px-3 py-1 rounded-full bg-neutral-900/85 text-white text-xs font-semibold shadow-xs">
@@ -9366,8 +10566,10 @@ export const Canvas: React.FC<CanvasProps> = ({
       <div
         ref={cardsContainerRef}
         data-canvas-bg="true"
+        onFocusCapture={updateEditingCardFromDom}
+        onBlurCapture={() => queueMicrotask(updateEditingCardFromDom)}
         style={{
-          transform: `translate3d(${transform.x}px, ${transform.y}px, 0) scale(${transform.scale})`,
+          transform: `translate3d(${transformRef.current.x}px, ${transformRef.current.y}px, 0) scale(${transformRef.current.scale})`,
           transformOrigin: '0 0',
           position: 'absolute',
           top: 0,
@@ -9379,35 +10581,36 @@ export const Canvas: React.FC<CanvasProps> = ({
       >
         <div style={{ pointerEvents: 'auto' }}>
           {/* 1. Stickers Layer (Always under normal cards; larger area lower) */}
-          {stickerCards
-            .slice()
-            .sort((a, b) => {
-              const areaA = (a.width || 480) * (a.height || 320);
-              const areaB = (b.width || 480) * (b.height || 320);
-              return areaB - areaA;
-            })
-            .filter(shouldRenderSticker)
-            .map((sticker) => {
-              const members = normalCards.filter((c) => c.sticker_id === sticker.id && !c.deleted_at);
-              const isColumn = sticker.sticker_layout === 'column';
-              let minW = isColumn ? COLUMN_MIN_WIDTH : 240;
-              let minH = isColumn ? COLUMN_MIN_HEIGHT + COLUMN_FOOTER_HEIGHT : 120;
-              if (!isColumn && members.length > 0) {
-                const maxX = Math.max(...members.map((m) => m.pos_x + (m.width || 240)));
-                const maxY = Math.max(...members.map((m) => m.pos_y + (m.height || 72)));
-                minW = Math.max(240, maxX + 32 - sticker.pos_x);
-                minH = Math.max(120, maxY + 32 - sticker.pos_y);
-              }
+          {visibleStickers.map((sticker) => {
+            const members = membersByStickerId.get(sticker.id) || EMPTY_ARRAY;
+            const isColumn = sticker.sticker_layout === 'column';
+            let minW = isColumn ? COLUMN_MIN_WIDTH : 240;
+            let minH = isColumn ? COLUMN_MIN_HEIGHT + COLUMN_FOOTER_HEIGHT : 120;
+            if (!isColumn && members.length > 0) {
+              const maxX = Math.max(...members.map((m) => m.pos_x + (m.width || 240)));
+              const maxY = Math.max(...members.map((m) => m.pos_y + (m.height || 72)));
+              minW = Math.max(240, maxX + 32 - sticker.pos_x);
+              minH = Math.max(120, maxY + 32 - sticker.pos_y);
+            }
 
-              return (
+            const isStickerDragging = draggingCardIds.has(sticker.id);
+            return (
+              <div
+                key={sticker.id}
+                id={`drag-wrap-${sticker.id}`}
+                style={isStickerDragging ? { position: 'relative', zIndex: 35 } : undefined}
+              >
                 <StickerItem
-                  key={sticker.id}
                   card={sticker}
+                  memberCards={members}
+                  userId={userId}
+                  isOfflineDemo={isOfflineDemo}
                   scaleRef={scaleRef}
+                  isLiteZoomMode={isLiteZoomMode}
                   isSelected={selectedCardIds.has(sticker.id) || selectedCardId === sticker.id}
                   isHighlighted={highlightedStickerId === sticker.id || highlightedCardIds.has(sticker.id)}
                   isHovered={hoveredStickerId === sticker.id}
-                  projectedBounds={sticker.id === highlightedStickerId ? projectedStickerBounds : null}
+                  projectedBounds={dragProjectedBounds && dragProjectedBounds.stickerId === sticker.id ? dragProjectedBounds : null}
                   canEdit={canEditRoom}
                   onPointerDown={handleCardPointerDown}
                   onResizeEnd={handleResizeEnd}
@@ -9424,8 +10627,9 @@ export const Canvas: React.FC<CanvasProps> = ({
                     columnDropIndicator?.isEndOfColumn && columnDropIndicator.stickerId === sticker.id
                   )}
                 />
-              );
-            })}
+              </div>
+            );
+          })}
 
           {/* Skeleton Cards Layer with soft shimmer when room is loading without cache */}
           {isRoomLoading && cards.length === 0 && sharedPins.length === 0 && (
@@ -9475,61 +10679,102 @@ export const Canvas: React.FC<CanvasProps> = ({
           )}
 
           {/* 2. Normal Cards Layer */}
-          {normalCards.filter(shouldRenderNormalCard).map((card) => {
+          {visibleNormalCards.map((card) => {
             const parentSticker = card.sticker_id ? stickerById.get(card.sticker_id) : undefined;
             const inColumn = Boolean(parentSticker && parentSticker.sticker_layout === 'column');
             const columnMemberWidth = inColumn
               ? Math.max(COLUMN_MIN_WIDTH, parentSticker!.width || 480) - STICKER_PADDING * 2
               : undefined;
+            const isSelected = selectedCardIds.has(card.id) || selectedCardId === card.id;
+            const isCardDragging = draggingCardIds.has(card.id);
+            const isCardEditing = editingCardIds.has(card.id) || newlyCreatedCardId === card.id;
+            const shouldRenderLite =
+              isLiteZoomMode && !isSelected && !isCardDragging && !isCardEditing;
 
             return (
-              <CardItem
+              <div
                 key={card.id}
-                card={card}
-                currentRoomId={currentRoomId}
-                scaleRef={scaleRef}
-                profiles={roomMembers}
-                isOfflineDemo={isOfflineDemo}
-                userId={userId}
-                canEdit={canEditRoom}
-                isSelected={selectedCardIds.has(card.id) || selectedCardId === card.id}
-                isMultiSelected={selectedCardIds.size > 1 && selectedCardIds.has(card.id)}
-                isHighlighted={highlightedCardIds.has(card.id)}
-                hasArrivalHighlight={arrivalHighlightCardIds.has(card.id)}
-                isReducedMotionHighlight={isReducedMotionArrival}
-                autoSelectTitle={newlyCreatedCardId === card.id}
-                existingCards={cards}
-                labels={labels}
-                onCreateLabel={handleCreateLabel}
-                onDeleteLabel={handleDeleteLabel}
-                onUpdateLabel={handleUpdateCardLabel}
-                onShowToast={showToast}
-                onUndoAction={handleUndo}
-                onCardPointerDown={handleCardPointerDown}
-                isDragging={draggingCardIds.has(card.id)}
-                onResizeEnd={handleResizeEnd}
-                onContentChange={handleContentChange}
-                onUpdateCardFields={handleUpdateCardFields}
-                onDelete={handleDeleteCard}
-                onOpenRoom={handleOpenRoom}
-                onPreloadRoom={preloadRoom}
-                roomPreview={card.child_room_id ? roomPreviews[card.child_room_id] : null}
-                roomMembers={card.child_room_id ? (roomsMembers[card.child_room_id] || EMPTY_ARRAY) : EMPTY_ARRAY}
-                onPreviewMedia={handlePreviewMedia}
-                onReloadRoom={reloadCurrentRoomCards}
-                onRequestRoomSnapshot={handleRequestRoomSnapshot}
-                capturedSnapshotBlob={capturedSnapshotBlob}
-                onClearCapturedSnapshotBlob={handleClearCapturedSnapshotBlob}
-                isSnapshotMode={isSnapshotMode}
-                snapshotTargetCardId={snapshotTargetCardId}
-                onStartDragChecklistItem={handleStartDragChecklistItem}
-                activeChecklistDrag={activeChecklistDrag}
-                activeCardDragHoverTarget={activeCardDragHoverTarget}
-                isSemiTransparent={confirmingCardDropIds.has(card.id)}
-                isPositionTransitioning={animatingCardIds.has(card.id)}
-                columnWidth={columnMemberWidth}
-                onColumnHeight={handleColumnHeight}
-              />
+                id={`drag-wrap-${card.id}`}
+                style={isCardDragging ? { position: 'relative', zIndex: 35 } : undefined}
+              >
+                {shouldRenderLite ? (
+                  <CardLite
+                    card={card}
+                    userId={userId}
+                    columnWidth={columnMemberWidth}
+                    measuredHeight={measuredHeightsRef.current.get(card.id)}
+                    measuredImageAspect={measuredImageAspectsRef.current.get(card.id)}
+                    insideCount={
+                      card.child_room_id ? (roomPreviews[card.child_room_id]?.totalCount ?? 0) : 0
+                    }
+                    insideMediaCount={
+                      card.child_room_id
+                        ? Math.min(roomPreviews[card.child_room_id]?.mediaItems?.length ?? 0, 4)
+                        : 0
+                    }
+                    labels={labels}
+                    isHighlighted={highlightedCardIds.has(card.id)}
+                    hasArrivalHighlight={arrivalHighlightCardIds.has(card.id)}
+                    isReducedMotionHighlight={isReducedMotionArrival}
+                    isSemiTransparent={confirmingCardDropIds.has(card.id)}
+                    isPositionTransitioning={animatingCardIds.has(card.id)}
+                    isStickerCaptureHighlighted={stickerCaptureHighlightIds.has(card.id)}
+                    onCardPointerDown={handleCardPointerDown}
+                    onOpenRoom={handleOpenRoom}
+                  />
+                ) : (
+                  <CardItem
+                    card={card}
+                    currentRoomId={currentRoomId}
+                    scaleRef={scaleRef}
+                    profiles={roomMembers}
+                    isOfflineDemo={isOfflineDemo}
+                    userId={userId}
+                    canEdit={canEditRoom}
+                    isSelected={isSelected}
+                    isMultiSelected={selectedCardIds.size > 1 && selectedCardIds.has(card.id)}
+                    isHighlighted={highlightedCardIds.has(card.id)}
+                    hasArrivalHighlight={arrivalHighlightCardIds.has(card.id)}
+                    isReducedMotionHighlight={isReducedMotionArrival}
+                    autoSelectTitle={newlyCreatedCardId === card.id}
+                    existingCards={cards}
+                    labels={labels}
+                    onCreateLabel={handleCreateLabel}
+                    onDeleteLabel={handleDeleteLabel}
+                    onUpdateLabel={handleUpdateCardLabel}
+                    onShowToast={showToast}
+                    onUndoAction={handleUndo}
+                    onCardPointerDown={handleCardPointerDown}
+                    isDragging={isCardDragging}
+                    onResizeEnd={handleResizeEnd}
+                    onContentChange={handleContentChange}
+                    onUpdateCardFields={handleUpdateCardFields}
+                    onDelete={handleDeleteCard}
+                    onOpenRoom={handleOpenRoom}
+                    onPreloadRoom={preloadRoom}
+                    roomPreview={card.child_room_id ? roomPreviews[card.child_room_id] : null}
+                    roomMembers={card.child_room_id ? (roomsMembers[card.child_room_id] || EMPTY_ARRAY) : EMPTY_ARRAY}
+                    onPreviewMedia={handlePreviewMedia}
+                    onReloadRoom={reloadCurrentRoomCards}
+                    onRequestRoomSnapshot={handleRequestRoomSnapshot}
+                    capturedSnapshotBlob={capturedSnapshotBlob}
+                    onClearCapturedSnapshotBlob={handleClearCapturedSnapshotBlob}
+                    isSnapshotMode={isSnapshotMode}
+                    snapshotTargetCardId={snapshotTargetCardId}
+                    onStartDragChecklistItem={handleStartDragChecklistItem}
+                    activeChecklistDrag={activeChecklistDrag}
+                    activeCardDragHoverTarget={activeCardDragHoverTarget}
+                    isSemiTransparent={confirmingCardDropIds.has(card.id)}
+                    isPositionTransitioning={animatingCardIds.has(card.id)}
+                    columnWidth={columnMemberWidth}
+                    onColumnHeight={handleColumnHeight}
+                    onMeasuredHeight={handleCardMeasuredHeight}
+                    onImageAspect={handleCardImageAspect}
+                    onAttachmentsLoaded={handleAttachmentsLoaded}
+                    isStickerCaptureHighlighted={stickerCaptureHighlightIds.has(card.id)}
+                  />
+                )}
+              </div>
             );
           })}
 
@@ -9603,51 +10848,80 @@ export const Canvas: React.FC<CanvasProps> = ({
             </div>
           ))}
 
-          {sharedPins.filter(shouldRenderSharedPin).map((pin) => {
+          {visibleSharedPins.map((pin) => {
             const targetRoom = pin.target_room_id || pin.child_room_id;
             const pinMembers = targetRoom
               ? (roomsMembers[targetRoom] || EMPTY_ARRAY)
               : EMPTY_ARRAY;
+            const isSelected = selectedCardIds.has(pin.id) || selectedCardId === pin.id;
+            const isPinDragging = draggingCardIds.has(pin.id);
+            const isPinEditing = editingCardIds.has(pin.id);
+            const shouldRenderLite =
+              isLiteZoomMode && !isSelected && !isPinDragging && !isPinEditing;
             return (
-              <CardItem
+              <div
                 key={`shared-${pin.id}`}
-                card={pin}
-                currentRoomId={userRootRoomId || currentRoomId}
-                scaleRef={scaleRef}
-                variant="shared"
-                userId={userId}
-                canEdit={canEditRoom}
-                profiles={roomMembers}
-                roomMembers={pinMembers}
-                labels={labels}
-                existingCards={cards}
-                onCreateLabel={handleCreateLabel}
-                onDeleteLabel={handleDeleteLabel}
-                onUpdateLabel={handleUpdateSharedPinLabel}
-                onShowToast={showToast}
-                onUndoAction={handleUndo}
-                isSelected={selectedCardIds.has(pin.id) || selectedCardId === pin.id}
-                isMultiSelected={selectedCardIds.size > 1 && selectedCardIds.has(pin.id)}
-                isHighlighted={highlightedCardIds.has(pin.id)}
-                hasArrivalHighlight={arrivalHighlightCardIds.has(pin.id)}
-                isReducedMotionHighlight={isReducedMotionArrival}
-                isDragging={draggingCardIds.has(pin.id)}
-                onCardPointerDown={handleCardPointerDown}
-                onSelect={handleSelectSharedPin}
-                onMoveEnd={handleSharedPinMoveEnd}
-                onResizeEnd={handleSharedPinResizeEnd}
-                onContentChange={handleSharedPinContentChange}
-                onUpdateCardFields={handleSharedPinUpdateCardFields}
-                onDelete={handleDeleteSharedPin}
-                onUnlink={handleUnlinkSharedPin}
-                onOpenRoom={handleOpenSharedPinRoom}
-                onPreloadRoom={preloadRoom}
-                onPreviewMedia={handlePreviewMedia}
-              />
+                id={`drag-wrap-${pin.id}`}
+                style={isPinDragging ? { position: 'relative', zIndex: 35 } : undefined}
+              >
+                {shouldRenderLite ? (
+                  <CardLite
+                    card={pin}
+                    variant="shared"
+                    userId={userId}
+                    measuredHeight={measuredHeightsRef.current.get(pin.id)}
+                    measuredImageAspect={measuredImageAspectsRef.current.get(pin.id)}
+                    labels={labels}
+                    isHighlighted={highlightedCardIds.has(pin.id)}
+                    hasArrivalHighlight={arrivalHighlightCardIds.has(pin.id)}
+                    isReducedMotionHighlight={isReducedMotionArrival}
+                    onCardPointerDown={handleCardPointerDown}
+                    onSelect={handleSelectSharedPin}
+                    onOpenRoom={handleOpenSharedPinRoom}
+                  />
+                ) : (
+                  <CardItem
+                    card={pin}
+                    currentRoomId={userRootRoomId || currentRoomId}
+                    scaleRef={scaleRef}
+                    variant="shared"
+                    userId={userId}
+                    canEdit={canEditRoom}
+                    profiles={roomMembers}
+                    roomMembers={pinMembers}
+                    labels={labels}
+                    existingCards={cards}
+                    onCreateLabel={handleCreateLabel}
+                    onDeleteLabel={handleDeleteLabel}
+                    onUpdateLabel={handleUpdateSharedPinLabel}
+                    onShowToast={showToast}
+                    onUndoAction={handleUndo}
+                    isSelected={isSelected}
+                    isMultiSelected={selectedCardIds.size > 1 && selectedCardIds.has(pin.id)}
+                    isHighlighted={highlightedCardIds.has(pin.id)}
+                    hasArrivalHighlight={arrivalHighlightCardIds.has(pin.id)}
+                    isReducedMotionHighlight={isReducedMotionArrival}
+                    isDragging={isPinDragging}
+                    onCardPointerDown={handleCardPointerDown}
+                    onSelect={handleSelectSharedPin}
+                    onMoveEnd={handleSharedPinMoveEnd}
+                    onResizeEnd={handleSharedPinResizeEnd}
+                    onContentChange={handleSharedPinContentChange}
+                    onUpdateCardFields={handleSharedPinUpdateCardFields}
+                    onDelete={handleDeleteSharedPin}
+                    onUnlink={handleUnlinkSharedPin}
+                    onOpenRoom={handleOpenSharedPinRoom}
+                    onPreloadRoom={preloadRoom}
+                    onPreviewMedia={handlePreviewMedia}
+                    onMeasuredHeight={handleCardMeasuredHeight}
+                    onImageAspect={handleCardImageAspect}
+                  />
+                )}
+              </div>
             );
           })}
 
-          {/* Floating Selection Menu: 1 normal card (Duplicate & Delete only) or 2+ cards, or single shared pin on personal root */}
+          {/* Floating Selection Menu: 1+ cards and/or stickers, or single shared pin on personal root */}
           {!isSnapshotMode &&
             canEditRoom &&
             (() => {
@@ -9658,20 +10932,18 @@ export const Canvas: React.FC<CanvasProps> = ({
                   (p.room_access_id && selectedCardIds.has(p.room_access_id)) ||
                   p.room_access_id === selectedCardId
               );
-              const isStickerSelected = effectiveCards.some(
-                (c) => (selectedCardIds.has(c.id) || c.id === selectedCardId) && c.type === 'sticker'
+              const selectedActionCards = effectiveCards.filter(
+                (c) => selectedCardIds.has(c.id) || c.id === selectedCardId
               );
-              const selectedNormalCards = effectiveCards.filter(
-                (c) => (selectedCardIds.has(c.id) || c.id === selectedCardId) && c.type !== 'sticker'
-              );
+              const selectedNormalCards = selectedActionCards.filter((c) => c.type !== 'sticker');
+              const isStickerSelected = selectedActionCards.some((c) => c.type === 'sticker');
 
               // Exactly one shared pin on personal root: show leave room menu
-              if (isPersonalRoot && selectedPins.length === 1 && selectedNormalCards.length === 0 && !isStickerSelected) {
+              if (isPersonalRoot && selectedPins.length === 1 && selectedActionCards.length === 0) {
                 const singlePin = selectedPins[0];
                 return (
                   <FloatingSelectionMenu
                     selectedCards={[singlePin]}
-                    transform={transform}
                     labels={labels}
                     profiles={roomMembers}
                     userId={userId}
@@ -9688,14 +10960,13 @@ export const Canvas: React.FC<CanvasProps> = ({
                 );
               }
 
-              if (selectedNormalCards.length === 0) return null;
-              if (selectedNormalCards.length === 1 && (selectedPins.length > 0 || isStickerSelected)) return null;
+              if (selectedActionCards.length === 0) return null;
+              if (selectedPins.length > 0 && selectedNormalCards.length === 1 && !isStickerSelected) return null;
 
               return (
                 <FloatingSelectionMenu
-                  selectedCards={selectedNormalCards}
+                  selectedCards={selectedActionCards}
                   allCards={effectiveCards}
-                  transform={transform}
                   labels={labels}
                   profiles={roomMembers}
                   userId={userId}
@@ -9708,6 +10979,8 @@ export const Canvas: React.FC<CanvasProps> = ({
                   onAlignTop={handleBulkAlignTop}
                   onAlignToGrid={handleBulkAlignGrid}
                   onDuplicate={handleBulkDuplicate}
+                  onMoveUp={handleMoveCardsUp}
+                  canMoveUp={canMoveUp}
                   onDeleteSelected={handleBulkDelete}
                   onUpdateStatus={handleBulkUpdateStatus}
                   onUpdateAssignee={handleBulkUpdateAssignee}
@@ -10132,7 +11405,6 @@ export const Canvas: React.FC<CanvasProps> = ({
       {!isSnapshotMode && (
         <Minimap
           cards={effectiveCards}
-          transform={transform}
           onNavigateTo={handleMinimapNavigate}
           topOffset={userEmail || onSignOut ? 58 : 16}
         />
@@ -10178,7 +11450,7 @@ export const Canvas: React.FC<CanvasProps> = ({
             title={t('canvas.resetViewAndCenter')}
             className="px-2 py-1 text-xs font-mono text-neutral-600 hover:text-neutral-900 hover:bg-neutral-100 rounded transition-colors cursor-pointer"
           >
-            {Math.round(transform.scale * 100)}%
+            <ZoomIndicator />
           </button>
 
           <button
@@ -10448,7 +11720,7 @@ export const Canvas: React.FC<CanvasProps> = ({
         <div
           id="toast-notification"
           className={`fixed bottom-16 left-1/2 -translate-x-1/2 z-50 px-4 py-2 bg-neutral-900/95 text-white text-xs font-medium rounded-full shadow-lg backdrop-blur-sm transition-all animate-fade-in flex items-center gap-2 ${
-            toastState.onUndo ? 'pointer-events-auto' : 'pointer-events-none'
+            toastState.onUndo || toastState.onSecondary ? 'pointer-events-auto' : 'pointer-events-none'
           }`}
         >
           <span>{toastState.text}</span>
@@ -10465,6 +11737,22 @@ export const Canvas: React.FC<CanvasProps> = ({
                 className="underline hover:text-white cursor-pointer font-semibold transition-colors"
               >
                 {toastState.undoLabel || t('common.undo')}
+              </button>
+            </>
+          )}
+          {toastState.onSecondary && toastState.secondaryLabel && (
+            <>
+              <span className="text-neutral-400 select-none">·</span>
+              <button
+                type="button"
+                id="btn-toast-secondary"
+                onClick={() => {
+                  toastState.onSecondary?.();
+                  setToastState(null);
+                }}
+                className="underline hover:text-white cursor-pointer font-semibold transition-colors"
+              >
+                {toastState.secondaryLabel}
               </button>
             </>
           )}
