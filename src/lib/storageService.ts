@@ -491,10 +491,14 @@ export async function triggerAttachmentProcess(
       }),
     });
 
-    if (!response.ok && (response.status === 401 || response.status === 403 || response.status === 413)) {
-      emitGlobalToast(getStorageErrorMessage(response.status));
+    if (!response.ok) {
+      await throwStorageHttpError(
+        response,
+        i18n.t('errors.uploadFailed', 'Failed to upload file')
+      );
     }
   } catch (err) {
     console.warn(`triggerAttachmentProcess error for ${attachmentId}:`, err);
+    throw err;
   }
 }

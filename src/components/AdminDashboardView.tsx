@@ -72,6 +72,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   // Reindexing State
   const [missingEmbeddingsCount, setMissingEmbeddingsCount] = useState<number | null>(null);
   const [isReindexing, setIsReindexing] = useState(false);
+  const [reindexProgress, setReindexProgress] = useState<{ processed: number; remaining: number } | null>(null);
   const [reindexResult, setReindexResult] = useState<{ processed: number; failed: number; remaining: number } | null>(null);
   const [reindexError, setReindexError] = useState<string | null>(null);
 
@@ -106,25 +107,51 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   const [resetStatus, setResetStatus] = useState<string | null>(null);
   const [resetError, setResetError] = useState<string | null>(null);
 
-  const fetchMissingEmbeddingsCount = useCallback(async () => {
-    const supabase = getSupabase();
-    if (!supabase) return;
+  const fetchEmbeddingStatus = useCallback(async (): Promise<{
+    remaining?: number;
+    running?: boolean;
+    processed?: number;
+    failed?: number;
+    lastError?: string | null;
+  } | null> => {
     try {
-      const { count, error } = await supabase
-        .from('cards')
-        .select('*', { count: 'exact', head: true })
-        .is('embedding', null)
-        .is('deleted_at', null);
+      const token = sessionToken || (await getSupabase()?.auth.getSession())?.data.session?.access_token;
+      if (!token) return null;
 
-      if (error) {
-        console.warn('Error fetching missing embeddings count:', error);
-      } else if (typeof count === 'number') {
-        setMissingEmbeddingsCount(count);
+      const res = await fetch('/api/admin/embedding-status', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+      });
+
+      if (!res.ok) {
+        console.warn('Error fetching missing embeddings count: HTTP', res.status);
+        return null;
       }
+
+      const data = await res.json();
+      if (typeof data?.remaining === 'number') {
+        setMissingEmbeddingsCount(data.remaining);
+      }
+      if (data?.running) {
+        setIsReindexing(true);
+        setReindexProgress({
+          processed: typeof data.processed === 'number' ? data.processed : 0,
+          remaining: typeof data.remaining === 'number' ? data.remaining : 0,
+        });
+      }
+      return data;
     } catch (err) {
       console.warn('Exception fetching missing embeddings count:', err);
+      return null;
     }
-  }, []);
+  }, [sessionToken]);
+
+  const fetchMissingEmbeddingsCount = useCallback(async () => {
+    await fetchEmbeddingStatus();
+  }, [fetchEmbeddingStatus]);
 
   const handleReindex = async () => {
     setIsReindexing(true);
@@ -150,19 +177,21 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
         throw new Error(data?.error ? translateDbError(data.error) : t('admin.serverError', { status: res.status }));
       }
 
-      setReindexResult(data);
-      if (typeof data.remaining === 'number') {
+      const nextRemaining = typeof data?.remaining === 'number' ? data.remaining : (missingEmbeddingsCount ?? 0);
+      if (typeof data?.remaining === 'number') {
         setMissingEmbeddingsCount(data.remaining);
-      } else {
-        await fetchMissingEmbeddingsCount();
       }
-      // Refresh stats to include newly logged usage
-      await fetchAdminStats();
+
+      if (data?.started === false && data?.running === true) {
+        await fetchEmbeddingStatus();
+      } else {
+        setReindexProgress({ processed: 0, remaining: nextRemaining });
+      }
     } catch (err: any) {
       console.error('Reindex failed:', err);
-      setReindexError(err?.message ? translateDbError(err.message) : t('admin.reindexError', { message: '' }));
-    } finally {
       setIsReindexing(false);
+      setReindexProgress(null);
+      setReindexError(err?.message ? translateDbError(err.message) : t('admin.reindexError', { message: '' }));
     }
   };
 
@@ -246,6 +275,41 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
     setLoading(true);
     fetchAdminStats();
   }, [fetchAdminStats]);
+
+  useEffect(() => {
+    if (!isReindexing) return;
+
+    let cancelled = false;
+    const poll = async () => {
+      const data = await fetchEmbeddingStatus();
+      if (cancelled || !data) return;
+
+      if (data.running) {
+        setReindexProgress({
+          processed: typeof data.processed === 'number' ? data.processed : 0,
+          remaining: typeof data.remaining === 'number' ? data.remaining : 0,
+        });
+      } else {
+        setIsReindexing(false);
+        setReindexProgress(null);
+        setReindexResult({
+          processed: typeof data.processed === 'number' ? data.processed : 0,
+          failed: typeof data.failed === 'number' ? data.failed : 0,
+          remaining: typeof data.remaining === 'number' ? data.remaining : 0,
+        });
+        if (data.lastError) {
+          setReindexError(data.lastError);
+        }
+        await fetchAdminStats();
+      }
+    };
+
+    const intervalId = window.setInterval(poll, 10_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(intervalId);
+    };
+  }, [isReindexing, fetchEmbeddingStatus, fetchAdminStats]);
 
   const fetchKnowledge = useCallback(async () => {
     const supabase = getSupabase();
@@ -743,6 +807,18 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                   </button>
                 </div>
               </div>
+
+              {isReindexing && reindexProgress && (
+                <div className="p-3 rounded-lg bg-indigo-50/80 border border-indigo-200/80 text-indigo-900 text-xs flex items-center gap-2">
+                  <RefreshCw className="w-4 h-4 text-indigo-600 animate-spin shrink-0" />
+                  <span>
+                    {t('admin.reindexRunning', {
+                      processed: formatNumber(reindexProgress.processed),
+                      remaining: formatNumber(reindexProgress.remaining),
+                    })}
+                  </span>
+                </div>
+              )}
 
               {reindexResult && (
                 <div className="p-3 rounded-lg bg-emerald-50/80 border border-emerald-200/80 text-emerald-900 text-xs flex items-center justify-between gap-2">

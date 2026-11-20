@@ -648,6 +648,7 @@ export const Canvas: React.FC<CanvasProps> = ({
   const pendingCardsRef = useRef<Set<string>>(new Set());
   const optimisticTempCardIdsRef = useRef<Set<string>>(new Set());
   const requestedAttachmentCardIdsRef = useRef<Set<string>>(new Set());
+  const locallyProcessingAttIdsRef = useRef<Set<string>>(new Set());
   const attachmentBackfillTimerRef = useRef<number | null>(null);
   const reloadSeqRef = useRef<number>(0);
   const [confirmingCardDropIds, setConfirmingCardDropIds] = useState<Set<string>>(new Set());
@@ -2265,6 +2266,7 @@ export const Canvas: React.FC<CanvasProps> = ({
     const loadSeq = ++roomLoadSeqRef.current;
 
     requestedAttachmentCardIdsRef.current.clear();
+    locallyProcessingAttIdsRef.current.clear();
     if (attachmentBackfillTimerRef.current !== null) {
       clearTimeout(attachmentBackfillTimerRef.current);
       attachmentBackfillTimerRef.current = null;
@@ -2630,6 +2632,16 @@ export const Canvas: React.FC<CanvasProps> = ({
               t("card.attachmentDefaultName")
             );
 
+            if (payload.eventType === 'UPDATE') {
+              locallyProcessingAttIdsRef.current.delete(rawAtt.id);
+            } else if (
+              payload.eventType === 'INSERT' &&
+              locallyProcessingAttIdsRef.current.has(rawAtt.id) &&
+              (!updatedAtt.description || !String(updatedAtt.description).trim())
+            ) {
+              updatedAtt.is_processing = true;
+            }
+
             setCards((prev) => {
               const target = prev.find((c) => c.id === rawAtt.card_id);
               if (!target) return prev;
@@ -2660,6 +2672,7 @@ export const Canvas: React.FC<CanvasProps> = ({
           } else if (payload.eventType === 'DELETE') {
             const oldAtt = payload.old as any;
             if (!oldAtt?.id) return;
+            locallyProcessingAttIdsRef.current.delete(oldAtt.id);
 
             setCards((prev) => {
               return prev.map((c) => {
@@ -2739,11 +2752,20 @@ export const Canvas: React.FC<CanvasProps> = ({
             }
           });
 
+          const applyPendingProcessing = (list: CardAttachment[]): CardAttachment[] =>
+            list.map((att) =>
+              locallyProcessingAttIdsRef.current.has(att.id) &&
+              (!att.description || !String(att.description).trim())
+                ? { ...att, is_processing: true }
+                : att
+            );
+
           setCards((prev) =>
             prev.map((c) => {
-              const list = attMap[c.id];
-              if (list === undefined) return c;
-              if (c.attachments !== undefined && list.length === 0) return c;
+              const rawList = attMap[c.id];
+              if (rawList === undefined) return c;
+              if (c.attachments !== undefined && rawList.length === 0) return c;
+              const list = applyPendingProcessing(rawList);
               return {
                 ...c,
                 attachments: list,
@@ -2755,9 +2777,10 @@ export const Canvas: React.FC<CanvasProps> = ({
           const latestEntry = getRoomMemoryCache(targetRoomId);
           if (latestEntry) {
             latestEntry.cards = latestEntry.cards.map((c) => {
-              const list = attMap[c.id];
-              if (list === undefined) return c;
-              if (c.attachments !== undefined && list.length === 0) return c;
+              const rawList = attMap[c.id];
+              if (rawList === undefined) return c;
+              if (c.attachments !== undefined && rawList.length === 0) return c;
+              const list = applyPendingProcessing(rawList);
               return {
                 ...c,
                 attachments: list,
@@ -5106,10 +5129,18 @@ export const Canvas: React.FC<CanvasProps> = ({
                     requestedAttachmentCardIdsRef.current.delete(id);
                   }
                 });
+                const withPendingProcessing = (list: CardAttachment[]): CardAttachment[] =>
+                  list.map((att) =>
+                    locallyProcessingAttIdsRef.current.has(att.id) &&
+                    (!att.description || !String(att.description).trim())
+                      ? { ...att, is_processing: true }
+                      : att
+                  );
                 setCards((prev) =>
                   prev.map((c) => {
-                    const list = attMap[c.id];
-                    if (list === undefined) return c;
+                    const rawList = attMap[c.id];
+                    if (rawList === undefined) return c;
+                    const list = withPendingProcessing(rawList);
                     return {
                       ...c,
                       attachments: list,
@@ -5120,8 +5151,9 @@ export const Canvas: React.FC<CanvasProps> = ({
                 const latestEntry = getRoomMemoryCache(currentRoomId);
                 if (latestEntry) {
                   latestEntry.cards = latestEntry.cards.map((c) => {
-                    const list = attMap[c.id];
-                    if (list === undefined) return c;
+                    const rawList = attMap[c.id];
+                    if (rawList === undefined) return c;
+                    const list = withPendingProcessing(rawList);
                     return {
                       ...c,
                       attachments: list,
@@ -6019,6 +6051,96 @@ export const Canvas: React.FC<CanvasProps> = ({
     [canEditRoom, isOfflineDemo, currentRoomId, userId, showToast, handleUndo, checkActionLogState, updateParentChecklistStickerIds, t]
   );
 
+  // Delete an ordinary sticker together with its live member cards (excluding checklist items)
+  const executeDeleteStickerWithCards = useCallback(
+    async (sticker: Card) => {
+      if (!canEditRoom) return;
+      const supabase = getSupabase();
+      if (!isOfflineDemo && (!supabase || !currentRoomId)) return;
+
+      const prevCards = cardsRef.current;
+      const memberIdsToDelete = new Set<string>();
+      for (const c of prevCards) {
+        if (
+          c.sticker_id === sticker.id &&
+          c.type !== 'sticker' &&
+          !c.deleted_at &&
+          !c.checklist_parent_id
+        ) {
+          memberIdsToDelete.add(c.id);
+        }
+      }
+
+      const deletedSet = new Set<string>([sticker.id, ...memberIdsToDelete]);
+      const now = Date.now();
+      deletedSet.forEach((id) => recentlyDeletedRef.current.set(id, now));
+
+      setCards((prev) =>
+        prev
+          .filter((c) => !deletedSet.has(c.id))
+          .map((c) => (c.sticker_id === sticker.id ? { ...c, sticker_id: null } : c))
+      );
+      setSelectedCardIds((prev) => {
+        let changed = false;
+        for (const id of deletedSet) {
+          if (prev.has(id)) {
+            changed = true;
+            break;
+          }
+        }
+        if (!changed) return prev;
+        return new Set([...prev].filter((id) => !deletedSet.has(id)));
+      });
+      setSelectedCardId((prev) => (prev && deletedSet.has(prev) ? null : prev));
+
+      if (isOfflineDemo) {
+        offlineCardsRef.current = offlineCardsRef.current
+          .filter((c) => !deletedSet.has(c.id))
+          .map((c) => (c.sticker_id === sticker.id ? { ...c, sticker_id: null } : c));
+        showToast(t('toasts.deletedCount', { count: deletedSet.size }), handleUndo);
+        return;
+      }
+
+      if (!supabase || !currentRoomId) return;
+
+      let requestingUserId = userId;
+      if (!requestingUserId) {
+        try {
+          const { data: { session } } = await supabase.auth.getSession();
+          requestingUserId = session?.user?.id;
+        } catch {}
+      }
+
+      setSyncStatus('saving');
+      try {
+        const { data, error } = await supabase.rpc('delete_sticker_with_cards', {
+          p_sticker: sticker.id,
+          requesting_user_id: requestingUserId,
+          p_log_room: currentRoomId,
+        });
+        if (error) {
+          throw error;
+        }
+        const deletedCount =
+          typeof data?.count === 'number'
+            ? data.count
+            : Array.isArray(data?.deleted_ids)
+            ? data.deleted_ids.length
+            : deletedSet.size;
+        showToast(t('toasts.deletedCount', { count: deletedCount }), handleUndo);
+      } catch (err: any) {
+        console.error('delete_sticker_with_cards error:', err);
+        deletedSet.forEach((id) => recentlyDeletedRef.current.delete(id));
+        setCards(prevCards);
+        showToast(translateDbError(err));
+      } finally {
+        setSyncStatus('synced');
+        checkActionLogState();
+      }
+    },
+    [canEditRoom, isOfflineDemo, currentRoomId, userId, showToast, handleUndo, checkActionLogState, t]
+  );
+
   // Unified normal card deletion via RPC delete_cards (stickers always go through delete_sticker)
   const executeDeleteCards = useCallback(
     async (cardIdsToDelete: string[]) => {
@@ -6100,47 +6222,93 @@ export const Canvas: React.FC<CanvasProps> = ({
     [canEditRoom, isOfflineDemo, currentRoomId, userId, showToast, handleUndo, checkActionLogState, executeDeleteStickerKeepCards, t]
   );
 
+  const requestDeleteSticker = useCallback(
+    (sticker: Card) => {
+      if (!canEditRoom) return;
+      const listMeta = checklistStickerMapRef.current.get(sticker.id);
+      if (listMeta) {
+        setConfirmDialog({
+          isOpen: true,
+          title: t('sticker.deleteListConfirmTitle', { title: sticker.title || t('sticker.defaultTitle') }),
+          message: t('sticker.deleteListConfirmMessage'),
+          secondaryLabel: t('sticker.keepItemsAsCards'),
+          secondaryIsDestructive: false,
+          confirmLabel: t('sticker.deleteListWithItems'),
+          cancelLabel: t('common.cancel'),
+          isDestructive: true,
+          onSecondary: () => {
+            setConfirmDialog(null);
+            executeDeleteStickerKeepCards(sticker);
+          },
+          onConfirm: () => {
+            setConfirmDialog(null);
+            executeDeleteChecklistListWithItems(sticker, listMeta);
+          },
+        });
+        return;
+      }
+
+      const memberCount = cardsRef.current.filter(
+        (c) => c.sticker_id === sticker.id && c.type !== 'sticker' && !c.deleted_at
+      ).length;
+
+      if (memberCount > 0) {
+        setConfirmDialog({
+          isOpen: true,
+          title: t('sticker.deleteStickerConfirmTitle', { title: sticker.title || t('sticker.defaultTitle') }),
+          message: t('sticker.deleteStickerConfirmMessage', { count: memberCount }),
+          secondaryLabel: t('sticker.keepCardsOnCanvas'),
+          secondaryIsDestructive: false,
+          confirmLabel: t('sticker.deleteStickerWithCards', { count: memberCount }),
+          cancelLabel: t('common.cancel'),
+          isDestructive: true,
+          onSecondary: () => {
+            setConfirmDialog(null);
+            executeDeleteStickerKeepCards(sticker);
+          },
+          onConfirm: () => {
+            setConfirmDialog(null);
+            executeDeleteStickerWithCards(sticker);
+          },
+        });
+        return;
+      }
+
+      executeDeleteStickerKeepCards(sticker);
+    },
+    [canEditRoom, executeDeleteStickerKeepCards, executeDeleteStickerWithCards, executeDeleteChecklistListWithItems, t]
+  );
+
   const requestDeleteCards = useCallback(
     (ids: string[]) => {
       if (ids.length === 0 || !canEditRoom) return;
       const deletableIds = ids.filter((id) => !isCardTranslationRunning(id));
       if (deletableIds.length === 0) return;
       if (deletableIds.length === 1) {
-        // 1 card: handleDeleteCard handles checklist sticker dialog vs direct delete
         const single = cardsRef.current.find((c) => c.id === deletableIds[0]);
         if (single?.type === 'sticker') {
-          const listMeta = checklistStickerMapRef.current.get(single.id);
-          if (listMeta) {
-            setConfirmDialog({
-              isOpen: true,
-              title: t('sticker.deleteListConfirmTitle', { title: single.title || t('sticker.defaultTitle') }),
-              message: t('sticker.deleteListConfirmMessage'),
-              secondaryLabel: t('sticker.keepItemsAsCards'),
-              secondaryIsDestructive: false,
-              confirmLabel: t('sticker.deleteListWithItems'),
-              cancelLabel: t('common.cancel'),
-              isDestructive: true,
-              onSecondary: () => {
-                setConfirmDialog(null);
-                executeDeleteStickerKeepCards(single);
-              },
-              onConfirm: () => {
-                setConfirmDialog(null);
-                executeDeleteChecklistListWithItems(single, listMeta);
-              },
-            });
-            return;
-          }
-          executeDeleteStickerKeepCards(single);
+          requestDeleteSticker(single);
           return;
         }
         executeDeleteCards(deletableIds);
       } else {
         // 2 or more cards: ConfirmDialog «Удалить N карточек?» (Task 1в)
+        const hasStickerWithCards = deletableIds.some((id) => {
+          const c = cardsRef.current.find((card) => card.id === id);
+          if (!c || c.type !== 'sticker') return false;
+          return cardsRef.current.some(
+            (m) => m.sticker_id === c.id && m.type !== 'sticker' && !m.deleted_at
+          );
+        });
+        const baseMessage = t("canvas.deleteCardsConfirmMessage");
+        const message = hasStickerWithCards
+          ? `${baseMessage}\n${t("canvas.deleteCardsConfirmStickersNote")}`
+          : baseMessage;
+
         setConfirmDialog({
           isOpen: true,
           title: t("canvas.deleteCardsConfirmTitle", { count: deletableIds.length }),
-          message: t("canvas.deleteCardsConfirmMessage"),
+          message,
           confirmLabel: t("common.delete"),
           cancelLabel: t("common.cancel"),
           isDestructive: true,
@@ -6151,7 +6319,7 @@ export const Canvas: React.FC<CanvasProps> = ({
         });
       }
     },
-    [canEditRoom, executeDeleteCards, executeDeleteStickerKeepCards, executeDeleteChecklistListWithItems, t]
+    [canEditRoom, executeDeleteCards, requestDeleteSticker, t]
   );
 
   const handleDeleteCard = useCallback(
@@ -6160,34 +6328,12 @@ export const Canvas: React.FC<CanvasProps> = ({
       if (isCardTranslationRunning(id)) return;
       const target = cardsRef.current.find((c) => c.id === id);
       if (target?.type === 'sticker') {
-        const listMeta = checklistStickerMapRef.current.get(target.id);
-        if (listMeta) {
-          setConfirmDialog({
-            isOpen: true,
-            title: t('sticker.deleteListConfirmTitle', { title: target.title || t('sticker.defaultTitle') }),
-            message: t('sticker.deleteListConfirmMessage'),
-            secondaryLabel: t('sticker.keepItemsAsCards'),
-            secondaryIsDestructive: false,
-            confirmLabel: t('sticker.deleteListWithItems'),
-            cancelLabel: t('common.cancel'),
-            isDestructive: true,
-            onSecondary: () => {
-              setConfirmDialog(null);
-              executeDeleteStickerKeepCards(target);
-            },
-            onConfirm: () => {
-              setConfirmDialog(null);
-              executeDeleteChecklistListWithItems(target, listMeta);
-            },
-          });
-          return;
-        }
-        executeDeleteStickerKeepCards(target);
+        requestDeleteSticker(target);
         return;
       }
       executeDeleteCards([id]);
     },
-    [canEditRoom, executeDeleteCards, executeDeleteStickerKeepCards, executeDeleteChecklistListWithItems, t]
+    [canEditRoom, executeDeleteCards, requestDeleteSticker]
   );
 
   useEffect(() => {
@@ -9831,10 +9977,82 @@ export const Canvas: React.FC<CanvasProps> = ({
       }
 
       const resObj = (createData || {}) as { card_ids?: string[]; attachment_ids?: string[] };
-      const createdAttachmentIds = resObj.attachment_ids || [];
+      const createdCardIds = Array.isArray(resObj.card_ids) ? resObj.card_ids : [];
+      const createdAttachmentIds = Array.isArray(resObj.attachment_ids) ? resObj.attachment_ids : [];
+
+      const pendingProcessingIds = new Set<string>();
+      const optimisticByCardId = new Map<string, CardAttachment>();
+      createdAttachmentIds.forEach((attId, idx) => {
+        if (!attId) return;
+        const item = successful[idx];
+        const desc = item?.data?.description;
+        if (!desc || !String(desc).trim()) {
+          pendingProcessingIds.add(attId);
+          locallyProcessingAttIdsRef.current.add(attId);
+          const cardId = createdCardIds[idx];
+          if (cardId && item?.data) {
+            optimisticByCardId.set(cardId, {
+              id: attId,
+              card_id: cardId,
+              name: item.data.name || item.file.name,
+              url: item.data.url,
+              storagePath: item.data.storage_path,
+              type: item.data.content_type || 'application/octet-stream',
+              size: item.file.size,
+              description: null,
+              is_processing: true,
+              createdAt: new Date().toISOString(),
+            });
+          }
+        }
+      });
 
       // Replace placeholders with real cards: camera does NOT move
       await reloadCurrentRoomCards();
+
+      // Immediately mark newly created attachments without description as is_processing: true in both card.attachments & card.media
+      if (pendingProcessingIds.size > 0) {
+        setCards((prev) =>
+          prev.map((c) => {
+            const hasMatchingAtt =
+              (c.attachments || []).some((a) => pendingProcessingIds.has(a.id)) ||
+              Boolean(c.media && pendingProcessingIds.has(c.media.id));
+
+            if (hasMatchingAtt) {
+              const nextAttachments = (c.attachments || (c.media ? [c.media] : [])).map((att) =>
+                pendingProcessingIds.has(att.id) &&
+                (!att.description || !String(att.description).trim())
+                  ? { ...att, is_processing: true }
+                  : att
+              );
+              const nextMedia =
+                c.media &&
+                pendingProcessingIds.has(c.media.id) &&
+                (!c.media.description || !String(c.media.description).trim())
+                  ? { ...c.media, is_processing: true }
+                  : nextAttachments[0] || c.media || null;
+
+              return {
+                ...c,
+                attachments: nextAttachments,
+                media: nextMedia,
+              };
+            }
+
+            const optimisticAtt = optimisticByCardId.get(c.id);
+            if (optimisticAtt && c.attachments === undefined) {
+              return {
+                ...c,
+                attachments: [optimisticAtt],
+                media: optimisticAtt,
+              };
+            }
+
+            return c;
+          })
+        );
+      }
+
       checkActionLogState();
 
       if (onSuccess) {
@@ -9842,7 +10060,7 @@ export const Canvas: React.FC<CanvasProps> = ({
       }
 
       // Trigger Gemini description/transcription for each attachment in background
-      if (Array.isArray(createdAttachmentIds) && createdAttachmentIds.length > 0) {
+      if (createdAttachmentIds.length > 0) {
         createdAttachmentIds.forEach((attId, idx) => {
           const item = successful[idx];
           triggerAttachmentProcess(attId, {
@@ -9851,6 +10069,24 @@ export const Canvas: React.FC<CanvasProps> = ({
             roomId: currentRoomId,
           }).catch((err) => {
             console.warn(`triggerAttachmentProcess failed for attachment ${attId}:`, err);
+            locallyProcessingAttIdsRef.current.delete(attId);
+            setCards((prev) =>
+              prev.map((c) => {
+                const matchesAtt = (c.attachments || []).some((a) => a.id === attId);
+                const matchesMedia = c.media?.id === attId;
+                if (!matchesAtt && !matchesMedia) return c;
+                return {
+                  ...c,
+                  attachments: c.attachments
+                    ? c.attachments.map((a) => (a.id === attId ? { ...a, is_processing: false } : a))
+                    : c.attachments,
+                  media:
+                    c.media && c.media.id === attId
+                      ? { ...c.media, is_processing: false }
+                      : c.media,
+                };
+              })
+            );
           });
         });
       }

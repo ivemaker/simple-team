@@ -152,12 +152,15 @@ async function startServer() {
   const geminiPost = async (
     endpoint: string,
     body: any,
-    operationName: string = 'gemini_call'
+    operationName: string = 'gemini_call',
+    options?: { retryOn429?: boolean }
   ): Promise<any> => {
     const apiKey = process.env.GEMINI_API_KEY_AGENTS || process.env.GEMINI_API_KEY;
     if (!apiKey) {
       throw new Error('GEMINI_API_KEY_AGENTS secret is missing on server');
     }
+
+    const shouldRetry429 = options?.retryOn429 ?? (operationName !== 'batchEmbedContents');
 
     const executeCall = async (): Promise<any> => {
       const maxRetries = 3;
@@ -202,13 +205,17 @@ async function startServer() {
         }
 
         if (response.status === 429) {
-          if (attempt < maxRetries) {
+          if (shouldRetry429 && attempt < maxRetries) {
             const delay = retryDelays[attempt];
             console.warn(`Gemini Queue HTTP 429 for ${operationName}. Retrying in ${delay}ms (attempt ${attempt + 1}/${maxRetries})...`);
             await sleep(delay);
             continue;
           } else {
-            console.error(`Gemini Queue HTTP 429 persists after ${maxRetries} retries for ${operationName}`);
+            console.error(
+              shouldRetry429
+                ? `Gemini Queue HTTP 429 persists after ${maxRetries} retries for ${operationName}`
+                : `Gemini Queue HTTP 429 for ${operationName} (no retry)`
+            );
             throw new GeminiRateLimitError('Rate limit exceeded, please try again in a minute');
           }
         }
@@ -391,98 +398,167 @@ async function startServer() {
     return { text: 'Failed to generate a text response.', usageMetadata };
   };
 
-  // Helper to build full embedding text from card and its attachment descriptions
-  const buildCardEmbeddingText = async (cardId: string): Promise<string> => {
-    const supabase = getSupabaseAdmin();
-    const { data: card } = await supabase
-      .from('cards')
-      .select('title, body, checklist')
-      .eq('id', cardId)
-      .maybeSingle();
+  interface RefreshEmbeddingsOptions {
+    roomIds?: string[] | null;
+    cardIds?: string[] | null;
+    limit?: number;
+    logContext?: {
+      userId?: string | null;
+      roomId?: string | null;
+      actionType?: string;
+    };
+  }
 
-    const title = (card?.title || '').trim();
-    const rawBody = (card?.body || '').trim();
-    const cleanBody = rawBody.replace(/<!--card_meta:[\s\S]*?-->/g, '').trim();
-    const checklist = Array.isArray(card?.checklist) ? card.checklist : [];
+  // Helper to refresh missing or stale card embeddings in batches via card_embeddings
+  const refreshEmbeddings = async (
+    options: RefreshEmbeddingsOptions = {}
+  ): Promise<{ processed: number; failed: number; rateLimited: boolean }> => {
+    let processed = 0;
+    let failed = 0;
+    let rateLimited = false;
 
-    const { data: atts } = await supabase
-      .from('attachments')
-      .select('storage_path, url, description')
-      .eq('card_id', cardId)
-      .is('deleted_at', null)
-      .limit(1);
-
-    const parts: string[] = [];
-    if (title) parts.push(title);
-    if (cleanBody) parts.push(cleanBody);
-    if (checklist.length > 0) {
-      const chkParts: string[] = [];
-      for (const group of checklist) {
-        if (group && typeof group === 'object') {
-          if (Array.isArray(group.items)) {
-            const listTitle = group.title || 'Checklist';
-            const itemStrs = group.items
-              .map((it: any) => `[${it?.done ? 'x' : ' '}] ${it?.text || ''}`)
-              .join(', ');
-            chkParts.push(`${listTitle}: ${itemStrs}`);
-          } else if (group.text) {
-            chkParts.push(`[${group.done ? 'x' : ' '}] ${group.text}`);
-          }
-        }
+    try {
+      if (Array.isArray(options.roomIds) && options.roomIds.length === 0) {
+        return { processed: 0, failed: 0, rateLimited: false };
       }
-      if (chkParts.length > 0) {
-        parts.push(`Checklists: ${chkParts.join(' | ')}`);
+      if (Array.isArray(options.cardIds) && options.cardIds.length === 0) {
+        return { processed: 0, failed: 0, rateLimited: false };
       }
-    }
 
-    if (atts && atts.length > 0) {
-      const att = atts[0];
-      let fileName = '';
-      if (att.storage_path) {
-        const pathParts = att.storage_path.split('/');
-        const last = pathParts[pathParts.length - 1] || '';
-        fileName = last.replace(/^\d+_/, '') || last;
-      } else if (att.url) {
+      const supabase = getSupabaseAdmin();
+      const limit = typeof options.limit === 'number' && options.limit > 0 ? options.limit : 50;
+
+      const { data: rows, error: rpcErr } = await supabase.rpc('cards_needing_embedding', {
+        p_room_ids: options.roomIds && options.roomIds.length > 0 ? options.roomIds : null,
+        p_card_ids: options.cardIds && options.cardIds.length > 0 ? options.cardIds : null,
+        p_limit: limit,
+      });
+
+      if (rpcErr) {
+        console.warn('cards_needing_embedding RPC error:', rpcErr);
+        return { processed: 0, failed: 0, rateLimited: false };
+      }
+
+      const items = Array.isArray(rows) ? rows : [];
+      if (items.length === 0) {
+        return { processed: 0, failed: 0, rateLimited: false };
+      }
+
+      const batchSize = 20;
+      const maxTextChars = 6000;
+      const endpoint =
+        'https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-001:batchEmbedContents';
+
+      for (let offset = 0; offset < items.length; offset += batchSize) {
+        const batch = items.slice(offset, offset + batchSize);
+        const batchTexts = batch.map(
+          (row: any) => String(row?.content || '').trim().slice(0, maxTextChars) || ' '
+        );
+
         try {
-          const u = new URL(att.url);
-          const pathParts = u.pathname.split('/');
-          fileName = pathParts[pathParts.length - 1] || '';
-        } catch {
-          fileName = '';
+          const requests = batchTexts.map((text) => ({
+            model: 'models/gemini-embedding-001',
+            content: {
+              parts: [{ text }],
+            },
+            outputDimensionality: 768,
+          }));
+
+          const data = await geminiPost(endpoint, { requests }, 'batchEmbedContents', {
+            retryOn429: false,
+          });
+
+          const totalChars = batchTexts.reduce((sum, text) => sum + (text.length || 1), 0);
+          const promptTokens =
+            Number(data?.usageMetadata?.promptTokenCount) || Math.ceil(totalChars / 4);
+
+          logAiUsage({
+            userId: options.logContext?.userId ?? null,
+            roomId:
+              options.logContext?.roomId ??
+              (batch.length === 1 && batch[0]?.room_id ? batch[0].room_id : null),
+            actionType: options.logContext?.actionType || 'embed_card',
+            model: 'gemini-embedding-001',
+            usageMetadata: {
+              promptTokenCount: promptTokens,
+              candidatesTokenCount: 0,
+            },
+          });
+
+          const embeddings = Array.isArray(data?.embeddings) ? data.embeddings : [];
+          const nowIso = new Date().toISOString();
+          const upsertRows: Array<{
+            card_id: string;
+            embedding: number[];
+            source_hash: string;
+            updated_at: string;
+          }> = [];
+
+          for (let i = 0; i < batch.length; i++) {
+            const row = batch[i];
+            const vector = embeddings[i]?.values;
+            if (!row?.card_id || !Array.isArray(vector) || vector.length === 0) {
+              failed++;
+              continue;
+            }
+            upsertRows.push({
+              card_id: row.card_id,
+              embedding: vector,
+              source_hash: row.content_hash,
+              updated_at: nowIso,
+            });
+          }
+
+          if (upsertRows.length > 0) {
+            const { error: upsertErr } = await supabase
+              .from('card_embeddings')
+              .upsert(upsertRows, { onConflict: 'card_id' });
+
+            if (upsertErr) {
+              console.warn('Supabase card_embeddings upsert error:', upsertErr);
+              failed += upsertRows.length;
+            } else {
+              processed += upsertRows.length;
+            }
+          }
+        } catch (batchErr: any) {
+          const msg = String(batchErr?.message || batchErr || '');
+          const isRateLimit =
+            batchErr instanceof GeminiRateLimitError ||
+            batchErr?.status === 429 ||
+            /429|rate limit/i.test(msg);
+
+          if (isRateLimit) {
+            console.warn('refreshEmbeddings rate limited, stopping remaining batches:', msg);
+            rateLimited = true;
+            break;
+          }
+
+          console.warn('refreshEmbeddings batch error:', msg);
+          failed += batch.length;
+        }
+
+        if (offset + batchSize < items.length) {
+          await sleep(15_000);
         }
       }
-      if (!fileName) fileName = 'file';
-
-      const mediaStr = `Media: ${fileName}`;
-      parts.push(mediaStr);
+    } catch (err: any) {
+      console.warn('refreshEmbeddings unexpected error:', err?.message || err);
     }
 
-    return parts.join('\n').trim() || ' ';
+    return { processed, failed, rateLimited };
   };
 
-  // Helper to recalculate and persist embedding for a card
+  // Helper to recalculate and persist embedding for a single card via refreshEmbeddings
   const updateCardEmbedding = async (
     cardId: string,
     logContext?: { userId?: string | null; roomId?: string | null }
   ): Promise<void> => {
-    try {
-      const text = await buildCardEmbeddingText(cardId);
-      const vector = await embedText(text, {
-        userId: logContext?.userId,
-        roomId: logContext?.roomId,
-        actionType: 'embed_card',
-      });
-      const supabase = getSupabaseAdmin();
-      const { error } = await supabase
-        .from('cards')
-        .update({ embedding: vector, updated_at: new Date().toISOString() })
-        .eq('id', cardId);
-      if (error) {
-        console.warn(`Supabase update embedding error for card ${cardId}:`, error);
-      }
-    } catch (err: any) {
-      console.warn(`Failed to update embedding for card ${cardId} (will be calculated during reindex):`, err?.message || err);
-    }
+    await refreshEmbeddings({
+      cardIds: [cardId],
+      limit: 1,
+      logContext,
+    });
   };
 
   // Helper to copy/link chat attachment to a specific card and update its embeddings
@@ -495,8 +571,12 @@ async function startServer() {
       description?: string | null;
     },
     userId?: string | null
-  ): Promise<{ success: boolean; attachmentId?: string; url?: string; cardId?: string; createdNewCard?: boolean; roomId?: string }> => {
+  ): Promise<{ success: boolean; error?: string; attachmentId?: string; url?: string; cardId?: string; createdNewCard?: boolean; roomId?: string }> => {
     try {
+      if (!userId || typeof userId !== 'string') {
+        return { success: false, error: 'userId is required' };
+      }
+
       const supabase = getSupabaseAdmin();
       const rawUrl = attachment.url || '';
       const rawStoragePath = attachment.storagePath || '';
@@ -555,21 +635,10 @@ async function startServer() {
         }
       }
 
-      // Determine requesting_user_id
-      let requestingUserId = userId;
-      if (!requestingUserId) {
-        const { data: cardData } = await supabase.from('cards').select('created_by').eq('id', cardId).maybeSingle();
-        requestingUserId = cardData?.created_by;
-      }
-      if (!requestingUserId) {
-        const { data: anyUser } = await supabase.from('users').select('id').limit(1).maybeSingle();
-        requestingUserId = anyUser?.id;
-      }
-
-      // 2. Call attach_media_to_card RPC
+      // 2. Call attach_media_to_card RPC using passed userId only
       const { data: attachRes, error: attachErr } = await supabase.rpc('attach_media_to_card', {
         target_card_id: cardId,
-        requesting_user_id: requestingUserId,
+        requesting_user_id: userId,
         p_url: finalUrl,
         p_storage_path: finalStoragePath,
         p_content_type: rawContentType,
@@ -578,6 +647,7 @@ async function startServer() {
 
       if (attachErr) {
         console.error('attach_media_to_card error in linkChatAttachmentToCard:', attachErr);
+        return { success: false, error: attachErr.message };
       }
 
       const targetCardId = attachRes?.card_id || cardId;
@@ -593,9 +663,9 @@ async function startServer() {
         createdNewCard: Boolean(attachRes?.created_new_card),
         roomId: attachRes?.room_id,
       };
-    } catch (err) {
+    } catch (err: any) {
       console.error('linkChatAttachmentToCard error:', err);
-      return { success: false };
+      return { success: false, error: err?.message || 'linkChatAttachmentToCard failed' };
     }
   };
 
@@ -2295,7 +2365,10 @@ ${sourceTexts}
           return res.status(403).json({ error: st(userLang, 'error.forbidden_room') });
         }
 
-        await updateCardEmbedding(cardId, { userId, roomId: targetRoomId });
+        await refreshEmbeddings({
+          cardIds: [cardId],
+          logContext: { userId, roomId: targetRoomId },
+        });
         return res.json({ success: true });
       }
 
@@ -2770,6 +2843,24 @@ ${sourceTexts}
             // Channel C: Semantic search with threshold (skip if short simple message without '?')
             let semanticCards: any[] = [];
             if (!isSimpleMessage && queryEmbedding) {
+              let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+              try {
+                await Promise.race([
+                  refreshEmbeddings({
+                    roomIds: targetRoomIds,
+                    limit: 20,
+                    logContext: { userId, roomId },
+                  }),
+                  new Promise<void>((resolve) => {
+                    refreshTimer = setTimeout(resolve, 4000);
+                  }),
+                ]);
+              } catch {
+                // Ignore timeout/errors; search proceeds anyway
+              } finally {
+                if (refreshTimer) clearTimeout(refreshTimer);
+              }
+
               const { data: matched, error: matchError } = await supabase.rpc('match_cards', {
                 query_embedding: queryEmbedding,
                 room_ids: targetRoomIds,
@@ -5217,29 +5308,22 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                 });
 
                 if (attachment_url || attachment_storage_path) {
-                  await linkChatAttachmentToCard(newCard.id, {
-                    url: attachment_url,
-                    storagePath: attachment_storage_path,
-                    contentType: attachment_content_type,
-                    description: attachment_description,
-                  });
+                  await linkChatAttachmentToCard(
+                    newCard.id,
+                    {
+                      url: attachment_url,
+                      storagePath: attachment_storage_path,
+                      contentType: attachment_content_type,
+                      description: attachment_description,
+                    },
+                    userId
+                  );
                 } else {
-                  const textToEmbed = [cardTitle, cardBody].filter(Boolean).join('\n').trim();
-                  if (textToEmbed) {
-                    try {
-                      const vector = await embedText(textToEmbed, {
-                        userId,
-                        roomId,
-                        actionType: 'embed_card',
-                      });
-                      await supabase
-                        .from('cards')
-                        .update({ embedding: vector, updated_at: new Date().toISOString() })
-                        .eq('id', newCard.id);
-                    } catch (embedErr) {
-                      console.warn('Failed to embed newly created card from agent:', embedErr);
-                    }
-                  }
+                  await refreshEmbeddings({
+                    cardIds: [newCard.id],
+                    limit: 1,
+                    logContext: { userId, roomId },
+                  });
                 }
 
                 try {
@@ -5777,29 +5861,11 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                       updatedNames.push(`«${stateAfter.title || existingCard.title || st(userLang, 'action.unnamed_card')}»`);
 
                       if (stateAfter.title !== undefined || stateAfter.body !== undefined) {
-                        const fullText = [
-                          stateAfter.title !== undefined ? stateAfter.title : existingCard.title,
-                          stateAfter.body !== undefined ? stateAfter.body : existingCard.body,
-                        ]
-                          .filter(Boolean)
-                          .join('\n')
-                          .trim();
-
-                        if (fullText) {
-                          try {
-                            const vector = await embedText(fullText, {
-                              userId,
-                              roomId,
-                              actionType: 'embed_card',
-                            });
-                            await supabase
-                              .from('cards')
-                              .update({ embedding: vector, updated_at: new Date().toISOString() })
-                              .eq('id', cardId);
-                          } catch (embedErr) {
-                            console.warn('Failed to re-embed card on update:', embedErr);
-                          }
-                        }
+                        await refreshEmbeddings({
+                          cardIds: [cardId],
+                          limit: 1,
+                          logContext: { userId, roomId },
+                        });
                       }
 
                       try {
@@ -11012,6 +11078,19 @@ ${bodyFormatted}
         return res.status(403).json({ error: st(reqLang, 'error.forbidden_room_edit') });
       }
 
+      const hasExistingDescription =
+        typeof attRow.description === 'string' && attRow.description.trim().length > 0;
+      if (!hasExistingDescription) {
+        try {
+          await supabase
+            .from('attachments')
+            .update({ is_processing: true })
+            .eq('id', attachmentId);
+        } catch (flagErr) {
+          console.warn(`Failed to set is_processing = true for attachment ${attachmentId}:`, flagErr);
+        }
+      }
+
       // Respond immediately to the client only after auth & edit permission checks succeed
       res.json({ success: true, message: 'Processing started', attachmentId });
 
@@ -11725,114 +11804,233 @@ ${bodyFormatted}
     }
   });
 
-  // API Endpoint: /api/admin/reindex (Calculate missing embeddings - Owner only)
-  app.post('/api/admin/reindex', async (req, res) => {
+  async function requireOwnerAdmin(
+    req: express.Request,
+    res: express.Response
+  ): Promise<{
+    user: { id: string; email?: string };
+    supabaseAdmin: ReturnType<typeof getSupabaseAdmin>;
+    reqLang: ServerLang;
+  } | null> {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || typeof authHeader !== 'string' || !authHeader.startsWith('Bearer ')) {
+      res.status(401).json({ error: 'Unauthorized: missing bearer token' });
+      return null;
+    }
+
+    const token = authHeader.slice(7).trim();
+    if (!token) {
+      res.status(401).json({ error: 'Unauthorized: empty token' });
+      return null;
+    }
+
+    const supabaseAdmin = getSupabaseAdmin();
+    const {
+      data: { user },
+      error: authError,
+    } = await supabaseAdmin.auth.getUser(token);
+
+    if (authError || !user || !user.id) {
+      res.status(401).json({ error: 'Unauthorized: invalid token' });
+      return null;
+    }
+
+    const reqLang = await getUserLang(user.id);
+
+    const { data: profile, error: profileErr } = await supabaseAdmin
+      .from('profiles')
+      .select('role, email')
+      .eq('id', user.id)
+      .maybeSingle();
+
+    if (profileErr) {
+      console.error('Error fetching admin profile:', profileErr);
+      res.status(500).json({ error: st(reqLang, 'error.admin_verify_failed') });
+      return null;
+    }
+
+    const userEmail = (profile?.email || user.email || '').toLowerCase().trim();
+    const userRole = profile?.role;
+
+    if (userRole !== 'owner' || userEmail !== 'ivemaker@gmail.com') {
+      res.status(403).json({
+        error: st(reqLang, 'error.admin_only'),
+      });
+      return null;
+    }
+
+    return { user, supabaseAdmin, reqLang };
+  }
+
+  interface ReindexJobState {
+    running: boolean;
+    processed: number;
+    failed: number;
+    lastError: string | null;
+    startedAt: number | null;
+  }
+
+  const reindexJobState: ReindexJobState = {
+    running: false,
+    processed: 0,
+    failed: 0,
+    lastError: null,
+    startedAt: null,
+  };
+
+  const runBackgroundReindexJob = async (userId: string, reqLang: ServerLang): Promise<void> => {
+    const MAX_DURATION_MS = 30 * 60 * 1000;
+    const BATCH_PAUSE_MS = 15_000;
+    const RATE_LIMIT_PAUSE_MS = 60_000;
+    const MAX_CONSECUTIVE_RATE_LIMITS = 3;
+
+    const startedAt = reindexJobState.startedAt || Date.now();
+    let consecutiveRateLimits = 0;
+
     try {
-      // 1. Authenticate via Bearer session JWT token
-      const authHeader = req.headers.authorization;
-      if (!authHeader || typeof authHeader !== 'string' || !authHeader.startsWith('Bearer ')) {
-        return res.status(401).json({ error: 'Unauthorized: missing bearer token' });
+      while (true) {
+        if (Date.now() - startedAt >= MAX_DURATION_MS) {
+          reindexJobState.lastError =
+            reqLang === 'ru'
+              ? 'Превышено время фонового досчёта (30 мин), продолжите позже'
+              : 'Background refresh time limit (30 min) reached, continue later';
+          break;
+        }
+
+        const res = await refreshEmbeddings({
+          limit: 20,
+          logContext: { userId, actionType: 'embed_card' },
+        });
+
+        reindexJobState.processed += res.processed;
+        reindexJobState.failed += res.failed;
+
+        if (res.rateLimited) {
+          consecutiveRateLimits++;
+          if (consecutiveRateLimits >= MAX_CONSECUTIVE_RATE_LIMITS) {
+            reindexJobState.lastError =
+              reqLang === 'ru'
+                ? 'Лимит Gemini, продолжите позже'
+                : 'Gemini rate limit reached, continue later';
+            break;
+          }
+          await sleep(RATE_LIMIT_PAUSE_MS);
+          continue;
+        }
+
+        consecutiveRateLimits = 0;
+
+        if (res.processed <= 0) {
+          if (res.failed > 0 && !reindexJobState.lastError) {
+            reindexJobState.lastError =
+              reqLang === 'ru'
+                ? 'Ошибка при расчёте эмбеддингов, продолжите позже'
+                : 'Embedding calculation failed, please continue later';
+          }
+          break;
+        }
+
+        if (Date.now() - startedAt >= MAX_DURATION_MS) {
+          reindexJobState.lastError =
+            reqLang === 'ru'
+              ? 'Превышено время фонового досчёта (30 мин), продолжите позже'
+              : 'Background refresh time limit (30 min) reached, continue later';
+          break;
+        }
+
+        await sleep(BATCH_PAUSE_MS);
+      }
+    } catch (jobErr: any) {
+      console.error('Background reindex job error:', jobErr);
+      reindexJobState.lastError = jobErr?.message || st(reqLang, 'error.admin_reindex_failed');
+    } finally {
+      reindexJobState.running = false;
+    }
+  };
+
+  // API Endpoint: /api/admin/embedding-status (Count cards needing embedding & background job status - Owner only)
+  app.post('/api/admin/embedding-status', async (req, res) => {
+    try {
+      const adminAuth = await requireOwnerAdmin(req, res);
+      if (!adminAuth) return;
+
+      const { supabaseAdmin } = adminAuth;
+      const { data: remainingData, error: countErr } = await supabaseAdmin.rpc(
+        'count_cards_needing_embedding'
+      );
+
+      if (countErr) {
+        console.error('Error counting cards needing embedding:', countErr);
+        return res.status(500).json({ error: countErr.message || 'Failed to count embeddings' });
       }
 
-      const token = authHeader.slice(7).trim();
-      if (!token) {
-        return res.status(401).json({ error: 'Unauthorized: empty token' });
-      }
+      const remaining = typeof remainingData === 'number' ? remainingData : Number(remainingData) || 0;
+      return res.json({
+        remaining,
+        running: reindexJobState.running,
+        processed: reindexJobState.processed,
+        failed: reindexJobState.failed,
+        lastError: reindexJobState.lastError,
+      });
+    } catch (err: any) {
+      console.error('Admin embedding-status error:', err);
+      const errLang = await getUserLang((req as any).user?.id);
+      return res.status(500).json({ error: err.message || st(errLang, 'error.admin_reindex_failed') });
+    }
+  });
 
-      const supabaseAdmin = getSupabaseAdmin();
-      const {
-        data: { user },
-        error: authError,
-      } = await supabaseAdmin.auth.getUser(token);
+  // API Endpoint: /api/admin/reindex (Start background embedding refresh job - Owner only)
+  app.post('/api/admin/reindex', async (req, res) => {
+    let acquiredLock = false;
+    try {
+      const adminAuth = await requireOwnerAdmin(req, res);
+      if (!adminAuth) return;
 
-      if (authError || !user || !user.id) {
-        return res.status(401).json({ error: 'Unauthorized: invalid token' });
-      }
+      const { user, supabaseAdmin, reqLang } = adminAuth;
 
-      const reqLang = await getUserLang(user.id);
-
-      // 2. Authorize: check profile role === 'owner' AND email === 'ivemaker@gmail.com'
-      const { data: profile, error: profileErr } = await supabaseAdmin
-        .from('profiles')
-        .select('role, email')
-        .eq('id', user.id)
-        .maybeSingle();
-
-      if (profileErr) {
-        console.error('Error fetching admin profile:', profileErr);
-        return res.status(500).json({ error: st(reqLang, 'error.admin_verify_failed') });
-      }
-
-      const userEmail = (profile?.email || user.email || '').toLowerCase().trim();
-      const userRole = profile?.role;
-
-      if (userRole !== 'owner' || userEmail !== 'ivemaker@gmail.com') {
-        return res.status(403).json({
-          error: st(reqLang, 'error.admin_only'),
+      if (reindexJobState.running) {
+        const { data: remainingData, error: countErr } = await supabaseAdmin.rpc(
+          'count_cards_needing_embedding'
+        );
+        if (countErr) {
+          console.warn('Error counting remaining cards needing embedding:', countErr);
+        }
+        const remaining = typeof remainingData === 'number' ? remainingData : Number(remainingData) || 0;
+        return res.json({
+          started: false,
+          running: true,
+          remaining,
         });
       }
 
-      // 3. Find all cards where embedding is null and deleted_at is null across entire DB
-      const { data: missingCards, error: findErr } = await supabaseAdmin
-        .from('cards')
-        .select('id, room_id, user_id')
-        .is('embedding', null)
-        .is('deleted_at', null);
+      // Reserve lock synchronously before async RPC check
+      reindexJobState.running = true;
+      reindexJobState.processed = 0;
+      reindexJobState.failed = 0;
+      reindexJobState.lastError = null;
+      reindexJobState.startedAt = Date.now();
+      acquiredLock = true;
 
-      if (findErr) {
-        console.error('Error finding cards without embedding:', findErr);
-        return res.status(500).json({ error: st(reqLang, 'error.admin_reindex_find_failed', { message: findErr.message }) });
-      }
-
-      const cardsToProcess = missingCards || [];
-      let processed = 0;
-      let failed = 0;
-
-      for (const card of cardsToProcess) {
-        try {
-          const text = await buildCardEmbeddingText(card.id);
-          const vector = await embedText(text, {
-            userId: user.id,
-            roomId: card.room_id || null,
-            actionType: 'reindex',
-          });
-
-          const { error: updateErr } = await supabaseAdmin
-            .from('cards')
-            .update({ embedding: vector, updated_at: new Date().toISOString() })
-            .eq('id', card.id);
-
-          if (updateErr) {
-            console.warn(`Failed to save embedding for card ${card.id}:`, updateErr);
-            failed++;
-          } else {
-            processed++;
-          }
-        } catch (cardErr) {
-          console.warn(`Error calculating embedding for card ${card.id}:`, cardErr);
-          failed++;
-        }
-      }
-
-      // 4. Count remaining cards without embedding
-      const { count: remainingCount, error: countErr } = await supabaseAdmin
-        .from('cards')
-        .select('*', { count: 'exact', head: true })
-        .is('embedding', null)
-        .is('deleted_at', null);
+      const { data: remainingData, error: countErr } = await supabaseAdmin.rpc(
+        'count_cards_needing_embedding'
+      );
 
       if (countErr) {
-        console.warn('Error counting remaining cards without embedding:', countErr);
+        console.warn('Error counting remaining cards needing embedding:', countErr);
       }
 
-      const remaining = typeof remainingCount === 'number' ? remainingCount : 0;
+      const remaining = typeof remainingData === 'number' ? remainingData : Number(remainingData) || 0;
+
+      void runBackgroundReindexJob(user.id, reqLang);
 
       return res.json({
-        processed,
-        failed,
+        started: true,
         remaining,
       });
     } catch (err: any) {
+      if (acquiredLock) {
+        reindexJobState.running = false;
+      }
       console.error('Admin reindex error:', err);
       const errLang = await getUserLang((req as any).user?.id);
       return res.status(500).json({ error: err.message || st(errLang, 'error.admin_reindex_failed') });

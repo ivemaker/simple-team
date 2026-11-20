@@ -71,7 +71,7 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
             {title}
           </h3>
           {message && (
-            <p className="text-xs text-neutral-500 leading-relaxed">
+            <p className="text-xs text-neutral-500 leading-relaxed whitespace-pre-line">
               {message}
             </p>
           )}

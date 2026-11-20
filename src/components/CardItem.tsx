@@ -4175,6 +4175,8 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                 <span className="text-neutral-400 italic select-none">{t("card.couldNotParseFile")}</span>
               ) : body ? (
                 <>{displayCleanBody}</>
+              ) : !isMediaText && displayMediaDescription ? (
+                <>{displayMediaDescription}</>
               ) : (
                 <span className="text-neutral-300 select-none">{t("card.noDescription")}</span>
               )}
@@ -4238,6 +4240,8 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                 <span className="text-neutral-400 italic select-none">{t("card.couldNotParseFile")}</span>
               ) : body ? (
                 <>{displayCleanBody}</>
+              ) : !isMediaText && displayMediaDescription ? (
+                <>{displayMediaDescription}</>
               ) : (
                 <span className="text-neutral-300 select-none">{t("card.descriptionPlaceholder")}</span>
               )}
