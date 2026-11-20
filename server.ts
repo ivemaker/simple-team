@@ -2950,6 +2950,35 @@ ${sourceTexts}
               }
             }
 
+            // Backfill full checklist JSON for cards returned by RPCs without checklist field
+            const missingChecklistIds = combinedCards
+              .filter((c: any) => !Array.isArray(c.checklist))
+              .map((c: any) => c.id)
+              .filter(Boolean);
+            if (missingChecklistIds.length > 0) {
+              try {
+                const { data: checklistRows } = await supabase
+                  .from('cards')
+                  .select('id, checklist')
+                  .in('id', missingChecklistIds);
+                if (checklistRows) {
+                  const checklistById = new Map<string, any>();
+                  for (const row of checklistRows) {
+                    if (row.id && Array.isArray(row.checklist)) {
+                      checklistById.set(row.id, row.checklist);
+                    }
+                  }
+                  for (const c of combinedCards) {
+                    if (!Array.isArray(c.checklist) && checklistById.has(c.id)) {
+                      c.checklist = checklistById.get(c.id);
+                    }
+                  }
+                }
+              } catch (chkErr) {
+                console.warn('Failed to load card checklists for context:', chkErr);
+              }
+            }
+
             // Collect all assignee IDs from cards and their checklist items
             const allAssigneeIds = new Set<string>();
             for (const c of combinedCards) {
@@ -3003,6 +3032,7 @@ ${sourceTexts}
             };
 
             const renderedLines: string[] = [];
+            let listedItemsTotal = 0;
             for (const c of combinedCards) {
               const cardLabel = await getOrAssignCardLabel(c.id);
               const label = `[${cardLabel}]`;
@@ -3053,38 +3083,74 @@ ${sourceTexts}
                 }
               }
 
+              let checklistBlock = '';
               if (Array.isArray(c.checklist) && c.checklist.length > 0) {
-                const chkParts: string[] = [];
+                const checklistLines: string[] = [];
+                let cardListCount = 0;
+                let cardTotalItems = 0;
+                let cardDoneItems = 0;
+                const flatLegacyItems: any[] = [];
+
                 for (const g of c.checklist) {
                   if (g && Array.isArray(g.items)) {
-                    const visibleItems = g.items.filter((it: any) => !it.hidden);
+                    const visibleItems = g.items.filter((it: any) => !it?.hidden);
                     if (visibleItems.length > 0) {
+                      cardListCount += 1;
                       const totalCount = visibleItems.length;
-                      const doneCount = visibleItems.filter((it: any) => it.done).length;
-                      const itemsFormatted = visibleItems.map((it: any, idx: number) => {
-                        const checkMark = it.done ? '☑' : '☐';
-                        const itemText = (it.text || '').trim();
-                        const details: string[] = [];
-                        if (it.is_task) details.push('подзадача');
-                        const itEmail = it.assignee_email || (it.assignee_id ? assigneeEmailMap.get(it.assignee_id) : null);
-                        if (itEmail) details.push(`исполнитель ${itEmail}`);
-                        const due = it.due_at || it.due_date;
-                        if (due) details.push(`срок ${formatChecklistDate(due)}`);
-                        if (it.status && it.status !== (it.done ? 'done' : 'todo')) {
-                          details.push(`статус ${formatChecklistStatus(it.status)}`);
-                        }
-                        const detailsStr = details.length > 0 ? ` (${details.join(', ')})` : '';
-                        return `${idx + 1}. ${checkMark} ${itemText}${detailsStr}`;
-                      });
-                      chkParts.push(`Чек-лист «${g.title || 'Чек-лист'}» (готово ${doneCount} из ${totalCount}): ${itemsFormatted.join('; ')}`);
+                      const doneCount = visibleItems.filter((it: any) => Boolean(it?.done)).length;
+                      cardTotalItems += totalCount;
+                      cardDoneItems += doneCount;
+
+                      const listTitle = g.title || 'Чек-лист';
+                      if (listedItemsTotal < 400) {
+                        listedItemsTotal += totalCount;
+                        const itemsFormatted = visibleItems.map((it: any, idx: number) => {
+                          const checkMark = it.done ? '☑' : '☐';
+                          const itemText = (it.text || '').trim();
+                          const details: string[] = [];
+                          if (it.is_task) details.push('подзадача');
+                          const itEmail = it.assignee_email || (it.assignee_id ? assigneeEmailMap.get(it.assignee_id) : null);
+                          if (itEmail) details.push(`исполнитель ${itEmail}`);
+                          const due = it.due_at || it.due_date;
+                          if (due) details.push(`срок ${formatChecklistDate(due)}`);
+                          if (it.status && it.status !== (it.done ? 'done' : 'todo')) {
+                            details.push(`статус ${formatChecklistStatus(it.status)}`);
+                          }
+                          const detailsStr = details.length > 0 ? ` (${details.join(', ')})` : '';
+                          return `${idx + 1}. ${checkMark} ${itemText}${detailsStr}`;
+                        });
+                        checklistLines.push(`Чек-лист «${listTitle}» (готово ${doneCount} из ${totalCount}): ${itemsFormatted.join('; ')}`);
+                      } else {
+                        checklistLines.push(`Чек-лист «${listTitle}» (готово ${doneCount} из ${totalCount}): пункты не перечислены (${totalCount} шт.)`);
+                      }
                     }
                   } else if (g && g.text && !g.hidden) {
-                    const checkMark = g.done ? '☑' : '☐';
-                    chkParts.push(`${checkMark} ${g.text}`);
+                    flatLegacyItems.push(g);
                   }
                 }
-                if (chkParts.length > 0) {
-                  metaParts.push(chkParts.join(' | '));
+
+                if (flatLegacyItems.length > 0) {
+                  cardListCount += 1;
+                  const totalCount = flatLegacyItems.length;
+                  const doneCount = flatLegacyItems.filter((it: any) => Boolean(it?.done)).length;
+                  cardTotalItems += totalCount;
+                  cardDoneItems += doneCount;
+
+                  if (listedItemsTotal < 400) {
+                    listedItemsTotal += totalCount;
+                    const itemsFormatted = flatLegacyItems.map((it: any, idx: number) => {
+                      const checkMark = it.done ? '☑' : '☐';
+                      return `${idx + 1}. ${checkMark} ${(it.text || '').trim()}`;
+                    });
+                    checklistLines.push(`Чек-лист (готово ${doneCount} из ${totalCount}): ${itemsFormatted.join('; ')}`);
+                  } else {
+                    checklistLines.push(`Чек-лист (готово ${doneCount} из ${totalCount}): пункты не перечислены (${totalCount} шт.)`);
+                  }
+                }
+
+                if (checklistLines.length > 0) {
+                  const summaryLine = `Чек-лист: списков ${cardListCount}, пунктов всего ${cardTotalItems}, выполнено ${cardDoneItems}, осталось ${cardTotalItems - cardDoneItems}`;
+                  checklistBlock = `\n  ${summaryLine}\n  ${checklistLines.join('\n  ')}`;
                 }
               } else {
                 const rawChkSummary = (c.checklist_summary || '').trim();
@@ -3099,7 +3165,7 @@ ${sourceTexts}
               }
 
               const roomLocStr = ` (${formatRoomLocation(c.room_id, roomId, visibleRoomChain, roomIdToTitle)})`;
-              renderedLines.push(`${label}${labelTag} ${mainText}${roomLocStr}${metaStr}`);
+              renderedLines.push(`${label}${labelTag} ${mainText}${roomLocStr}${metaStr}${checklistBlock}`);
             }
             cardsContext = renderedLines.join('\n');
           }
@@ -4498,6 +4564,7 @@ ${knowledgeBaseBlock}
 МАССОВЫЕ ОПЕРАЦИИ:
 - Если пользователь просит выполнить действие над несколькими карточками (например "удали эти три задачи", "поставь статус done для K1, K2 и K3", "сделай копии этих двух карточек") — передавай список номеров в card_refs или вызывай соответствующие инструменты для каждой карточки.
 - ПРАВИЛО ДЛЯ ЧЕК-ЛИСТОВ: для нескольких пунктов чек-листа сразу — ВСЕГДА используй массовые инструменты (create_checklists, update_checklist_items_bulk), а НЕ цикл по одному пункту!
+- На вопросы «сколько пунктов / сколько выполнено» отвечай по готовым итогам из контекста («пунктов всего», «готово x из y»), не пересчитывая пункты вручную.
 
 ОПЕРАЦИИ С ЧЕК-ЛИСТАМИ, СПИСКАМИ, ВЛОЖЕНИЯМИ И СТИКЕРАМИ:
 - Создать чек-листы или план/список задач из текста/файла/описания: create_checklists (разбивает текст на логичные списки и короткие формулировки пунктов).
