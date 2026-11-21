@@ -353,3 +353,229 @@ export function computeExpandedStickerBounds(
     changed,
   };
 }
+
+export interface RectBox {
+  pos_x: number;
+  pos_y: number;
+  width: number;
+  height: number;
+}
+
+export interface StickerMoveUpdate {
+  id: string;
+  pos_x: number;
+  pos_y: number;
+  width?: number;
+  height?: number;
+}
+
+export const FREEFORM_NEIGHBOR_MIN_GAP = 12;
+
+function hasHorizontalOverlap(a: RectBox, b: RectBox): boolean {
+  return Math.min(a.pos_x + a.width, b.pos_x + b.width) > Math.max(a.pos_x, b.pos_x);
+}
+
+function hasVerticalOverlap(a: RectBox, b: RectBox): boolean {
+  return Math.min(a.pos_y + a.height, b.pos_y + b.height) > Math.max(a.pos_y, b.pos_y);
+}
+
+/**
+ * Computes cascading downward neighbor shifts inside a freeform sticker when one or more
+ * member cards grow taller or wider, plus sticker down/right expansion if content overflows.
+ * Does not shrink the sticker and does not affect column stickers.
+ */
+export function computeFreeformStickerGrowth(
+  sticker: CardLike,
+  members: CardLike[],
+  oldRects: Map<string, RectBox>,
+  newSizes: Map<string, { width: number; height: number }>,
+  dirtyCardIds: Set<string>
+): {
+  moves: StickerMoveUpdate[];
+  shiftedCardIds: string[];
+  stickerExpanded: boolean;
+} {
+  if (sticker.sticker_layout === 'column' || members.length === 0) {
+    return { moves: [], shiftedCardIds: [], stickerExpanded: false };
+  }
+
+  const getFallbackRect = (m: CardLike): RectBox => ({
+    pos_x: m.pos_x,
+    pos_y: m.pos_y,
+    width: m.width && m.width > 0 ? m.width : 240,
+    height: m.height && m.height > 0 ? m.height : m.type === 'task' ? 110 : 80,
+  });
+
+  const baseRects = new Map<string, RectBox>();
+  const curRects = new Map<string, RectBox>();
+
+  for (const m of members) {
+    const base = oldRects.get(m.id) || getFallbackRect(m);
+    const oldCopy: RectBox = { ...base };
+    baseRects.set(m.id, oldCopy);
+
+    const newSize = dirtyCardIds.has(m.id) ? newSizes.get(m.id) : undefined;
+    curRects.set(m.id, {
+      pos_x: base.pos_x,
+      pos_y: base.pos_y,
+      width: newSize ? newSize.width : base.width,
+      height: newSize ? newSize.height : base.height,
+    });
+  }
+
+  const ancestors = new Map<string, Set<string>>();
+  const queue: string[] = Array.from(dirtyCardIds)
+    .filter((id) => curRects.has(id))
+    .sort((a, b) => (baseRects.get(a)?.pos_y ?? 0) - (baseRects.get(b)?.pos_y ?? 0));
+  const inQueue = new Set<string>(queue);
+
+  while (queue.length > 0) {
+    const pusherId = queue.shift()!;
+    inQueue.delete(pusherId);
+
+    const pOld = baseRects.get(pusherId);
+    const pCur = curRects.get(pusherId);
+    if (!pOld || !pCur) continue;
+
+    // Only push if this card actually expanded downward/shifted or widened compared to baseline
+    const pOldBottom = pOld.pos_y + pOld.height;
+    const pCurBottom = pCur.pos_y + pCur.height;
+    if (pCurBottom <= pOldBottom && pCur.width <= pOld.width) continue;
+
+    const pAncestors = ancestors.get(pusherId);
+
+    for (const neighbor of members) {
+      if (neighbor.id === pusherId) continue;
+      if (dirtyCardIds.has(neighbor.id)) continue;
+      if (pAncestors?.has(neighbor.id)) continue;
+
+      const nOld = baseRects.get(neighbor.id);
+      const nCur = curRects.get(neighbor.id);
+      if (!nOld || !nCur) continue;
+
+      // Neighbor must sit below pusher in pre-shift order
+      if (nOld.pos_y < pOld.pos_y) continue;
+
+      // Must horizontally intersect NOW
+      if (!hasHorizontalOverlap(pCur, nCur)) continue;
+
+      // Must vertically intersect NOW (pusher bottom intrudes past neighbor top)
+      if (pCurBottom <= nCur.pos_y) continue;
+
+      // Only push neighbors it STARTED overlapping (ignore pairs that already overlapped prior to edit)
+      const wasAlreadyOverlapping =
+        hasHorizontalOverlap(pOld, nOld) && hasVerticalOverlap(pOld, nOld);
+      if (wasAlreadyOverlapping) continue;
+
+      const oldGap = nOld.pos_y - pOldBottom;
+      const desiredGap = Math.max(FREEFORM_NEIGHBOR_MIN_GAP, oldGap);
+      const targetY = Math.round(pCurBottom + desiredGap);
+
+      if (targetY > nCur.pos_y) {
+        nCur.pos_y = targetY;
+
+        let nAnc = ancestors.get(neighbor.id);
+        if (!nAnc) {
+          nAnc = new Set<string>();
+          ancestors.set(neighbor.id, nAnc);
+        }
+        nAnc.add(pusherId);
+        if (pAncestors) {
+          pAncestors.forEach((aid) => nAnc!.add(aid));
+        }
+
+        if (!inQueue.has(neighbor.id)) {
+          queue.push(neighbor.id);
+          inQueue.add(neighbor.id);
+        }
+      }
+    }
+  }
+
+  const moves: StickerMoveUpdate[] = [];
+  const shiftedCardIds: string[] = [];
+
+  for (const m of members) {
+    const base = baseRects.get(m.id)!;
+    const cur = curRects.get(m.id)!;
+    if (cur.pos_y !== base.pos_y || cur.pos_x !== base.pos_x) {
+      moves.push({
+        id: m.id,
+        pos_x: Math.round(cur.pos_x),
+        pos_y: Math.round(cur.pos_y),
+      });
+      shiftedCardIds.push(m.id);
+    }
+  }
+
+  // Step b: Expand freeform sticker down/right if content extends past right/bottom bounds (never shrink)
+  let maxRight = -Infinity;
+  let maxBottom = -Infinity;
+  for (const m of members) {
+    const cur = curRects.get(m.id)!;
+    maxRight = Math.max(maxRight, cur.pos_x + cur.width);
+    maxBottom = Math.max(maxBottom, cur.pos_y + cur.height);
+  }
+
+  const curW = sticker.width || 480;
+  const curH = sticker.height || 320;
+  const newW = Math.max(curW, Math.round(maxRight + STICKER_PADDING - sticker.pos_x));
+  const newH = Math.max(curH, Math.round(maxBottom + STICKER_PADDING - sticker.pos_y));
+  const stickerExpanded = newW > curW || newH > curH;
+
+  if (stickerExpanded) {
+    moves.push({
+      id: sticker.id,
+      pos_x: Math.round(sticker.pos_x),
+      pos_y: Math.round(sticker.pos_y),
+      width: newW,
+      height: newH,
+    });
+  }
+
+  return { moves, shiftedCardIds, stickerExpanded };
+}
+
+/**
+ * Computes exact tight bounds for a freeform sticker around its live member cards:
+ * 32px left/right/bottom padding and 40px header + 32px top padding (72px above top card).
+ * Can both shrink and shift (pos_x, pos_y, width, height); returns null for empty or column stickers.
+ */
+export function computeFitStickerBounds(
+  sticker: CardLike,
+  members: CardLike[],
+  getMemberSize: (card: CardLike) => { width: number; height: number }
+): { pos_x: number; pos_y: number; width: number; height: number; changed: boolean } | null {
+  if (sticker.sticker_layout === 'column' || members.length === 0) {
+    return null;
+  }
+
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+
+  for (const m of members) {
+    const sz = getMemberSize(m);
+    minX = Math.min(minX, m.pos_x);
+    minY = Math.min(minY, m.pos_y);
+    maxX = Math.max(maxX, m.pos_x + sz.width);
+    maxY = Math.max(maxY, m.pos_y + sz.height);
+  }
+
+  const pos_x = Math.round(minX - STICKER_PADDING);
+  const pos_y = Math.round(minY - STICKER_HEADER_HEIGHT - STICKER_PADDING);
+  const width = Math.max(240, Math.round(maxX + STICKER_PADDING - pos_x));
+  const height = Math.max(120, Math.round(maxY + STICKER_PADDING - pos_y));
+
+  const curW = sticker.width || 480;
+  const curH = sticker.height || 320;
+  const changed =
+    pos_x !== sticker.pos_x ||
+    pos_y !== sticker.pos_y ||
+    width !== curW ||
+    height !== curH;
+
+  return { pos_x, pos_y, width, height, changed };
+}
+

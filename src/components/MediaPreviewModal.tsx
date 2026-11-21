@@ -1,12 +1,29 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
-import { X, Crop, Download, Film, FileText, ExternalLink, Volume2, Table, RotateCw, Loader2 } from 'lucide-react';
+import { X, Crop, Download, Film, FileText, ExternalLink, Volume2, Table, RotateCw, Loader2, Box } from 'lucide-react';
 import { CardAttachment } from '../types';
-import { isImageAttachment, isVideoAttachment, isAudioAttachment } from '../utils/cardMetadata';
+import { isImageAttachment, isVideoAttachment, isAudioAttachment, isPdfAttachment, isGlbAttachment } from '../utils/cardMetadata';
 import { getSupabase } from '../lib/supabase';
 import { formatRelativeTime } from '../lib/dateUtils';
 import { TranslatableText } from './TranslatableText';
+import { PdfViewer } from './PdfViewer';
+
+declare module 'react' {
+  namespace JSX {
+    interface IntrinsicElements {
+      'model-viewer': React.DetailedHTMLProps<React.HTMLAttributes<HTMLElement>, HTMLElement> & {
+        src?: string;
+        alt?: string;
+        'camera-controls'?: boolean;
+        'auto-rotate'?: boolean;
+        'shadow-intensity'?: string;
+        loading?: 'auto' | 'lazy' | 'eager';
+        ref?: React.Ref<HTMLElement>;
+      };
+    }
+  }
+}
 
 interface MediaPreviewModalProps {
   isOpen: boolean;
@@ -27,10 +44,14 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
   const [activeAtt, setActiveAtt] = useState<CardAttachment | null>(attachment);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [selectedSheetIndex, setSelectedSheetIndex] = useState(0);
+  const [modelViewerReady, setModelViewerReady] = useState(false);
+  const [modelStatus, setModelStatus] = useState<'loading' | 'loaded' | 'error'>('loading');
+  const modelViewerRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     setActiveAtt(attachment);
     setSelectedSheetIndex(0);
+    setModelStatus('loading');
   }, [attachment]);
 
   useEffect(() => {
@@ -46,18 +67,68 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isOpen, onClose]);
 
+  const isTable = Boolean(
+    activeAtt &&
+      (activeAtt.type === 'application/vnd.google-apps.spreadsheet' ||
+        Boolean(activeAtt.table_snapshot) ||
+        activeAtt.url?.includes('docs.google.com/spreadsheets'))
+  );
+
+  const isAudio = Boolean(
+    activeAtt &&
+      !isTable &&
+      ((activeAtt.type && activeAtt.type.startsWith('audio/')) || isAudioAttachment(activeAtt))
+  );
+  const isImg = Boolean(activeAtt && !isTable && !isAudio && isImageAttachment(activeAtt));
+  const isVid = Boolean(activeAtt && !isTable && !isAudio && isVideoAttachment(activeAtt));
+  const isPdf = Boolean(activeAtt && !isTable && !isAudio && !isImg && !isVid && isPdfAttachment(activeAtt));
+  const isGlb = Boolean(activeAtt && !isTable && !isAudio && !isImg && !isVid && !isPdf && isGlbAttachment(activeAtt));
+
+  // Lazy-load @google/model-viewer only when opening a 3D GLB file
+  useEffect(() => {
+    if (!isOpen || !isGlb) return;
+    let cancelled = false;
+    setModelStatus('loading');
+
+    if (typeof customElements !== 'undefined' && customElements.get('model-viewer')) {
+      setModelViewerReady(true);
+    } else {
+      import('@google/model-viewer')
+        .then(() => {
+          if (!cancelled) {
+            setModelViewerReady(true);
+          }
+        })
+        .catch((err) => {
+          console.error('Failed to load @google/model-viewer:', err);
+          if (!cancelled) {
+            setModelStatus('error');
+          }
+        });
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, isGlb, activeAtt?.url]);
+
+  // Listen to load / error custom events on <model-viewer>
+  useEffect(() => {
+    const el = modelViewerRef.current;
+    if (!el || !isOpen || !isGlb || !modelViewerReady) return;
+
+    const handleModelLoad = () => setModelStatus('loaded');
+    const handleModelError = () => setModelStatus('error');
+
+    el.addEventListener('load', handleModelLoad);
+    el.addEventListener('error', handleModelError);
+    return () => {
+      el.removeEventListener('load', handleModelLoad);
+      el.removeEventListener('error', handleModelError);
+    };
+  }, [isOpen, isGlb, modelViewerReady, activeAtt?.url]);
+
   if (!isOpen || !activeAtt) return null;
-
-  const isTable =
-    activeAtt.type === 'application/vnd.google-apps.spreadsheet' ||
-    Boolean(activeAtt.table_snapshot) ||
-    activeAtt.url?.includes('docs.google.com/spreadsheets');
-
-  const isAudio =
-    !isTable &&
-    (Boolean(activeAtt.type && activeAtt.type.startsWith('audio/')) || isAudioAttachment(activeAtt));
-  const isImg = !isTable && !isAudio && isImageAttachment(activeAtt);
-  const isVid = !isTable && !isAudio && isVideoAttachment(activeAtt);
 
   const handleDownload = () => {
     const a = document.createElement('a');
@@ -145,6 +216,14 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
             <div className="w-6 h-6 rounded bg-neutral-800 flex items-center justify-center shrink-0">
               <Volume2 className="w-3.5 h-3.5 text-amber-400" />
             </div>
+          ) : isPdf ? (
+            <div className="w-6 h-6 rounded bg-neutral-800 flex items-center justify-center shrink-0">
+              <FileText className="w-3.5 h-3.5 text-rose-400" />
+            </div>
+          ) : isGlb ? (
+            <div className="w-6 h-6 rounded bg-neutral-800 flex items-center justify-center shrink-0">
+              <Box className="w-3.5 h-3.5 text-sky-400" />
+            </div>
           ) : (
             <div className="w-6 h-6 rounded bg-neutral-800 flex items-center justify-center shrink-0">
               <FileText className="w-3.5 h-3.5 text-neutral-400" />
@@ -211,6 +290,20 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
               <Crop className="w-3.5 h-3.5 text-amber-400" />
               <span>{t('mediaPreview.crop')}</span>
             </button>
+          )}
+
+          {/* Open in new tab button for PDF */}
+          {isPdf && activeAtt.url && (
+            <a
+              href={activeAtt.url}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-neutral-200 hover:text-white text-xs font-medium transition-colors cursor-pointer border border-neutral-700/80"
+              title={t('mediaPreview.openInNewTab')}
+            >
+              <ExternalLink className="w-3.5 h-3.5 text-rose-400" />
+              <span>{t('mediaPreview.openInNewTab')}</span>
+            </a>
           )}
 
           {/* Download button for normal files or file spreadsheets */}
@@ -369,6 +462,76 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
               autoPlay
               className="w-full mt-2"
             />
+          </div>
+        ) : isPdf ? (
+          activeAtt.url ? (
+            <PdfViewer
+              url={activeAtt.url}
+              name={activeAtt.name}
+              onDownload={handleDownload}
+            />
+          ) : (
+            <div className="flex flex-col items-center justify-center p-8 bg-neutral-900/90 border border-neutral-800 rounded-xl text-center max-w-md w-full">
+              <FileText className="w-14 h-14 text-rose-400 mb-3" />
+              <p className="text-sm font-medium text-neutral-200 mb-1 truncate max-w-full" title={activeAtt.name}>
+                {activeAtt.name}
+              </p>
+              <p className="text-xs text-neutral-400 mb-4">
+                {t('mediaPreview.pdfLoadFailed')}
+              </p>
+              <button
+                type="button"
+                onClick={handleDownload}
+                className="flex items-center gap-2 px-4 py-2 bg-neutral-800 hover:bg-neutral-700 text-neutral-100 rounded-lg text-xs font-medium transition-colors cursor-pointer border border-neutral-700"
+              >
+                <Download className="w-4 h-4" />
+                <span>{t('mediaPreview.download')}</span>
+              </button>
+            </div>
+          )
+        ) : isGlb ? (
+          <div className="w-full h-[82vh] rounded-xl overflow-hidden border border-neutral-800 bg-gradient-to-b from-neutral-100 to-neutral-200 shadow-2xl relative flex items-center justify-center">
+            {modelStatus === 'error' ? (
+              <div className="flex flex-col items-center justify-center p-8 text-center max-w-md">
+                <Box className="w-12 h-12 text-neutral-400 mb-3" />
+                <p className="text-sm font-medium text-neutral-800 mb-1 truncate max-w-full" title={activeAtt.name}>
+                  {activeAtt.name}
+                </p>
+                <p className="text-xs text-neutral-500 mb-4">
+                  {t('mediaPreview.error3d')}
+                </p>
+                <button
+                  type="button"
+                  onClick={handleDownload}
+                  className="flex items-center gap-2 px-4 py-2 bg-amber-600 hover:bg-amber-500 text-white rounded-lg text-xs font-medium transition-colors cursor-pointer"
+                >
+                  <Download className="w-4 h-4" />
+                  <span>{t('mediaPreview.download')}</span>
+                </button>
+              </div>
+            ) : (
+              <>
+                {modelViewerReady && activeAtt.url && (
+                  <model-viewer
+                    ref={modelViewerRef}
+                    src={activeAtt.url}
+                    alt={activeAtt.name || '3D model'}
+                    camera-controls
+                    auto-rotate
+                    shadow-intensity="0.6"
+                    className="w-full h-full block bg-transparent"
+                  />
+                )}
+                {modelStatus === 'loading' && (
+                  <div className="absolute inset-0 flex flex-col items-center justify-center gap-2.5 bg-neutral-100/75 backdrop-blur-xs pointer-events-none">
+                    <Loader2 className="w-7 h-7 animate-spin text-neutral-700" />
+                    <span className="text-xs font-medium text-neutral-600">
+                      {t('mediaPreview.loading3d')}
+                    </span>
+                  </div>
+                )}
+              </>
+            )}
           </div>
         ) : (
           <div className="flex flex-col items-center justify-center p-8 bg-neutral-900/90 border border-neutral-800 rounded-xl text-center max-w-lg w-full">

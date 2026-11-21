@@ -25,6 +25,7 @@ import {
   getValidChecklistEntryTranslation,
 } from '../utils/cardTranslationPieces';
 import { useCardShowOriginal } from '../utils/translationJobs';
+import { useExpandedBodiesMap } from '../lib/expandedBodiesStorage';
 
 const SKELETON_STRIPES_BG =
   'repeating-linear-gradient(to bottom, rgba(229,229,229,0.85) 0, rgba(229,229,229,0.85) calc(8px * var(--lite-title-scale, 1)), transparent calc(8px * var(--lite-title-scale, 1)), transparent calc(20px * var(--lite-title-scale, 1)))';
@@ -93,8 +94,12 @@ const CardLiteComponent: React.FC<CardLiteProps> = ({
   const parsedBody = card.body ? parseCardContent(card.body) : null;
   const cleanBodyText = parsedBody ? parsedBody.cleanBody.trim() : '';
   const hasBodyText = cleanBodyText.length > 0;
+  const expandedBodiesMap = useExpandedBodiesMap(userId);
+  const isBodyExpanded = Boolean(expandedBodiesMap[effectiveCardId]);
   const bodyWeight = hasBodyText
-    ? Math.min(12, Math.max(1, Math.ceil(cleanBodyText.length / Math.max(1, effectiveWidth / 7))))
+    ? isBodyExpanded
+      ? Math.min(12, Math.max(1, Math.ceil(cleanBodyText.length / Math.max(1, effectiveWidth / 7))))
+      : 1
     : 0;
 
   // Resolve cover attachment from attachments[], card.media, or parsed body metadata

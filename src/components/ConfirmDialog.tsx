@@ -1,5 +1,7 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+
+const MAX_CONFIRM_COMMENT_LENGTH = 300;
 
 export interface ConfirmDialogProps {
   isOpen: boolean;
@@ -10,8 +12,9 @@ export interface ConfirmDialogProps {
   isDestructive?: boolean;
   secondaryLabel?: string;
   secondaryIsDestructive?: boolean;
-  onConfirm: () => void;
-  onSecondary?: () => void;
+  showCommentInput?: boolean;
+  onConfirm: (comment?: string | null) => void;
+  onSecondary?: (comment?: string | null) => void;
   onCancel: () => void;
 }
 
@@ -24,6 +27,7 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
   isDestructive = true,
   secondaryLabel,
   secondaryIsDestructive = false,
+  showCommentInput = false,
   onConfirm,
   onSecondary,
   onCancel,
@@ -32,6 +36,35 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
   const effectiveConfirmLabel = confirmLabel || t('common.delete', 'Delete');
   const effectiveCancelLabel = cancelLabel || t('common.cancel', 'Cancel');
   const hasSecondary = Boolean(secondaryLabel && onSecondary);
+
+  const [comment, setComment] = useState('');
+  const commentTextareaRef = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => {
+    if (!isOpen || !showCommentInput) {
+      setComment('');
+      return;
+    }
+    setComment('');
+    const timer = window.setTimeout(() => {
+      const el = commentTextareaRef.current;
+      if (el) {
+        el.style.height = 'auto';
+        el.focus();
+      }
+    }, 10);
+    return () => window.clearTimeout(timer);
+  }, [isOpen, showCommentInput]);
+
+  useEffect(() => {
+    if (!showCommentInput) return;
+    const el = commentTextareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight, 120)}px`;
+  }, [comment, showCommentInput]);
+
+  const trimmedComment = showCommentInput ? (comment.trim().slice(0, MAX_CONFIRM_COMMENT_LENGTH) || null) : undefined;
 
   useEffect(() => {
     if (!isOpen) return;
@@ -44,7 +77,7 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
       } else if (e.key === 'Enter' && !hasSecondary) {
         e.preventDefault();
         e.stopPropagation();
-        onConfirm();
+        onConfirm(trimmedComment);
       }
     };
 
@@ -52,7 +85,7 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
     return () => {
       window.removeEventListener('keydown', handleKeyDown, true);
     };
-  }, [isOpen, onConfirm, onCancel, hasSecondary]);
+  }, [isOpen, onConfirm, onCancel, hasSecondary, trimmedComment]);
 
   if (!isOpen) return null;
 
@@ -77,6 +110,38 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
           )}
         </div>
 
+        {showCommentInput && (
+          <div className="flex flex-col gap-1.5">
+            <div className="relative rounded-xl border border-neutral-200 focus-within:border-neutral-900 transition-colors bg-neutral-50/50">
+              <textarea
+                ref={commentTextareaRef}
+                rows={1}
+                value={comment}
+                maxLength={MAX_CONFIRM_COMMENT_LENGTH}
+                placeholder={t('uploadComment.placeholder')}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                  }
+                }}
+                onChange={(e) => {
+                  const next = e.target.value.replace(/\r?\n/g, ' ');
+                  setComment(next.slice(0, MAX_CONFIRM_COMMENT_LENGTH));
+                }}
+                className="w-full resize-none bg-transparent px-3 py-2 text-xs text-neutral-900 placeholder:text-neutral-400 focus:outline-none leading-relaxed overflow-y-auto max-h-[120px]"
+              />
+            </div>
+            <div className="flex items-start justify-between gap-3">
+              <p className="text-[11px] text-neutral-500 leading-snug">
+                {t('uploadComment.hint')}
+              </p>
+              <span className="text-[11px] text-neutral-400 tabular-nums shrink-0">
+                {comment.length}/{MAX_CONFIRM_COMMENT_LENGTH}
+              </span>
+            </div>
+          </div>
+        )}
+
         <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
           <button
             type="button"
@@ -88,7 +153,7 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
           {hasSecondary && (
             <button
               type="button"
-              onClick={onSecondary}
+              onClick={() => onSecondary?.(trimmedComment)}
               className={`px-3.5 py-1.5 text-xs font-medium rounded-xl transition-colors cursor-pointer shadow-xs ${
                 secondaryIsDestructive
                   ? 'bg-rose-600 hover:bg-rose-700 text-white'
@@ -100,8 +165,8 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
           )}
           <button
             type="button"
-            autoFocus={!hasSecondary}
-            onClick={onConfirm}
+            autoFocus={!hasSecondary && !showCommentInput}
+            onClick={() => onConfirm(trimmedComment)}
             className={`px-3.5 py-1.5 text-xs font-medium text-white rounded-xl transition-colors cursor-pointer shadow-xs ${
               isDestructive
                 ? 'bg-rose-600 hover:bg-rose-700'

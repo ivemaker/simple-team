@@ -184,6 +184,7 @@ export interface Card {
   sticker_color?: string | null;
   sticker_opacity?: number | null;
   sticker_layout?: StickerLayout | null;
+  sticker_locked?: boolean;
 }
 
 export interface BreadcrumbItem {

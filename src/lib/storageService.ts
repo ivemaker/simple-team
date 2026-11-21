@@ -87,7 +87,8 @@ export async function uploadCardAttachment(
   cardId: string,
   fileOrBlob: File | Blob,
   fileName?: string,
-  description?: string | null
+  description?: string | null,
+  options?: { forceInside?: boolean; userComment?: string | null }
 ): Promise<UploadAttachmentResult> {
   const name =
     fileName ||
@@ -107,9 +108,11 @@ export async function uploadCardAttachment(
     contentType = fileOrBlob instanceof File ? 'application/octet-stream' : 'image/png';
   }
 
+  const trimmedComment = options?.userComment?.trim().slice(0, 300) || null;
   let finalDescription = description || null;
   if (
     !finalDescription &&
+    !trimmedComment &&
     fileOrBlob instanceof File &&
     (contentType.startsWith('text/') || fileOrBlob.name.endsWith('.txt') || fileOrBlob.name.endsWith('.md'))
   ) {
@@ -128,7 +131,7 @@ export async function uploadCardAttachment(
       name,
       url: base64,
       type: contentType,
-      description: finalDescription,
+      description: finalDescription || trimmedComment,
       size: fileOrBlob.size,
       createdAt: new Date().toISOString(),
     };
@@ -144,6 +147,8 @@ export async function uploadCardAttachment(
       fileBase64: base64,
       contentType,
       description: finalDescription,
+      ...(options?.forceInside ? { forceInside: true } : {}),
+      ...(trimmedComment ? { userComment: trimmedComment } : {}),
     }),
   });
 
@@ -182,7 +187,8 @@ export interface ReplaceCardCoverResult extends CardAttachment {
 export async function replaceCardCover(
   cardId: string,
   fileOrBlob: File | Blob,
-  fileName?: string
+  fileName?: string,
+  options?: { userComment?: string | null }
 ): Promise<ReplaceCardCoverResult> {
   const name =
     fileName ||
@@ -204,6 +210,7 @@ export async function replaceCardCover(
   }
 
   const base64 = await readAsDataUrl(fileOrBlob);
+  const trimmedComment = options?.userComment?.trim().slice(0, 300) || null;
 
   // Offline demo mode only (when Supabase is not configured)
   if (!isSupabaseConfigured()) {
@@ -227,6 +234,7 @@ export async function replaceCardCover(
       fileBase64: base64,
       contentType,
       replaceCover: true,
+      ...(trimmedComment ? { userComment: trimmedComment } : {}),
     }),
   });
 
@@ -473,11 +481,12 @@ export async function uploadRawMedia(
  */
 export async function triggerAttachmentProcess(
   attachmentId: string,
-  options?: { fileBase64?: string; contentType?: string; roomId?: string }
+  options?: { fileBase64?: string; contentType?: string; roomId?: string; userComment?: string | null }
 ): Promise<void> {
   if (!attachmentId) return;
 
   const headers = await getAuthHeaders();
+  const trimmedComment = options?.userComment?.trim().slice(0, 300) || null;
 
   try {
     const response = await fetch('/api/attachments/process', {
@@ -488,6 +497,7 @@ export async function triggerAttachmentProcess(
         fileBase64: options?.fileBase64,
         contentType: options?.contentType,
         roomId: options?.roomId,
+        ...(trimmedComment ? { userComment: trimmedComment } : {}),
       }),
     });
 

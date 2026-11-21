@@ -325,7 +325,9 @@
     "unlinkSharedRoom": "Отвязать расшаренную комнату",
     "listDeleted": "Список удалён",
     "card": "Карточка",
-    "seek": "Перемотка"
+    "seek": "Перемотка",
+    "showMoreBody": "ещё",
+    "showLessBody": "свернуть"
   },
   "attachmentMenu": {
     "media": "Медиа",
@@ -441,7 +443,11 @@
     "deleteStickerConfirmTitle": "Удалить стикер «{{title}}»?",
     "deleteStickerConfirmMessage": "Внутри карточек: {{count}}",
     "deleteStickerWithCards": "Удалить вместе с карточками ({{count}})",
-    "keepCardsOnCanvas": "Только стикер, карточки оставить"
+    "keepCardsOnCanvas": "Только стикер, карточки оставить",
+    "fitToContent": "Подогнать размер",
+    "lockTooltip": "Закрыть стикер — карточки нельзя двигать и менять",
+    "unlockTooltip": "Стикер закрыт — карточки нельзя двигать и менять",
+    "lockedBadgeTooltip": "Стикер закрыт — карточки нельзя двигать и менять"
   },
   "labels": {
     "title": "Цветовые метки",
@@ -654,6 +660,7 @@
     "stickerCreateError": "Ошибка создания стикера",
     "stickerLayoutColumn": "Режим «Колонка» включён",
     "stickerLayoutFree": "Свободный режим включён",
+    "stickerLocked": "Стикер закрыт замком",
     "sharedCardSaveError": "Ошибка сохранения расшаренной карточки",
     "undoError": "Ошибка при отмене действия",
     "nothingToUndo": "Отменять нечего",
@@ -834,6 +841,15 @@
     "content": "Содержимое:",
     "previewUnavailable": "Предпросмотр недоступен для данного типа файла.",
     "openDownload": "Открыть / Скачать",
+    "openInNewTab": "Открыть в новой вкладке",
+    "pdfLoadFailed": "Не удалось отобразить PDF во встроенном просмотрщике.",
+    "pdfLoading": "Загрузка PDF…",
+    "pdfPageOf": "стр. {{current}} из {{total}}",
+    "pdfFitWidth": "По ширине",
+    "pdfZoomOut": "Уменьшить масштаб",
+    "pdfZoomIn": "Увеличить масштаб",
+    "loading3d": "Загрузка 3D-модели…",
+    "error3d": "Не удалось загрузить 3D-модель.",
     "closeHint": "Нажмите <kbd className=\"px-1.5 py-0.5 rounded bg-neutral-800 text-neutral-300 font-mono text-[10px]\">Esc</kbd> или кликните за пределами окна, чтобы закрыть"
   },
   "selectionMenu": {
@@ -1152,5 +1168,22 @@
     "cancelProgress": "Отменить перевод ({{done}}/{{total}})",
     "loading": "Перевод…",
     "error": "Не удалось перевести"
+  },
+  "paste": {
+    "whereToPasteTitle": "Куда вставить?",
+    "whereToPasteMessage_one": "Карточка «{{title}}» · {{count}} файл",
+    "whereToPasteMessage_few": "Карточка «{{title}}» · {{count}} файла",
+    "whereToPasteMessage_many": "Карточка «{{title}}» · {{count}} файлов",
+    "whereToPasteMessage_other": "Карточка «{{title}}» · {{count}} файла",
+    "asCover": "Обложкой",
+    "insideCard": "Внутрь карточки"
+  },
+  "uploadComment": {
+    "titleSingle": "Комментарий к файлу",
+    "titleMultiple": "Комментарий к файлам ({{count}})",
+    "placeholder": "Что это за файл или зачем он здесь…",
+    "hint": "Подскажите, что это и зачем — описание будет точнее",
+    "apply": "Применить",
+    "skip": "Пропустить"
   }
 }

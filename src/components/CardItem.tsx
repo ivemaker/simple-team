@@ -7,7 +7,7 @@ import { UserAvatar } from '../utils/userColor';
 import {
   X,
   ArrowUpRight,
-  CheckCircle2,
+  Flag,
   Check,
   Plus,
   ListTodo,
@@ -47,8 +47,10 @@ import {
   LayoutGrid,
   FolderPlus,
   Table,
+  Box,
 } from 'lucide-react';
 import { ConfirmDialog } from './ConfirmDialog';
+import { UploadCommentDialog } from './UploadCommentDialog';
 import {
   moveChecklistItem,
   checklistItemToCard,
@@ -178,6 +180,8 @@ import {
   isVideoAttachment,
   isAudioAttachment,
   isStaticImageFile,
+  isPdfAttachment,
+  isGlbAttachment,
 } from '../utils/cardMetadata';
 import {
   uploadCardAttachment,
@@ -187,6 +191,7 @@ import {
 import { getSupabase } from '../lib/supabase';
 import { getNextAvailableCardTitle } from '../lib/cardTitleService';
 import { ATTACHMENT_SELECT_COLUMNS, mapAttachmentRow } from '../lib/cardMediaService';
+import { useExpandedBodiesMap, setBodyExpandedLocal } from '../lib/expandedBodiesStorage';
 
 // Detect touch device once
 const isTouchDevice =
@@ -214,6 +219,19 @@ interface CardItemProps {
     beforeSize?: { width: number; height: number; auto_height?: boolean },
     extraFields?: { auto_height?: boolean }
   ) => void;
+  onResizeSnapStart?: (objectId: string) => void;
+  onResizeSnapMove?: (
+    objectId: string,
+    left: number,
+    top: number,
+    rawWidth: number,
+    rawHeight: number,
+    minWidth: number,
+    minHeight: number,
+    snapY: boolean,
+    altKey: boolean
+  ) => { width: number; height: number };
+  onResizeSnapEnd?: () => void;
   onContentChange: (id: string, title: string, body: string, beforeContent?: { title: string; body: string }) => void;
   onUpdateCardFields?: (id: string, fields: Partial<Card>, beforeFields?: Partial<Card>) => void;
   onDelete: (id: string) => void;
@@ -279,10 +297,12 @@ interface CardItemProps {
   onPreloadRoom?: (roomId: string) => void;
   columnWidth?: number;
   onColumnHeight?: (cardId: string, height: number) => void;
-  onMeasuredHeight?: (cardId: string, height: number) => void;
+  onMeasuredHeight?: (cardId: string, height: number, width?: number) => void;
   onImageAspect?: (cardId: string, aspect: number) => void;
   onAttachmentsLoaded?: (cardId: string, attachments: CardAttachment[]) => void;
+  onLocalCardEdit?: (cardId: string) => void;
   isStickerCaptureHighlighted?: boolean;
+  isParentStickerLocked?: boolean;
 }
 
 const MAX_FILE_SIZE = 50 * 1024 * 1024; // 50MB
@@ -308,6 +328,9 @@ const CardItemComponent: React.FC<CardItemProps> = ({
   onCardPointerDown,
   isDragging: isDraggingProp,
   onResizeEnd,
+  onResizeSnapStart,
+  onResizeSnapMove,
+  onResizeSnapEnd,
   onContentChange,
   onUpdateCardFields,
   onDelete,
@@ -350,7 +373,9 @@ const CardItemComponent: React.FC<CardItemProps> = ({
   onMeasuredHeight,
   onImageAspect,
   onAttachmentsLoaded,
+  onLocalCardEdit,
   isStickerCaptureHighlighted,
+  isParentStickerLocked = false,
 }) => {
   const { t, i18n: i18nInstance } = useTranslation();
   const effectiveScale = scaleRef?.current ?? scale ?? 1;
@@ -435,7 +460,14 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
   const [isAttachmentsExpanded, setIsAttachmentsExpanded] = useState(false);
   const [isDrawingModalOpen, setIsDrawingModalOpen] = useState(false);
   const [previewAttachment, setPreviewAttachment] = useState<CardAttachment | null>(null);
-  const [pendingCropFile, setPendingCropFile] = useState<File | null>(null);
+  const [pendingCropFile, setPendingCropFile] = useState<{
+    file: File;
+    userComment?: string | null;
+  } | null>(null);
+  const [pendingUploadComment, setPendingUploadComment] = useState<{
+    files: File[];
+    onProceed: (userComment?: string | null) => void;
+  } | null>(null);
   const [pendingCropSource, setPendingCropSource] = useState<{
     url: string;
     name: string;
@@ -595,15 +627,18 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const mediaInputRef = useRef<HTMLInputElement>(null);
 
-  // Room members for child room cards and shared pins (excluding current user)
+  // Room members for cards (current room or child room) and shared pins (excluding current user)
   const otherMembers = useMemo(() => {
-    const isRoomCard = Boolean(card.child_room_id || variant === 'shared');
-    if (!isRoomCard || !roomMembers || roomMembers.length === 0) return [];
+    const isExcluded = Boolean(
+      variant !== 'shared' &&
+        (card.type === 'sticker' || (card.checklist_parent_id && !card.child_room_id))
+    );
+    if (isExcluded || !roomMembers || roomMembers.length === 0) return [];
     return roomMembers.filter((m) => {
       if (userId && m.user_id === userId) return false;
       return true;
     });
-  }, [card.child_room_id, variant, roomMembers, userId]);
+  }, [card.type, card.checklist_parent_id, card.child_room_id, variant, roomMembers, userId]);
 
   const membersTooltip = useMemo(() => {
     if (otherMembers.length === 0) return '';
@@ -645,15 +680,28 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
   const isSharedPin = variant === 'shared';
   const accessRole = (card as any).access_role || 'viewer';
   const effectiveCardId = (isSharedPin && (card as any).source_card_id) ? (card as any).source_card_id : card.id;
+  const onLocalCardEditRef = useRef(onLocalCardEdit);
+  onLocalCardEditRef.current = onLocalCardEdit;
+  const notifyLocalCardEdit = useCallback(() => {
+    onLocalCardEditRef.current?.(effectiveCardId);
+  }, [effectiveCardId]);
+  const markLocalHeightDirty = useCallback(() => {
+    localHeightDirtyRef.current = true;
+    onLocalCardEditRef.current?.(effectiveCardId);
+  }, [effectiveCardId]);
   const uiLang: TextLang = i18nInstance.language === 'ru' ? 'ru' : 'en';
   const translationJob = useCardTranslationJob(effectiveCardId);
   const isCardLockedByTranslation = useIsCardTranslationRunning(effectiveCardId);
   const isTranslationRunning = Boolean(translationJob?.running) || isCardLockedByTranslation;
   const showOriginal = useCardShowOriginal(userId, effectiveCardId);
-  const canEditContent =
+  const canToggleItems =
     (isSharedPin ? (accessRole === 'editor' && canEdit !== false) : (canEdit !== false)) &&
     !isTranslationRunning;
-  const canEditStructure = (isSharedPin ? false : (canEdit !== false)) && !isTranslationRunning;
+  const canEditContent = canToggleItems && !isParentStickerLocked;
+  const canEditStructure =
+    (isSharedPin ? false : (canEdit !== false)) &&
+    !isTranslationRunning &&
+    !isParentStickerLocked;
   const isEditable = canEditContent;
   const isTask = card.type === 'task';
   const canEditTask = canEditContent;
@@ -704,8 +752,20 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
       : null;
   const displayMediaDescription = translatedMediaDescription ?? cardMedia?.description ?? null;
 
+  const expandedBodiesMap = useExpandedBodiesMap(userId);
+  const isBodyExpanded = Boolean(expandedBodiesMap[effectiveCardId]);
+  const bodyMeasureRef = useRef<HTMLDivElement | null>(null);
+  const bodyTextSpanRef = useRef<HTMLSpanElement | null>(null);
+  const [isBodyOverflowing, setIsBodyOverflowing] = useState(false);
+
+  const handleToggleBodyExpanded = (e: React.MouseEvent, nextExpanded: boolean) => {
+    e.stopPropagation();
+    notifyLocalCardEdit();
+    setBodyExpandedLocal(userId, effectiveCardId, nextExpanded);
+  };
+
   useEffect(() => {
-    if (isTranslationRunning) {
+    if (isTranslationRunning || isParentStickerLocked) {
       setIsEditingTitle(false);
       setIsBodyFocused(false);
       setEditingTitleGroupId(null);
@@ -714,7 +774,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
       setIsDatePickerOpen(false);
       setIsCardAssigneeMenuOpen(false);
     }
-  }, [isTranslationRunning]);
+  }, [isTranslationRunning, isParentStickerLocked]);
 
   const cardEffective = computeEffectiveDue(card.due_at, checklist);
   const cardOverdue = isTaskOverdue(cardEffective.effectiveDue, card.status);
@@ -802,7 +862,17 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
     cardMedia &&
       !isMediaTable &&
       !isMediaText &&
-      (cardMedia.type?.includes('pdf') || cardMedia.name?.toLowerCase().endsWith('.pdf'))
+      isPdfAttachment(cardMedia)
+  );
+  const isMediaGlb = Boolean(
+    cardMedia &&
+      !isMediaTable &&
+      !isMediaAudio &&
+      !isMediaImage &&
+      !isMediaVideo &&
+      !isMediaText &&
+      !isMediaPdf &&
+      isGlbAttachment(cardMedia)
   );
 
   // Synchronously measure top & footer height for card adaptation
@@ -817,7 +887,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
       const fh = footerEl.offsetHeight || footerEl.scrollHeight || 0;
       setMeasuredFooterHeight((prev) => (prev === fh ? prev : fh));
     }
-  }, [checklist, body, cardMedia, isTask, card.type, effectiveWidth, roomPreview?.totalCount, card.status, card.assignee_id, card.due_at, card.start_at]);
+  }, [checklist, body, displayCleanBody, displayMediaDescription, isBodyExpanded, isBodyOverflowing, isBodyFocused, cardMedia, isTask, card.type, effectiveWidth, roomPreview?.totalCount, card.status, card.assignee_id, card.due_at, card.start_at]);
 
   // ResizeObserver to track topRef and footerRef heights continuously
   useEffect(() => {
@@ -885,6 +955,44 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
   const isBodyProcessing = Boolean(card.body_processing);
   const [bodyProcessingPhraseIndex, setBodyProcessingPhraseIndex] = useState(0);
   const [shuffledBodyPhrases, setShuffledBodyPhrases] = useState<string[]>([]);
+
+  const displayedDescriptionText =
+    !isBodyProcessing && !(isMediaProcessing && !body) && !(processingFailed && !body)
+      ? body
+        ? displayCleanBody
+        : !isMediaText && displayMediaDescription
+        ? displayMediaDescription
+        : ''
+      : '';
+  const hasDisplayedDescription = Boolean(
+    displayedDescriptionText && displayedDescriptionText.trim().length > 0
+  );
+
+  useLayoutEffect(() => {
+    if (!hasDisplayedDescription || isBodyFocused) {
+      setIsBodyOverflowing((prev) => (prev ? false : prev));
+      return;
+    }
+    if (!isBodyExpanded) {
+      const el = bodyMeasureRef.current;
+      if (!el) return;
+      const overflowing = el.scrollHeight > el.clientHeight + 1;
+      setIsBodyOverflowing((prev) => (prev === overflowing ? prev : overflowing));
+    } else {
+      const spanEl = bodyTextSpanRef.current;
+      if (!spanEl) return;
+      const rectHeight = spanEl.getBoundingClientRect().height;
+      const overflowing = rectHeight > 26;
+      setIsBodyOverflowing((prev) => (prev === overflowing ? prev : overflowing));
+    }
+  }, [
+    hasDisplayedDescription,
+    displayedDescriptionText,
+    effectiveWidth,
+    isBodyExpanded,
+    isBodyFocused,
+    variant,
+  ]);
 
   useEffect(() => {
     if (isBodyProcessing) {
@@ -1045,15 +1153,16 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
     }
   }, [isColumnMember, card.id, totalMeasured, onColumnHeight]);
 
-  const lastReportedMeasuredHeightRef = useRef<number | null>(null);
+  const lastReportedMeasuredSizeRef = useRef<{ width: number; height: number } | null>(null);
   useLayoutEffect(() => {
-    if (totalMeasured !== null) {
-      if (lastReportedMeasuredHeightRef.current !== effectiveHeight) {
-        lastReportedMeasuredHeightRef.current = effectiveHeight;
-        onMeasuredHeight?.(card.id, effectiveHeight);
+    if (totalMeasured !== null && !isResizing) {
+      const prev = lastReportedMeasuredSizeRef.current;
+      if (!prev || prev.height !== effectiveHeight || prev.width !== effectiveWidth) {
+        lastReportedMeasuredSizeRef.current = { width: effectiveWidth, height: effectiveHeight };
+        onMeasuredHeight?.(card.id, effectiveHeight, effectiveWidth);
       }
     }
-  }, [card.id, totalMeasured, effectiveHeight, onMeasuredHeight]);
+  }, [card.id, totalMeasured, effectiveHeight, effectiveWidth, isResizing, onMeasuredHeight]);
 
   const isAutoHeight = card.auto_height !== false;
   const [isLabelPickerOpen, setIsLabelPickerOpen] = useState(false);
@@ -1388,7 +1497,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
       setChecklist(nextList);
       checklistBeforeBlurRef.current = nextList;
       setFocusItemKey(`${groupId}:${itemId}`);
-      localHeightDirtyRef.current = true;
+      markLocalHeightDirty();
       if (targetVisiblePos >= LONG_CHECKLIST_LIMIT) {
         setExpandedListsMap(setChecklistExpandedLocal(userId, groupId, true));
       }
@@ -1566,7 +1675,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
     checklistRef.current = nextList;
     setChecklist(nextList);
     checklistBeforeBlurRef.current = nextList;
-    localHeightDirtyRef.current = true;
+    markLocalHeightDirty();
 
     if (isOfflineDemo) {
       onUpdateCardFields?.(
@@ -1629,7 +1738,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
       } else {
         setIsTableModalOpen(false);
         setTableUrlInput('');
-        localHeightDirtyRef.current = true;
+        markLocalHeightDirty();
         await reloadAttachments();
         onReloadRoom?.();
       }
@@ -1682,7 +1791,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
     const nextList = checklist.map((g) =>
       g.id === groupId ? { ...g, title: finalTitle } : g
     );
-    localHeightDirtyRef.current = true;
+    markLocalHeightDirty();
     setChecklist(nextList);
     checklistBeforeBlurRef.current = nextList;
 
@@ -1727,7 +1836,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
     const group = checklist.find((g) => g.id === groupId);
     if (!group) return;
 
-    localHeightDirtyRef.current = true;
+    markLocalHeightDirty();
     const prevList = [...checklist];
     const nextList = checklist.filter((g) => g.id !== groupId);
     checklistRef.current = nextList;
@@ -1779,11 +1888,15 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
   const handleToggleChecklistGroupCollapse = (groupId: string) => {
     const current = loadCollapsedMap(userId);
     const nextCollapsed = !current[groupId];
+    if (!nextCollapsed) {
+      notifyLocalCardEdit();
+    }
     const updated = setChecklistCollapsedLocal(userId, groupId, nextCollapsed);
     setCollapsedMap(updated);
   };
 
   const handleToggleChecklistItem = (groupId: string, itemId: string) => {
+    if (!canToggleItems) return;
     const group = checklistRef.current.find((g) => g.id === groupId);
     const item = group?.items.find((it) => it.id === itemId);
     if (!item) return;
@@ -1803,7 +1916,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
     });
     setChecklist(nextList);
     checklistBeforeBlurRef.current = nextList;
-    localHeightDirtyRef.current = true;
+    markLocalHeightDirty();
 
     // Register pending edit (6s TTL) so incoming Realtime won't overwrite local toggles
     recordPendingItemEdit(itemId, item.card_id, {
@@ -1889,7 +2002,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
     checklistRef.current = nextList;
     setChecklist(nextList);
     checklistBeforeBlurRef.current = nextList;
-    localHeightDirtyRef.current = true;
+    markLocalHeightDirty();
     setFocusItemKey(`${targetGroupId}:${tempId}`);
     focusedItemKeyRef.current = tempId;
 
@@ -2048,7 +2161,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
     });
     setChecklist(nextList);
     checklistBeforeBlurRef.current = nextList;
-    localHeightDirtyRef.current = true;
+    markLocalHeightDirty();
 
     // Protect deleted item from reappearing via Realtime for 6 seconds
     const expireAt = Date.now() + 6000;
@@ -2193,7 +2306,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
     const currentItem = currentGroup?.items.find((it) => it.id === itemId);
     const nextText = currentItem?.text ?? (e ? e.target.value : '');
 
-    localHeightDirtyRef.current = true;
+    markLocalHeightDirty();
     checklistBeforeBlurRef.current = checklistRef.current;
 
     commitChecklistItemText(groupId, itemId, nextText);
@@ -2274,7 +2387,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
   const handleToggleTask = (e: React.MouseEvent) => {
     e.stopPropagation();
     if (!canEditContent) return;
-    localHeightDirtyRef.current = true;
+    markLocalHeightDirty();
     if (card.type === 'task') {
       onUpdateCardFields?.(
         effectiveCardId,
@@ -2506,7 +2619,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
 
     setChecklist(nextList);
     checklistBeforeBlurRef.current = nextList;
-    localHeightDirtyRef.current = true;
+    markLocalHeightDirty();
 
     recordPendingItemEdit(itemId, target.card_id, {
       is_task: nextIsTask,
@@ -2552,7 +2665,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
     });
     setChecklist(nextList);
     checklistBeforeBlurRef.current = nextList;
-    localHeightDirtyRef.current = true;
+    markLocalHeightDirty();
 
     recordPendingItemEdit(itemId, item.card_id, {
       status: nextStatus,
@@ -2591,7 +2704,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
     });
     setChecklist(nextList);
     checklistBeforeBlurRef.current = nextList;
-    localHeightDirtyRef.current = true;
+    markLocalHeightDirty();
 
     recordPendingItemEdit(itemId, item.card_id, {
       assignee_id: assignee_id || null,
@@ -2646,7 +2759,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
     });
     setChecklist(nextList);
     checklistBeforeBlurRef.current = nextList;
-    localHeightDirtyRef.current = true;
+    markLocalHeightDirty();
 
     recordPendingItemEdit(itemId, item.card_id, {
       start_at: values.startAt,
@@ -2779,7 +2892,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
     nextCoverDisabled = coverDisabled,
     beforeContent?: { title: string; body: string }
   ) => {
-    localHeightDirtyRef.current = true;
+    markLocalHeightDirty();
     if (variant === 'shared') {
       if (!canEditContent) return;
       onContentChange(effectiveCardId, nextTitle, nextCleanBody, beforeContent);
@@ -2808,7 +2921,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
   // Handle saving on blur
   const handleBlur = async () => {
     if (!isEditable) return;
-    localHeightDirtyRef.current = true;
+    markLocalHeightDirty();
 
     const userInputTitle = title.trim();
     let finalTitle = title;
@@ -2851,7 +2964,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
     if (!isEditable) return;
     const target = attachments[index] || cardMedia;
     if (!target) return;
-    localHeightDirtyRef.current = true;
+    markLocalHeightDirty();
 
     if (!isOfflineDemo) {
       const supabase = getSupabase();
@@ -2917,7 +3030,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
     const targetId = attachmentId || cardMedia?.id;
     if (!targetId) return;
 
-    localHeightDirtyRef.current = true;
+    markLocalHeightDirty();
     setIsUploading(true);
     setUploadError(null);
     try {
@@ -2951,7 +3064,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
   const handleReplaceAttachmentWithCrop = async (targetIndex: number, croppedFile: File | Blob) => {
     const oldAtt = attachments[targetIndex] || cardMedia;
 
-    localHeightDirtyRef.current = true;
+    markLocalHeightDirty();
     setIsUploading(true);
     setUploadError(null);
     try {
@@ -2975,6 +3088,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
           ...newAtt,
           is_processing: true,
         };
+        notifyLocalCardEdit();
         setAttachments([processingAtt]);
         setProcessingFailed(false);
         onUpdateCardFields?.(card.id, {
@@ -2995,17 +3109,23 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
   };
 
   // Upload file (from input or drop)
-  const handleUploadFile = async (file: File | Blob) => {
+  const handleUploadFile = async (file: File | Blob, userComment?: string | null) => {
     if (file.size > MAX_FILE_SIZE) {
       setUploadError(t("card.fileTooLarge50Mb"));
       return;
     }
 
-    localHeightDirtyRef.current = true;
+    markLocalHeightDirty();
     setIsUploading(true);
     setUploadError(null);
     try {
-      const newAtt = await uploadCardAttachment(card.id, file);
+      const newAtt = await uploadCardAttachment(
+        card.id,
+        file,
+        undefined,
+        undefined,
+        userComment?.trim() ? { userComment: userComment.trim() } : undefined
+      );
       if (newAtt.createdNewCard) {
         onShowToast?.(t("card.fileAddedInside"));
         onReloadRoom?.();
@@ -3014,6 +3134,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
           ...newAtt,
           is_processing: true,
         };
+        notifyLocalCardEdit();
         setAttachments([processingAtt]);
         setProcessingFailed(false);
         onUpdateCardFields?.(card.id, {
@@ -3045,13 +3166,16 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
       return;
     }
 
-    // If static image: open crop modal!
-    if (isStaticImageFile(file)) {
-      setPendingCropFile(file);
-    } else {
-      // Video or GIF: upload directly without cropping
-      handleUploadFile(file);
-    }
+    setPendingUploadComment({
+      files: [file],
+      onProceed: (comment) => {
+        if (isStaticImageFile(file)) {
+          setPendingCropFile({ file, userComment: comment });
+        } else {
+          void handleUploadFile(file, comment);
+        }
+      },
+    });
   };
 
   // Handle generic file input change (any file <= 50MB)
@@ -3065,12 +3189,17 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
       return;
     }
 
-    handleUploadFile(file);
+    setPendingUploadComment({
+      files: [file],
+      onProceed: (comment) => {
+        void handleUploadFile(file, comment);
+      },
+    });
   };
 
   // Save Apple-style drawing
   const handleSaveDrawing = async (blob: Blob, name: string, rawSnapshotBlob?: Blob | null) => {
-    localHeightDirtyRef.current = true;
+    markLocalHeightDirty();
     setIsUploading(true);
     setUploadError(null);
     try {
@@ -3084,6 +3213,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
           ...newAtt,
           is_processing: true,
         };
+        notifyLocalCardEdit();
         setAttachments([processingAtt]);
         setProcessingFailed(false);
         onUpdateCardFields?.(card.id, {
@@ -3125,7 +3255,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
       return;
     }
 
-    localHeightDirtyRef.current = true;
+    markLocalHeightDirty();
     setIsUploading(true);
     setUploadError(null);
     try {
@@ -3169,6 +3299,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
         is_processing: true,
         createdAt: new Date().toISOString(),
       };
+      notifyLocalCardEdit();
       setAttachments([processingAtt]);
       setProcessingFailed(false);
       onUpdateCardFields?.(card.id, {
@@ -3215,7 +3346,12 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
     }
   };
 
-  const executeDropChoice = async (choice: 'cover' | 'inside', files: File[], remember: boolean) => {
+  const executeDropChoice = async (
+    choice: 'cover' | 'inside',
+    files: File[],
+    remember: boolean,
+    userComment?: string | null
+  ) => {
     if (remember) {
       try {
         localStorage.setItem('simpleteam.dropOnMediaCard', choice);
@@ -3234,7 +3370,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
       }
     } else {
       for (const file of files) {
-        await handleUploadFile(file);
+        await handleUploadFile(file, userComment);
       }
       onShowToast?.(t("card.filePutInside"), onUndoAction);
     }
@@ -3293,16 +3429,20 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
     }
     if (validFiles.length === 0) return;
 
-    // If card DOES NOT have existing media: normal behavior
+    // If card DOES NOT have existing media: ask for upload comment BEFORE crop/upload
     if (!cardMedia) {
-      if (validFiles.length === 1 && isStaticImageFile(validFiles[0])) {
-        // Single static image dropped: show crop modal
-        setPendingCropFile(validFiles[0]);
-      } else {
-        for (const file of validFiles) {
-          await handleUploadFile(file);
-        }
-      }
+      setPendingUploadComment({
+        files: validFiles,
+        onProceed: async (comment) => {
+          if (validFiles.length === 1 && isStaticImageFile(validFiles[0])) {
+            setPendingCropFile({ file: validFiles[0], userComment: comment });
+          } else {
+            for (const file of validFiles) {
+              await handleUploadFile(file, comment);
+            }
+          }
+        },
+      });
       return;
     }
 
@@ -3320,7 +3460,12 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
       return;
     }
     if (savedChoice === 'inside') {
-      await executeDropChoice('inside', validFiles, false);
+      setPendingUploadComment({
+        files: validFiles,
+        onProceed: (comment) => {
+          void executeDropChoice('inside', validFiles, false, comment);
+        },
+      });
       return;
     }
 
@@ -3415,6 +3560,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
 
   // Resizing logic
   const handlePointerDownResize = (e: React.PointerEvent) => {
+    if (isParentStickerLocked) return;
     e.stopPropagation();
     e.preventDefault();
 
@@ -3422,30 +3568,54 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
     const startClientY = e.clientY;
     const startW = cardRef.current?.offsetWidth || currentSize.width;
     const startH = cardRef.current?.offsetHeight || currentSize.height;
+    const originX = card.pos_x ?? 0;
+    const originY = card.pos_y ?? 0;
 
     setIsResizing(true);
+    onResizeSnapStart?.(card.id);
+
+    const computeSnappedSize = (clientX: number, clientY: number, altKey: boolean) => {
+      const liveScale = scaleRef?.current ?? scale ?? 1;
+      const dw = (clientX - startClientX) / liveScale;
+      const dh = (clientY - startClientY) / liveScale;
+
+      const rawWidth = Math.max(180, Math.round(startW + dw));
+      const activeMinH = Math.max(60, neededHeight);
+      const rawHeight = Math.max(activeMinH, Math.round(startH + dh));
+
+      if (onResizeSnapMove) {
+        return onResizeSnapMove(
+          card.id,
+          originX,
+          originY,
+          rawWidth,
+          rawHeight,
+          180,
+          activeMinH,
+          true,
+          altKey
+        );
+      }
+      return { width: rawWidth, height: rawHeight };
+    };
 
     const handlePointerMove = (moveEvent: PointerEvent) => {
-      const dw = (moveEvent.clientX - startClientX) / effectiveScale;
-      const dh = (moveEvent.clientY - startClientY) / effectiveScale;
-
-      const newWidth = Math.max(180, Math.round(startW + dw));
-      const activeMinH = Math.max(60, neededHeight);
-      const rawTargetHeight = Math.round(startH + dh);
-      const newHeight = Math.max(activeMinH, rawTargetHeight);
-
-      setCurrentSize({ width: newWidth, height: newHeight });
+      const next = computeSnappedSize(moveEvent.clientX, moveEvent.clientY, moveEvent.altKey);
+      setCurrentSize(next);
     };
 
     const handlePointerUp = (upEvent: PointerEvent) => {
       window.removeEventListener('pointermove', handlePointerMove);
       window.removeEventListener('pointerup', handlePointerUp);
+      window.removeEventListener('pointercancel', handlePointerUp);
       setIsResizing(false);
 
-      const finalW = Math.max(180, Math.round(startW + (upEvent.clientX - startClientX) / effectiveScale));
-      const finalH = Math.max(60, Math.max(neededHeight, Math.round(startH + (upEvent.clientY - startClientY) / effectiveScale)));
+      const finalSize = computeSnappedSize(upEvent.clientX, upEvent.clientY, upEvent.altKey);
+      onResizeSnapEnd?.();
+      const finalW = finalSize.width;
+      const finalH = finalSize.height;
       if (finalW !== startW) {
-        localHeightDirtyRef.current = true;
+        markLocalHeightDirty();
       }
       setCurrentSize({ width: finalW, height: finalH });
 
@@ -3461,9 +3631,11 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
 
     window.addEventListener('pointermove', handlePointerMove);
     window.addEventListener('pointerup', handlePointerUp);
+    window.addEventListener('pointercancel', handlePointerUp);
   };
 
   const handleResetAutoHeight = (e: React.MouseEvent) => {
+    if (isParentStickerLocked) return;
     e.stopPropagation();
     e.preventDefault();
 
@@ -3471,7 +3643,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
     const startW = currentSize.width;
     const startAutoHeight = card.auto_height !== false;
 
-    localHeightDirtyRef.current = true;
+    markLocalHeightDirty();
     setCurrentSize((prev) => ({ ...prev, height: neededHeight }));
     onResizeEnd(
       card.id,
@@ -3793,6 +3965,26 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                     {displayMediaDescription || cardMedia.name || t("card.textDoc")}
                   </div>
                 </div>
+              ) : isMediaGlb ? (
+                /* 3D GLB model clickable row */
+                <div
+                  data-drag-ignore="true"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (onPreviewMedia) {
+                      onPreviewMedia(cardMedia);
+                    } else {
+                      setPreviewAttachment(cardMedia);
+                    }
+                  }}
+                  title={t("common.preview")}
+                  className="px-3.5 py-2.5 bg-neutral-100/70 hover:bg-neutral-200/60 transition-colors flex items-center gap-2 cursor-pointer"
+                >
+                  <Box className="w-4 h-4 text-sky-600 shrink-0" />
+                  <span className="text-xs font-medium text-neutral-800 truncate flex-1">
+                    {cardMedia.name || t("card.document")}
+                  </span>
+                </div>
               ) : (
                 /* PDF / Document / other file types */
                 <div className="px-3 py-3 bg-neutral-100/60 flex items-center gap-2.5">
@@ -3816,14 +4008,16 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
             </div>
 
             {/* 2. Under-media metadata: File name */}
-            <div className="px-3 py-1 bg-neutral-50/90 flex items-center justify-between border-t border-neutral-100/60">
-              <span
-                className="text-[11px] font-medium text-neutral-700 truncate"
-                title={cardMedia.name}
-              >
-                {cardMedia.name}
-              </span>
-            </div>
+            {!isMediaGlb && (
+              <div className="px-3 py-1 bg-neutral-50/90 flex items-center justify-between border-t border-neutral-100/60">
+                <span
+                  className="text-[11px] font-medium text-neutral-700 truncate"
+                  title={cardMedia.name}
+                >
+                  {cardMedia.name}
+                </span>
+              </div>
+            )}
 
             {/* 3. Cover action buttons: Crop (for image), Replace Cover (if canEdit), Preview (eye), Delete cross */}
             {variant !== 'shared' && (
@@ -3950,10 +4144,11 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                 value={title}
                 onChange={(e) => {
                   const newTitle = e.target.value;
+                  notifyLocalCardEdit();
                   setTitle(newTitle);
                   const neededW = measureTitleWidth(newTitle, otherMembers.length > 0);
                   if (!isColumnMember && neededW > currentSize.width) {
-                    localHeightDirtyRef.current = true;
+                    markLocalHeightDirty();
                     setCurrentSize((prev) => ({ ...prev, width: neededW }));
                   }
                   if (titleInputRef.current) {
@@ -4117,13 +4312,13 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                   title={isTask ? t("card.unmarkTask") : t("card.markTask")}
                   className={`p-1 rounded cursor-pointer transition-opacity ${
                     isTask
-                      ? 'opacity-100 text-neutral-800 hover:text-neutral-950 hover:bg-neutral-100'
-                      : 'opacity-0 group-hover:opacity-100 text-neutral-400 hover:text-neutral-700 hover:bg-neutral-100'
+                      ? 'opacity-100 text-blue-500 hover:text-blue-600 hover:bg-blue-50'
+                      : 'opacity-0 group-hover:opacity-100 text-neutral-400 hover:text-blue-500 hover:bg-neutral-100'
                   }`}
                 >
-                  <CheckCircle2
+                  <Flag
                     className={`w-3.5 h-3.5 ${
-                      isTask ? 'text-emerald-600' : 'text-neutral-400'
+                      isTask ? 'text-blue-500 fill-current' : ''
                     }`}
                   />
                 </button>
@@ -4173,10 +4368,57 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                 </div>
               ) : processingFailed && !body ? (
                 <span className="text-neutral-400 italic select-none">{t("card.couldNotParseFile")}</span>
-              ) : body ? (
-                <>{displayCleanBody}</>
-              ) : !isMediaText && displayMediaDescription ? (
-                <>{displayMediaDescription}</>
+              ) : hasDisplayedDescription ? (
+                !isBodyExpanded ? (
+                  <div className="flex items-start gap-1.5 min-w-0 w-full">
+                    <div
+                      ref={bodyMeasureRef}
+                      className="flex-1 min-w-0"
+                      style={{
+                        display: '-webkit-box',
+                        WebkitLineClamp: 1,
+                        WebkitBoxOrient: 'vertical',
+                        overflow: 'hidden',
+                        wordBreak: 'break-word',
+                        overflowWrap: 'anywhere',
+                        whiteSpace: 'pre-wrap',
+                        lineHeight: '20px',
+                      }}
+                    >
+                      {displayedDescriptionText}
+                    </div>
+                    {isBodyOverflowing && (
+                      <button
+                        type="button"
+                        id={`card-body-expand-${card.id}`}
+                        data-drag-ignore="true"
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onClick={(e) => handleToggleBodyExpanded(e, true)}
+                        className="shrink-0 inline-flex items-center gap-0.5 text-[11px] font-medium text-neutral-400 hover:text-neutral-700 cursor-pointer select-none leading-[20px]"
+                      >
+                        <span>{t('card.showMoreBody')}</span>
+                        <ChevronDown className="w-3 h-3" />
+                      </button>
+                    )}
+                  </div>
+                ) : (
+                  <div className="w-full">
+                    <span ref={bodyTextSpanRef}>{displayedDescriptionText}</span>
+                    {isBodyOverflowing && (
+                      <button
+                        type="button"
+                        id={`card-body-collapse-${card.id}`}
+                        data-drag-ignore="true"
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onClick={(e) => handleToggleBodyExpanded(e, false)}
+                        className="inline-flex items-center gap-0.5 ml-1.5 text-[11px] font-medium text-neutral-400 hover:text-neutral-700 cursor-pointer select-none align-baseline"
+                      >
+                        <span>{t('card.showLessBody')}</span>
+                        <ChevronUp className="w-3 h-3" />
+                      </button>
+                    )}
+                  </div>
+                )
               ) : (
                 <span className="text-neutral-300 select-none">{t("card.noDescription")}</span>
               )}
@@ -4238,10 +4480,57 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                 </div>
               ) : processingFailed && !body ? (
                 <span className="text-neutral-400 italic select-none">{t("card.couldNotParseFile")}</span>
-              ) : body ? (
-                <>{displayCleanBody}</>
-              ) : !isMediaText && displayMediaDescription ? (
-                <>{displayMediaDescription}</>
+              ) : hasDisplayedDescription ? (
+                !isBodyExpanded ? (
+                  <div className="flex items-start gap-1.5 min-w-0 w-full">
+                    <div
+                      ref={bodyMeasureRef}
+                      className="flex-1 min-w-0"
+                      style={{
+                        display: '-webkit-box',
+                        WebkitLineClamp: 1,
+                        WebkitBoxOrient: 'vertical',
+                        overflow: 'hidden',
+                        wordBreak: 'break-word',
+                        overflowWrap: 'anywhere',
+                        whiteSpace: 'pre-wrap',
+                        lineHeight: '20px',
+                      }}
+                    >
+                      {displayedDescriptionText}
+                    </div>
+                    {isBodyOverflowing && (
+                      <button
+                        type="button"
+                        id={`card-body-expand-${card.id}`}
+                        data-drag-ignore="true"
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onClick={(e) => handleToggleBodyExpanded(e, true)}
+                        className="shrink-0 inline-flex items-center gap-0.5 text-[11px] font-medium text-neutral-400 hover:text-neutral-700 cursor-pointer select-none leading-[20px]"
+                      >
+                        <span>{t('card.showMoreBody')}</span>
+                        <ChevronDown className="w-3 h-3" />
+                      </button>
+                    )}
+                  </div>
+                ) : (
+                  <div className="w-full">
+                    <span ref={bodyTextSpanRef}>{displayedDescriptionText}</span>
+                    {isBodyOverflowing && (
+                      <button
+                        type="button"
+                        id={`card-body-collapse-${card.id}`}
+                        data-drag-ignore="true"
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onClick={(e) => handleToggleBodyExpanded(e, false)}
+                        className="inline-flex items-center gap-0.5 ml-1.5 text-[11px] font-medium text-neutral-400 hover:text-neutral-700 cursor-pointer select-none align-baseline"
+                      >
+                        <span>{t('card.showLessBody')}</span>
+                        <ChevronUp className="w-3 h-3" />
+                      </button>
+                    )}
+                  </div>
+                )
               ) : (
                 <span className="text-neutral-300 select-none">{t("card.descriptionPlaceholder")}</span>
               )}
@@ -4255,6 +4544,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
               onChange={(e) => {
                 setProcessingFailed(false);
                 setBody(e.target.value);
+                notifyLocalCardEdit();
                 previewBodyHeightRef.current = 0;
                 adjustTextareaHeight(e.target);
               }}
@@ -4466,8 +4756,9 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                               idx={idx}
                               totalVisibleItems={visibleItems.length}
                               isTask={isTask}
-                              canEdit={canEdit && !isTranslationRunning}
+                              canEdit={canEdit && !isTranslationRunning && !isParentStickerLocked}
                               canEditContent={canEditContent}
+                              canToggleItems={canToggleItems}
                               isEditable={isEditable}
                               variant={variant}
                               cardWidth={effectiveWidth}
@@ -4521,6 +4812,9 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                             data-card-id={card.id}
                             onClick={(e) => {
                               e.stopPropagation();
+                              if (!isLongExpanded) {
+                                notifyLocalCardEdit();
+                              }
                               const updated = setChecklistExpandedLocal(userId, group.id, !isLongExpanded);
                               setExpandedListsMap(updated);
                             }}
@@ -4641,6 +4935,8 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                           <Volume2 className="w-3 h-3 text-neutral-600" />
                         ) : isVid ? (
                           <Film className="w-3 h-3 text-purple-600" />
+                        ) : item.contentType === 'model/gltf-binary' || item.filename?.toLowerCase().endsWith('.glb') ? (
+                          <Box className="w-3 h-3 text-sky-600" />
                         ) : (
                           <FileText className="w-3 h-3 text-neutral-500" />
                         )}
@@ -4983,13 +5279,13 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
             )}
 
             {/* Resize handle at bottom right */}
-            {isEditable && !isColumnMember && (
+            {isEditable && !isColumnMember && !isParentStickerLocked && (
               <div
                 data-drag-ignore="true"
                 onPointerDown={handlePointerDownResize}
                 onDoubleClick={handleResetAutoHeight}
                 title={t("card.fitToContent")}
-                className="w-4 h-4 cursor-nwse-resize flex items-center justify-end p-0.5 group/resize select-none shrink-0"
+                className="touch-none w-4 h-4 cursor-nwse-resize flex items-center justify-end p-0.5 group/resize select-none shrink-0"
               >
                 <div className="w-1.5 h-1.5 rounded-full bg-neutral-300 group-hover/resize:bg-neutral-600 transition-colors" />
               </div>
@@ -5043,7 +5339,22 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
 
                 <button
                   type="button"
-                  onClick={() => executeDropChoice('inside', dropChoicePending.files, rememberDropChoice)}
+                  onClick={() => {
+                    const droppedFiles = dropChoicePending.files;
+                    const shouldRemember = rememberDropChoice;
+                    if (shouldRemember) {
+                      try {
+                        localStorage.setItem('simpleteam.dropOnMediaCard', 'inside');
+                      } catch {}
+                    }
+                    setDropChoicePending(null);
+                    setPendingUploadComment({
+                      files: droppedFiles,
+                      onProceed: (comment) => {
+                        void executeDropChoice('inside', droppedFiles, false, comment);
+                      },
+                    });
+                  }}
                   className="w-full text-left px-2.5 py-1.5 rounded-lg border border-neutral-200 hover:border-neutral-900 hover:bg-neutral-50 transition-all cursor-pointer group"
                 >
                   <div className="text-xs font-semibold text-neutral-900">{t("card.putInside")}</div>
@@ -5083,7 +5394,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
       {/* Image Crop Modal (rendered in Portal to avoid canvas CSS transforms) */}
       <ImageCropModal
         isOpen={Boolean(pendingCropFile || pendingCropSource || pendingCropCoverFile)}
-        file={pendingCropCoverFile ? pendingCropCoverFile.file : pendingCropFile}
+        file={pendingCropCoverFile ? pendingCropCoverFile.file : pendingCropFile?.file ?? null}
         imageUrl={pendingCropSource?.url}
         imageName={pendingCropSource?.name}
         onClose={() => {
@@ -5103,9 +5414,25 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
             handleReplaceAttachmentWithCrop(pendingCropSource.targetIndex, croppedFile);
             setPendingCropSource(null);
           } else {
-            handleUploadFile(croppedFile);
+            handleUploadFile(croppedFile, pendingCropFile?.userComment);
             setPendingCropFile(null);
           }
+        }}
+      />
+
+      {/* Pre-upload Comment Dialog */}
+      <UploadCommentDialog
+        isOpen={Boolean(pendingUploadComment)}
+        fileCount={pendingUploadComment?.files.length ?? 0}
+        onApply={(comment) => {
+          const pending = pendingUploadComment;
+          setPendingUploadComment(null);
+          pending?.onProceed(comment);
+        }}
+        onSkip={() => {
+          const pending = pendingUploadComment;
+          setPendingUploadComment(null);
+          pending?.onProceed(null);
         }}
       />
 
@@ -5114,14 +5441,18 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
         isOpen={Boolean(previewAttachment)}
         attachment={previewAttachment}
         onClose={() => setPreviewAttachment(null)}
-        onOpenCrop={(att) => {
-          const idx = attachments.findIndex((a) => a.url === att.url);
-          setPendingCropSource({
-            url: att.url,
-            name: att.name,
-            targetIndex: idx !== -1 ? idx : 0,
-          });
-        }}
+        onOpenCrop={
+          canEditStructure
+            ? (att) => {
+                const idx = attachments.findIndex((a) => a.url === att.url);
+                setPendingCropSource({
+                  url: att.url,
+                  name: att.name,
+                  targetIndex: idx !== -1 ? idx : 0,
+                });
+              }
+            : undefined
+        }
         onRefreshTable={(updatedAtt) => {
           const next = attachments.map((a) => (a.id === updatedAtt.id ? updatedAtt : a));
           setAttachments(next);

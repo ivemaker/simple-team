@@ -10,6 +10,13 @@ import { validateAndParseGoogleSheetsUrl, fetchGoogleSheetData } from './src/uti
 import { TableSnapshot, parseBufferToTableSnapshot } from './src/utils/tableSnapshot';
 import { hashText } from './src/utils/textLang';
 import { inspectCardTranslationState } from './src/utils/cardTranslationPieces';
+import {
+  isAutoOrTechnicalCardTitle,
+  cleanSmartCardTitle,
+  parseTitleAndDescriptionResponse,
+  sanitizeUserComment,
+  truncateDescriptionAt300,
+} from './server/attachmentTitleUtils';
 
 async function startServer() {
   const app = express();
@@ -1053,6 +1060,72 @@ ${sourceTexts}
     };
   };
 
+  const getLockedStickersMap = async (
+    supabase: any,
+    roomId: string,
+    userLang: ServerLang
+  ): Promise<Map<string, string>> => {
+    const { data: lockedStickers } = await supabase
+      .from('cards')
+      .select('id, title')
+      .eq('room_id', roomId)
+      .eq('type', 'sticker')
+      .eq('sticker_locked', true)
+      .is('deleted_at', null);
+
+    const lockedMap = new Map<string, string>();
+    for (const stRow of Array.isArray(lockedStickers) ? lockedStickers : []) {
+      lockedMap.set(stRow.id, (stRow.title || st(userLang, 'format.sticker')).trim());
+    }
+    return lockedMap;
+  };
+
+  const formatLockedStickerSkipNotice = (
+    skippedCount: number,
+    lockedTitles: string[],
+    userLang: ServerLang
+  ): string => {
+    if (skippedCount <= 0 || lockedTitles.length === 0) return '';
+    const uniqueTitles = Array.from(new Set(lockedTitles));
+    const formattedTitles = uniqueTitles
+      .map((t) => (userLang === 'ru' ? `«${t}»` : `"${t}"`))
+      .join(', ');
+    return st(userLang, 'sticker.locked_skipped', {
+      count: skippedCount,
+      titles: formattedTitles,
+    });
+  };
+
+  const partitionLockedStickerCards = async <T = any>(
+    supabase: any,
+    roomId: string,
+    cardsList: T[],
+    userLang: ServerLang
+  ): Promise<{ allowed: T[]; skippedCount: number; skippedNotice: string }> => {
+    if (!Array.isArray(cardsList) || cardsList.length === 0) {
+      return { allowed: [], skippedCount: 0, skippedNotice: '' };
+    }
+    const lockedMap = await getLockedStickersMap(supabase, roomId, userLang);
+    if (lockedMap.size === 0) {
+      return { allowed: cardsList, skippedCount: 0, skippedNotice: '' };
+    }
+    const allowed: T[] = [];
+    const skippedTitles: string[] = [];
+    for (const c of cardsList) {
+      const row = c as any;
+      if (row && row.type !== 'sticker' && row.sticker_id && lockedMap.has(row.sticker_id)) {
+        skippedTitles.push(lockedMap.get(row.sticker_id)!);
+      } else {
+        allowed.push(c);
+      }
+    }
+    return {
+      allowed,
+      skippedCount: skippedTitles.length,
+      skippedNotice: formatLockedStickerSkipNotice(skippedTitles.length, skippedTitles, userLang),
+    };
+  };
+
   const moveCardsRespectingListLinks = async (
     supabase: any,
     user: any,
@@ -1069,6 +1142,17 @@ ${sourceTexts}
     focusIds: string[];
     errorReply?: string;
   }> => {
+    if (targetSticker?.sticker_locked) {
+      const stTitle = (targetSticker.title || st(userLang, 'format.sticker')).trim();
+      return {
+        movedCount: 0,
+        alreadyThereCount: 0,
+        isListSticker: false,
+        focusIds: [],
+        errorReply: st(userLang, 'sticker.locked_target', { title: stTitle }),
+      };
+    }
+
     const meta = await loadRoomStickerMeta(supabase, roomId, userLang);
     const targetListMeta = targetSticker ? meta.listByStickerId.get(targetSticker.id) : undefined;
 
@@ -1449,11 +1533,17 @@ ${sourceTexts}
         .eq('room_id', roomId)
         .is('deleted_at', null);
 
-      const eligible = (cardsInRoom || []).filter((c: any) => !c.child_room_id);
+      const nonRoomCards = (cardsInRoom || []).filter((c: any) => !c.child_room_id);
+      const { allowed: eligible, skippedNotice } = await partitionLockedStickerCards(
+        supabase,
+        roomId,
+        nonRoomCards,
+        userLang
+      );
       const preservedRooms = (cardsInRoom || []).filter((c: any) => !!c.child_room_id);
 
       if (eligible.length === 0) {
-        replyText = st(userLang, 'card.delete_none_in_room');
+        replyText = skippedNotice || st(userLang, 'card.delete_none_in_room');
       } else {
         for (const card of eligible) {
           await supabase
@@ -1483,17 +1573,27 @@ ${sourceTexts}
         if (preservedRooms.length > 0) {
           replyText += st(userLang, 'card.delete_all_rooms_preserved', { count: preservedRooms.length });
         }
+        if (skippedNotice) {
+          replyText += ` ${skippedNotice}`;
+        }
       }
     } else if (toolName === 'delete_card') {
-      const { data: targetCards } = await supabase
+      const { data: rawTargetCards } = await supabase
         .from('cards')
         .select('*')
         .in('id', cardIds)
         .eq('room_id', roomId)
         .is('deleted_at', null);
 
-      if (!targetCards || targetCards.length === 0) {
-        replyText = st(userLang, 'card.delete_not_found');
+      const { allowed: targetCards, skippedNotice } = await partitionLockedStickerCards(
+        supabase,
+        roomId,
+        rawTargetCards || [],
+        userLang
+      );
+
+      if (targetCards.length === 0) {
+        replyText = skippedNotice || st(userLang, 'card.delete_not_found');
       } else {
         const deletedNames: string[] = [];
         for (const existingCard of targetCards) {
@@ -1530,17 +1630,27 @@ ${sourceTexts}
         } else if (deletedNames.length > 1) {
           replyText = st(userLang, 'card.deleted_multiple', { count: deletedNames.length, names: deletedNames.join(', ') });
         }
+        if (skippedNotice) {
+          replyText += ` ${skippedNotice}`;
+        }
       }
     } else if (toolName === 'bulk_update_cards') {
-      const { data: targetCards } = await supabase
+      const { data: rawTargetCards } = await supabase
         .from('cards')
         .select('*')
         .in('id', cardIds)
         .eq('room_id', roomId)
         .is('deleted_at', null);
 
-      if (!targetCards || targetCards.length === 0) {
-        replyText = st(userLang, 'card.bulk_update_not_found');
+      const { allowed: targetCards, skippedNotice } = await partitionLockedStickerCards(
+        supabase,
+        roomId,
+        rawTargetCards || [],
+        userLang
+      );
+
+      if (targetCards.length === 0) {
+        replyText = skippedNotice || st(userLang, 'card.bulk_update_not_found');
       } else {
         if (args.due_at && targetCards.length > 0) {
           const limits: { maxDue: string; title: string | null }[] = [];
@@ -1602,6 +1712,9 @@ ${sourceTexts}
           const convertedCount = rpcRes?.converted ?? 0;
           const convertedMsg = convertedCount > 0 ? st(userLang, 'card.bulk_update_converted', { count: convertedCount }) : '';
           replyText = st(userLang, 'card.bulk_update_success', { count: updatedCount, details: '', converted: convertedMsg });
+          if (skippedNotice) {
+            replyText += ` ${skippedNotice}`;
+          }
           confirmedClientActions.push({
             type: 'focus',
             room_id: roomId,
@@ -1637,128 +1750,157 @@ ${sourceTexts}
       }
     } else if (toolName === 'move_cards_up') {
       const withMembers = args?.with_members !== false;
-      let pMoves: Array<{ id: string; pos_x: number; pos_y: number; width: number; height: number }> = [];
+      const { data: rawUpCards } = await supabase
+        .from('cards')
+        .select('id, type, sticker_id')
+        .in('id', cardIds)
+        .eq('room_id', roomId)
+        .is('deleted_at', null);
 
-      if (!withMembers && cardIds.length > 0) {
-        const [{ data: targetStickers }, { data: allMembers }, meta] = await Promise.all([
-          supabase
-            .from('cards')
-            .select('id, pos_x, pos_y, width, height, sticker_layout')
-            .in('id', cardIds)
-            .eq('room_id', roomId)
-            .eq('type', 'sticker')
-            .is('deleted_at', null),
-          supabase
-            .from('cards')
-            .select('id, pos_x, pos_y, width, height, type, sticker_id')
-            .in('sticker_id', cardIds)
-            .eq('room_id', roomId)
-            .neq('type', 'sticker')
-            .is('deleted_at', null),
-          loadRoomStickerMeta(supabase, roomId, userLang),
-        ]);
+      const { allowed: allowedUpCards, skippedNotice: upSkippedNotice } = await partitionLockedStickerCards(
+        supabase,
+        roomId,
+        rawUpCards || [],
+        userLang
+      );
+      const allowedUpIds = allowedUpCards.map((c: any) => c.id);
 
-        const membersBySticker = new Map<string, any[]>();
-        for (const m of Array.isArray(allMembers) ? allMembers : []) {
-          if (!m.sticker_id) continue;
-          const arr = membersBySticker.get(m.sticker_id) || [];
-          arr.push(m);
-          membersBySticker.set(m.sticker_id, arr);
-        }
+      if (allowedUpIds.length === 0) {
+        replyText = upSkippedNotice || st(userLang, 'move_up.no_cards');
+      } else {
+        let pMoves: Array<{ id: string; pos_x: number; pos_y: number; width: number; height: number }> = [];
 
-        for (const stk of Array.isArray(targetStickers) ? targetStickers : []) {
-          const stkMembers = membersBySticker.get(stk.id) || [];
-          if (stkMembers.length === 0) continue;
+        if (!withMembers && allowedUpIds.length > 0) {
+          const [{ data: targetStickers }, { data: allMembers }, meta] = await Promise.all([
+            supabase
+              .from('cards')
+              .select('id, pos_x, pos_y, width, height, sticker_layout')
+              .in('id', allowedUpIds)
+              .eq('room_id', roomId)
+              .eq('type', 'sticker')
+              .is('deleted_at', null),
+            supabase
+              .from('cards')
+              .select('id, pos_x, pos_y, width, height, type, sticker_id')
+              .in('sticker_id', allowedUpIds)
+              .eq('room_id', roomId)
+              .neq('type', 'sticker')
+              .is('deleted_at', null),
+            loadRoomStickerMeta(supabase, roomId, userLang),
+          ]);
 
-          if (stk.sticker_layout === 'column') {
-            const orderMap = meta.listByStickerId.get(stk.id)?.orderByCardId;
-            const sortedMembers = stkMembers.slice().sort((a: any, b: any) => {
-              if (orderMap && orderMap.size > 0) {
-                const ia = orderMap.get(a.id);
-                const ib = orderMap.get(b.id);
-                if (ia !== undefined && ib !== undefined && ia !== ib) return ia - ib;
-                if (ia !== undefined && ib === undefined) return -1;
-                if (ia === undefined && ib !== undefined) return 1;
+          const membersBySticker = new Map<string, any[]>();
+          for (const m of Array.isArray(allMembers) ? allMembers : []) {
+            if (!m.sticker_id) continue;
+            const arr = membersBySticker.get(m.sticker_id) || [];
+            arr.push(m);
+            membersBySticker.set(m.sticker_id, arr);
+          }
+
+          for (const stk of Array.isArray(targetStickers) ? targetStickers : []) {
+            const stkMembers = membersBySticker.get(stk.id) || [];
+            if (stkMembers.length === 0) continue;
+
+            if (stk.sticker_layout === 'column') {
+              const orderMap = meta.listByStickerId.get(stk.id)?.orderByCardId;
+              const sortedMembers = stkMembers.slice().sort((a: any, b: any) => {
+                if (orderMap && orderMap.size > 0) {
+                  const ia = orderMap.get(a.id);
+                  const ib = orderMap.get(b.id);
+                  if (ia !== undefined && ib !== undefined && ia !== ib) return ia - ib;
+                  if (ia !== undefined && ib === undefined) return -1;
+                  if (ia === undefined && ib !== undefined) return 1;
+                }
+                const ay = typeof a.pos_y === 'number' ? a.pos_y : 0;
+                const by = typeof b.pos_y === 'number' ? b.pos_y : 0;
+                if (ay !== by) return ay - by;
+                const ax = typeof a.pos_x === 'number' ? a.pos_x : 0;
+                const bx = typeof b.pos_x === 'number' ? b.pos_x : 0;
+                if (ax !== bx) return ax - bx;
+                return String(a.id).localeCompare(String(b.id));
+              });
+
+              const stickerX = typeof stk.pos_x === 'number' ? stk.pos_x : 0;
+              const stickerY = typeof stk.pos_y === 'number' ? stk.pos_y : 0;
+              const stickerW = Math.max(280, typeof stk.width === 'number' && stk.width > 0 ? stk.width : 480);
+              const memberW = Math.round(stickerW - 64);
+              const memberX = Math.round(stickerX + 32);
+              let curY = stickerY + 72;
+
+              for (const m of sortedMembers) {
+                const mH = typeof m.height === 'number' && m.height > 0 ? m.height : m.type === 'task' ? 110 : 80;
+                pMoves.push({
+                  id: m.id,
+                  pos_x: memberX,
+                  pos_y: Math.round(curY),
+                  width: memberW,
+                  height: Math.round(mH),
+                });
+                curY += mH + 12;
               }
-              const ay = typeof a.pos_y === 'number' ? a.pos_y : 0;
-              const by = typeof b.pos_y === 'number' ? b.pos_y : 0;
-              if (ay !== by) return ay - by;
-              const ax = typeof a.pos_x === 'number' ? a.pos_x : 0;
-              const bx = typeof b.pos_x === 'number' ? b.pos_x : 0;
-              if (ax !== bx) return ax - bx;
-              return String(a.id).localeCompare(String(b.id));
-            });
-
-            const stickerX = typeof stk.pos_x === 'number' ? stk.pos_x : 0;
-            const stickerY = typeof stk.pos_y === 'number' ? stk.pos_y : 0;
-            const stickerW = Math.max(280, typeof stk.width === 'number' && stk.width > 0 ? stk.width : 480);
-            const memberW = Math.round(stickerW - 64);
-            const memberX = Math.round(stickerX + 32);
-            let curY = stickerY + 72;
-
-            for (const m of sortedMembers) {
-              const mH = typeof m.height === 'number' && m.height > 0 ? m.height : m.type === 'task' ? 110 : 80;
-              pMoves.push({
-                id: m.id,
-                pos_x: memberX,
-                pos_y: Math.round(curY),
-                width: memberW,
-                height: Math.round(mH),
-              });
-              curY += mH + 12;
-            }
-          } else {
-            for (const m of stkMembers) {
-              pMoves.push({
-                id: m.id,
-                pos_x: Math.round(typeof m.pos_x === 'number' ? m.pos_x : 0),
-                pos_y: Math.round(typeof m.pos_y === 'number' ? m.pos_y : 0),
-                width: Math.round(typeof m.width === 'number' && m.width > 0 ? m.width : 240),
-                height: Math.round(
-                  typeof m.height === 'number' && m.height > 0 ? m.height : m.type === 'task' ? 110 : 80
-                ),
-              });
+            } else {
+              for (const m of stkMembers) {
+                pMoves.push({
+                  id: m.id,
+                  pos_x: Math.round(typeof m.pos_x === 'number' ? m.pos_x : 0),
+                  pos_y: Math.round(typeof m.pos_y === 'number' ? m.pos_y : 0),
+                  width: Math.round(typeof m.width === 'number' && m.width > 0 ? m.width : 240),
+                  height: Math.round(
+                    typeof m.height === 'number' && m.height > 0 ? m.height : m.type === 'task' ? 110 : 80
+                  ),
+                });
+              }
             }
           }
         }
-      }
 
-      const { data: moveUpRes, error: moveUpErr } = await supabase.rpc('move_cards_up', {
-        card_ids: cardIds,
-        requesting_user_id: user.id,
-        p_log_room: roomId,
-        p_with_members: withMembers,
-        p_moves: pMoves,
-      });
+        const { data: moveUpRes, error: moveUpErr } = await supabase.rpc('move_cards_up', {
+          card_ids: allowedUpIds,
+          requesting_user_id: user.id,
+          p_log_room: roomId,
+          p_with_members: withMembers,
+          p_moves: pMoves,
+        });
 
-      if (moveUpErr) {
-        const errMsg = moveUpErr.message || '';
-        if (errMsg.includes('Выше уровня нет')) {
-          replyText = st(userLang, 'move_up.no_level_above');
-        } else if (errMsg.includes('Нет прав на уровень выше')) {
-          replyText = st(userLang, 'move_up.no_access_above');
+        if (moveUpErr) {
+          const errMsg = moveUpErr.message || '';
+          if (errMsg.includes('Выше уровня нет')) {
+            replyText = st(userLang, 'move_up.no_level_above');
+          } else if (errMsg.includes('Нет прав на уровень выше')) {
+            replyText = st(userLang, 'move_up.no_access_above');
+          } else {
+            console.error('move_cards_up RPC error in confirmed execution:', moveUpErr);
+            replyText = st(userLang, 'move_up.failed', { message: errMsg });
+          }
         } else {
-          console.error('move_cards_up RPC error in confirmed execution:', moveUpErr);
-          replyText = st(userLang, 'move_up.failed', { message: errMsg });
+          anyCardUpdated = true;
+          anyCardDeleted = true;
+          const resObj = (moveUpRes || {}) as any;
+          const movedCount = typeof resObj.moved === 'number' ? resObj.moved : (Number(args?.display_count) || allowedUpIds.length);
+          const targetTitle = (args?.parent_room_title || st(userLang, 'format.parent_room')).trim();
+          replyText = st(userLang, 'move_up.success', { count: movedCount, roomTitle: targetTitle });
+          if (upSkippedNotice) {
+            replyText += ` ${upSkippedNotice}`;
+          }
         }
-      } else {
-        anyCardUpdated = true;
-        anyCardDeleted = true;
-        const resObj = (moveUpRes || {}) as any;
-        const movedCount = typeof resObj.moved === 'number' ? resObj.moved : (Number(args?.display_count) || cardIds.length);
-        const targetTitle = (args?.parent_room_title || st(userLang, 'format.parent_room')).trim();
-        replyText = st(userLang, 'move_up.success', { count: movedCount, roomTitle: targetTitle });
       }
     } else if (toolName === 'arrange_cards') {
-      const { data: targetCards } = await supabase
+      const { data: rawTargetCards } = await supabase
         .from('cards')
         .select('*')
         .in('id', cardIds)
         .eq('room_id', roomId)
         .is('deleted_at', null);
 
-      if (!targetCards || targetCards.length <= 1) {
-        replyText = st(userLang, 'card.arrange_min_two');
+      const { allowed: targetCards, skippedNotice } = await partitionLockedStickerCards(
+        supabase,
+        roomId,
+        rawTargetCards || [],
+        userLang
+      );
+
+      if (targetCards.length <= 1) {
+        replyText = [skippedNotice, st(userLang, 'card.arrange_min_two')].filter(Boolean).join(' ');
       } else {
         const mode: ArrangeMode = args.mode || 'grid';
         const newPositions = computeArrangedPositions(targetCards, mode);
@@ -1797,17 +1939,27 @@ ${sourceTexts}
           distribute_v: st(userLang, 'card.arrange_mode_distribute_v'),
         };
         replyText = st(userLang, 'card.arrange_success', { count: targetCards.length, mode: modeLabels[mode] || mode });
+        if (skippedNotice) {
+          replyText += ` ${skippedNotice}`;
+        }
       }
     } else if (toolName === 'set_card_label') {
-      const { data: targetCards } = await supabase
+      const { data: rawTargetCards } = await supabase
         .from('cards')
         .select('*')
         .in('id', cardIds)
         .eq('room_id', roomId)
         .is('deleted_at', null);
 
-      if (!targetCards || targetCards.length === 0) {
-        replyText = st(userLang, 'label.no_cards');
+      const { allowed: targetCards, skippedNotice } = await partitionLockedStickerCards(
+        supabase,
+        roomId,
+        rawTargetCards || [],
+        userLang
+      );
+
+      if (targetCards.length === 0) {
+        replyText = skippedNotice || st(userLang, 'label.no_cards');
       } else {
         const isRemove = args.remove === true || !args.label_name;
         if (isRemove) {
@@ -1825,6 +1977,9 @@ ${sourceTexts}
             lastTargetCardId = targetCards[0].id;
             const updatedCount = updData?.changed ?? targetCards.length;
             replyText = st(userLang, 'label.remove_multiple', { count: updatedCount });
+            if (skippedNotice) {
+              replyText += ` ${skippedNotice}`;
+            }
             confirmedClientActions.push({
               type: 'focus',
               room_id: roomId,
@@ -1857,6 +2012,9 @@ ${sourceTexts}
               lastTargetCardId = targetCards[0].id;
               const updatedCount = updData?.changed ?? targetCards.length;
               replyText = st(userLang, 'label.set_multiple', { label: matchedLabel.name, count: updatedCount });
+              if (skippedNotice) {
+                replyText += ` ${skippedNotice}`;
+              }
               confirmedClientActions.push({
                 type: 'focus',
                 room_id: roomId,
@@ -1867,212 +2025,358 @@ ${sourceTexts}
         }
       }
     } else if (toolName === 'merge_cards') {
-      const { data: mergeRes, error: mergeErr } = await supabase.rpc('merge_cards_into_one', {
-        card_ids: cardIds,
-        requesting_user_id: user.id,
-        new_title: null,
-      });
+      const { data: rawMergeCards } = await supabase
+        .from('cards')
+        .select('id, type, sticker_id')
+        .in('id', cardIds)
+        .eq('room_id', roomId)
+        .is('deleted_at', null);
 
-      if (mergeErr) {
-        console.error('merge_cards_into_one RPC error in confirmed execution:', mergeErr);
-        replyText = st(userLang, 'merge.failed', { message: mergeErr.message });
+      const { allowed: allowedMergeCards, skippedNotice: mergeSkipped } = await partitionLockedStickerCards(
+        supabase,
+        roomId,
+        rawMergeCards || [],
+        userLang
+      );
+      const allowedMergeIds = allowedMergeCards.map((c: any) => c.id);
+
+      if (allowedMergeIds.length < 2) {
+        replyText = [mergeSkipped, st(userLang, 'merge.min_two')].filter(Boolean).join(' ');
       } else {
-        anyCardCreated = true;
-        anyCardUpdated = true;
-        const newCardId = (mergeRes as any)?.new_card_id;
-        const mergedTitle = (mergeRes as any)?.title || st(userLang, 'format.current_room');
-        const keptInside = Number((mergeRes as any)?.kept_inside || 0);
+        const { data: mergeRes, error: mergeErr } = await supabase.rpc('merge_cards_into_one', {
+          card_ids: allowedMergeIds,
+          requesting_user_id: user.id,
+          new_title: null,
+        });
 
-        if (newCardId) {
-          lastCreatedCardId = newCardId;
-          confirmedClientActions.push({
-            type: 'focus',
-            room_id: roomId,
-            card_ids: [newCardId],
-          });
-          if ((mergeRes as any)?.needs_summary) {
-            summarizeMergedCard(newCardId, user.id, roomId).catch((err) =>
-              console.warn('merge_cards summarizeMergedCard error:', err)
-            );
-          } else {
-            await updateCardEmbedding(newCardId, { userId: user.id, roomId });
+        if (mergeErr) {
+          console.error('merge_cards_into_one RPC error in confirmed execution:', mergeErr);
+          replyText = st(userLang, 'merge.failed', { message: mergeErr.message });
+        } else {
+          anyCardCreated = true;
+          anyCardUpdated = true;
+          const newCardId = (mergeRes as any)?.new_card_id;
+          const mergedTitle = (mergeRes as any)?.title || st(userLang, 'format.current_room');
+          const keptInside = Number((mergeRes as any)?.kept_inside || 0);
+
+          if (newCardId) {
+            lastCreatedCardId = newCardId;
+            confirmedClientActions.push({
+              type: 'focus',
+              room_id: roomId,
+              card_ids: [newCardId],
+            });
+            if ((mergeRes as any)?.needs_summary) {
+              summarizeMergedCard(newCardId, user.id, roomId).catch((err) =>
+                console.warn('merge_cards summarizeMergedCard error:', err)
+              );
+            } else {
+              await updateCardEmbedding(newCardId, { userId: user.id, roomId });
+            }
           }
-        }
 
-        let msg = st(userLang, 'merge.success', { title: mergedTitle });
-        if (keptInside > 0) {
-          msg += st(userLang, 'merge.kept_inside', { count: keptInside });
+          let msg = st(userLang, 'merge.success', { title: mergedTitle });
+          if (keptInside > 0) {
+            msg += st(userLang, 'merge.kept_inside', { count: keptInside });
+          }
+          if (mergeSkipped) {
+            msg += ` ${mergeSkipped}`;
+          }
+          replyText = msg;
         }
-        replyText = msg;
       }
     } else if (toolName === 'group_cards_into_room') {
-      const newTitle =
-        args.new_room_title && typeof args.new_room_title === 'string'
-          ? args.new_room_title.trim()
-          : null;
+      const { data: rawGroupCards } = await supabase
+        .from('cards')
+        .select('id, type, sticker_id')
+        .in('id', cardIds)
+        .eq('room_id', roomId)
+        .is('deleted_at', null);
 
-      const { data: rpcRes, error: rpcErr } = await supabase.rpc('group_cards_into_room', {
-        card_ids: cardIds,
-        requesting_user_id: user.id,
-        new_card_title: newTitle || null,
-      });
+      const { allowed: allowedGroupCards, skippedNotice: groupSkipped } = await partitionLockedStickerCards(
+        supabase,
+        roomId,
+        rawGroupCards || [],
+        userLang
+      );
+      const allowedGroupIds = allowedGroupCards.map((c: any) => c.id);
 
-      if (rpcErr) {
-        console.error('group_cards_into_room RPC error in confirmed execution:', rpcErr);
-        replyText = st(userLang, 'group.failed', { message: rpcErr.message });
+      if (allowedGroupIds.length < 2) {
+        replyText = [groupSkipped, st(userLang, 'group.min_two')].filter(Boolean).join(' ');
       } else {
-        anyCardCreated = true;
-        anyCardUpdated = true;
-        const newCardId = (rpcRes as any)?.new_card_id;
-        const roomTitle = (rpcRes as any)?.title || newTitle || st(userLang, 'format.current_room');
-        const movedCount = (rpcRes as any)?.moved || cardIds.length;
+        const newTitle =
+          args.new_room_title && typeof args.new_room_title === 'string'
+            ? args.new_room_title.trim()
+            : null;
 
-        if (newCardId) {
-          lastCreatedCardId = newCardId;
-          confirmedClientActions.push({
-            type: 'focus',
-            room_id: roomId,
-            card_ids: [newCardId],
-          });
+        const { data: rpcRes, error: rpcErr } = await supabase.rpc('group_cards_into_room', {
+          card_ids: allowedGroupIds,
+          requesting_user_id: user.id,
+          new_card_title: newTitle || null,
+        });
+
+        if (rpcErr) {
+          console.error('group_cards_into_room RPC error in confirmed execution:', rpcErr);
+          replyText = st(userLang, 'group.failed', { message: rpcErr.message });
+        } else {
+          anyCardCreated = true;
+          anyCardUpdated = true;
+          const newCardId = (rpcRes as any)?.new_card_id;
+          const roomTitle = (rpcRes as any)?.title || newTitle || st(userLang, 'format.current_room');
+          const movedCount = (rpcRes as any)?.moved || allowedGroupIds.length;
+
+          if (newCardId) {
+            lastCreatedCardId = newCardId;
+            confirmedClientActions.push({
+              type: 'focus',
+              room_id: roomId,
+              card_ids: [newCardId],
+            });
+          }
+          replyText = st(userLang, 'group.success', { count: movedCount, title: roomTitle });
+          if (groupSkipped) {
+            replyText += ` ${groupSkipped}`;
+          }
         }
-        replyText = st(userLang, 'group.success', { count: movedCount, title: roomTitle });
       }
     } else if (toolName === 'cards_to_checklist') {
       const targetCardId = args.target_card_id;
-      const pos0 = typeof args.raw_position === 'number'
-        ? args.raw_position
-        : typeof args.position === 'number' && args.position > 0
-        ? args.position - 1
-        : null;
-      const { data: rpcRes, error: rpcErr } = await supabase.rpc('cards_to_checklist_items', {
-        card_ids: cardIds,
-        target_card_id: targetCardId,
-        requesting_user_id: user.id,
-        p_target_list_id: args.target_list_id ?? null,
-        p_position: pos0,
-        p_force: true,
-        p_log_room: roomId,
-      });
+      const { data: rawSrcCards } = await supabase
+        .from('cards')
+        .select('id, type, sticker_id')
+        .in('id', cardIds)
+        .eq('room_id', roomId)
+        .is('deleted_at', null);
 
-      if (rpcErr) {
-        console.error('cards_to_checklist_items RPC error in confirmed execution:', rpcErr);
-        if (rpcErr.message && rpcErr.message.includes('NEEDS_CONFIRMATION')) {
-          replyText = st(userLang, 'checklist.cards_to_checklist_needs_confirm');
-        } else if (rpcErr.message && (rpcErr.message.includes('\u043F\u0440\u043E\u0441\u0442\u044B\u0435') || rpcErr.message.includes('simple') || rpcErr.message.includes('child_room'))) {
-          replyText = st(userLang, 'checklist.cards_to_checklist_simple_only');
-        } else {
-          replyText = st(userLang, 'checklist.cards_to_checklist_failed', { message: rpcErr.message });
-        }
+      const { allowed: allowedSrcCards, skippedNotice: c2cSkipped } = await partitionLockedStickerCards(
+        supabase,
+        roomId,
+        rawSrcCards || [],
+        userLang
+      );
+      const allowedSrcIds = allowedSrcCards.map((c: any) => c.id);
+
+      if (allowedSrcIds.length === 0) {
+        replyText = c2cSkipped || st(userLang, 'checklist.cards_to_checklist_no_cards');
       } else {
-        anyCardUpdated = true;
-        anyCardDeleted = true;
-        lastTargetCardId = targetCardId;
-        const absorbedCount = (rpcRes as any)?.absorbed || cardIds.length;
-        replyText = st(userLang, 'checklist.cards_to_checklist_success', { count: absorbedCount, title: '' });
-        confirmedClientActions.push({
-          type: 'focus',
-          room_id: roomId,
-          card_ids: [targetCardId],
+        const pos0 = typeof args.raw_position === 'number'
+          ? args.raw_position
+          : typeof args.position === 'number' && args.position > 0
+          ? args.position - 1
+          : null;
+        const { data: rpcRes, error: rpcErr } = await supabase.rpc('cards_to_checklist_items', {
+          card_ids: allowedSrcIds,
+          target_card_id: targetCardId,
+          requesting_user_id: user.id,
+          p_target_list_id: args.target_list_id ?? null,
+          p_position: pos0,
+          p_force: true,
+          p_log_room: roomId,
         });
+
+        if (rpcErr) {
+          console.error('cards_to_checklist_items RPC error in confirmed execution:', rpcErr);
+          if (rpcErr.message && rpcErr.message.includes('NEEDS_CONFIRMATION')) {
+            replyText = st(userLang, 'checklist.cards_to_checklist_needs_confirm');
+          } else if (rpcErr.message && (rpcErr.message.includes('\u043F\u0440\u043E\u0441\u0442\u044B\u0435') || rpcErr.message.includes('simple') || rpcErr.message.includes('child_room'))) {
+            replyText = st(userLang, 'checklist.cards_to_checklist_simple_only');
+          } else {
+            replyText = st(userLang, 'checklist.cards_to_checklist_failed', { message: rpcErr.message });
+          }
+        } else {
+          anyCardUpdated = true;
+          anyCardDeleted = true;
+          lastTargetCardId = targetCardId;
+          const absorbedCount = (rpcRes as any)?.absorbed || allowedSrcIds.length;
+          replyText = st(userLang, 'checklist.cards_to_checklist_success', { count: absorbedCount, title: '' });
+          if (c2cSkipped) {
+            replyText += ` ${c2cSkipped}`;
+          }
+          confirmedClientActions.push({
+            type: 'focus',
+            room_id: roomId,
+            card_ids: [targetCardId],
+          });
+        }
       }
     } else if (toolName === 'create_checklists') {
       const targetCardId = args.target_card_id;
-      const { data: rpcRes, error: rpcErr } = await supabase.rpc('add_checklist_lists_bulk', {
-        p_card: targetCardId,
-        requesting_user_id: user.id,
-        p_lists: args.p_lists,
-        p_log_room: roomId,
-      });
+      const { data: targetCardMeta } = await supabase
+        .from('cards')
+        .select('id, type, sticker_id')
+        .eq('id', targetCardId)
+        .maybeSingle();
+      const { allowed: allowedTargets, skippedNotice } = await partitionLockedStickerCards(
+        supabase,
+        roomId,
+        targetCardMeta ? [targetCardMeta] : [],
+        userLang
+      );
 
-      if (rpcErr) {
-        console.error('add_checklist_lists_bulk RPC error in confirmed execution:', rpcErr);
-        replyText = st(userLang, 'checklist.bulk_create_failed', { message: rpcErr.message });
+      if (targetCardMeta && allowedTargets.length === 0) {
+        replyText = skippedNotice;
       } else {
-        anyCardUpdated = true;
-        lastTargetCardId = targetCardId;
-        const listsCreated = (rpcRes as any)?.lists_created ?? (args.p_lists?.length || 1);
-        const itemsCreated = (rpcRes as any)?.items_created ?? args.total_items ?? 0;
-        replyText = st(userLang, 'checklist.bulk_create_success', { itemsCount: itemsCreated, listsCount: listsCreated, title: '' });
-        confirmedClientActions.push({
-          type: 'focus',
-          room_id: roomId,
-          card_ids: [targetCardId],
-        });
-      }
-    } else if (toolName === 'update_checklist_items_bulk') {
-      const { data: rpcRes, error: rpcErr } = await supabase.rpc('update_checklist_items', {
-        p_card_ids: args.p_card_ids,
-        requesting_user_id: user.id,
-        p_patch: args.p_patch,
-        p_list_title: args.p_list_title ?? null,
-        p_item_ids: args.p_item_ids ?? null,
-        p_log_room: roomId,
-      });
-
-      if (rpcErr) {
-        console.error('update_checklist_items RPC error in confirmed execution:', rpcErr);
-        replyText = st(userLang, 'checklist.bulk_update_failed', { message: rpcErr.message });
-      } else {
-        anyCardUpdated = true;
-        const updatedCount = (rpcRes as any)?.updated ?? args.items_count ?? 0;
-        replyText = st(userLang, 'checklist.bulk_update_success', { itemsCount: updatedCount, cardsCount: cardIds.length });
-        confirmedClientActions.push({
-          type: 'focus',
-          room_id: roomId,
-          card_ids: args.p_card_ids,
-        });
-      }
-    } else if (toolName === 'delete_checklist') {
-      const { data: rpcRes, error: rpcErr } = await supabase.rpc('delete_checklist_list', {
-        p_card: args.card_id,
-        requesting_user_id: user.id,
-        p_list_id: args.list_id,
-        p_log_room: roomId,
-      });
-
-      if (rpcErr) {
-        console.error('delete_checklist_list RPC error in confirmed execution:', rpcErr);
-        replyText = st(userLang, 'checklist.delete_list_failed', { message: rpcErr.message });
-      } else {
-        anyCardUpdated = true;
-        replyText = st(userLang, 'checklist.delete_list_success', { title: args.list_title, cardTitle: '' });
-        confirmedClientActions.push({
-          type: 'focus',
-          room_id: roomId,
-          card_ids: [args.card_id],
-        });
-      }
-    } else if (toolName === 'set_checklist_items') {
-      if (Array.isArray(args.old_card_ids) && args.old_card_ids.length > 0) {
-        const { error: delErr } = await supabase.rpc('delete_cards', {
-          card_ids: args.old_card_ids,
+        const { data: rpcRes, error: rpcErr } = await supabase.rpc('add_checklist_lists_bulk', {
+          p_card: targetCardId,
           requesting_user_id: user.id,
+          p_lists: args.p_lists,
+          p_log_room: roomId,
         });
-        if (delErr) {
-          console.warn('delete_cards error when replacing checklist items:', delErr);
+
+        if (rpcErr) {
+          console.error('add_checklist_lists_bulk RPC error in confirmed execution:', rpcErr);
+          replyText = st(userLang, 'checklist.bulk_create_failed', { message: rpcErr.message });
+        } else {
+          anyCardUpdated = true;
+          lastTargetCardId = targetCardId;
+          const listsCreated = (rpcRes as any)?.lists_created ?? (args.p_lists?.length || 1);
+          const itemsCreated = (rpcRes as any)?.items_created ?? args.total_items ?? 0;
+          replyText = st(userLang, 'checklist.bulk_create_success', { itemsCount: itemsCreated, listsCount: listsCreated, title: '' });
+          confirmedClientActions.push({
+            type: 'focus',
+            room_id: roomId,
+            card_ids: [targetCardId],
+          });
         }
       }
+    } else if (toolName === 'update_checklist_items_bulk') {
+      const rawPatch = args.p_patch || args.patch || {};
+      const isPureDoneToggle =
+        rawPatch.done !== undefined &&
+        rawPatch.is_task === undefined &&
+        !rawPatch.status &&
+        rawPatch.assignee_email === undefined &&
+        rawPatch.start_at === undefined &&
+        rawPatch.due_at === undefined;
 
-      const { data: rpcRes, error: rpcErr } = await supabase.rpc('add_checklist_lists_bulk', {
-        p_card: args.card_id,
-        requesting_user_id: user.id,
-        p_lists: args.p_lists,
-        p_log_room: roomId,
-      });
+      let targetBulkIds: string[] = Array.isArray(args.p_card_ids) ? args.p_card_ids : cardIds;
+      let bulkSkippedNotice = '';
 
-      if (rpcErr) {
-        console.error('add_checklist_lists_bulk error in confirmed set_checklist_items:', rpcErr);
-        replyText = st(userLang, 'checklist.update_failed', { message: rpcErr.message });
+      if (!isPureDoneToggle && targetBulkIds.length > 0) {
+        const { data: rawCards } = await supabase
+          .from('cards')
+          .select('id, type, sticker_id')
+          .in('id', targetBulkIds)
+          .eq('room_id', roomId)
+          .is('deleted_at', null);
+
+        const part = await partitionLockedStickerCards(supabase, roomId, rawCards || [], userLang);
+        targetBulkIds = part.allowed.map((c: any) => c.id);
+        bulkSkippedNotice = part.skippedNotice;
+      }
+
+      if (targetBulkIds.length === 0) {
+        replyText = bulkSkippedNotice || st(userLang, 'checklist.cards_for_update_not_found');
       } else {
-        anyCardUpdated = true;
-        lastTargetCardId = args.card_id;
-        const itemsCreated = (rpcRes as any)?.items_created ?? args.new_count ?? 0;
-        replyText = st(userLang, 'checklist.set_items_success', { listTitle: args.list_title, cardTitle: '', count: itemsCreated });
-        confirmedClientActions.push({
-          type: 'focus',
-          room_id: roomId,
-          card_ids: [args.card_id],
+        const { data: rpcRes, error: rpcErr } = await supabase.rpc('update_checklist_items', {
+          p_card_ids: targetBulkIds,
+          requesting_user_id: user.id,
+          p_patch: args.p_patch,
+          p_list_title: args.p_list_title ?? null,
+          p_item_ids: args.p_item_ids ?? null,
+          p_log_room: roomId,
         });
+
+        if (rpcErr) {
+          console.error('update_checklist_items RPC error in confirmed execution:', rpcErr);
+          replyText = st(userLang, 'checklist.bulk_update_failed', { message: rpcErr.message });
+        } else {
+          anyCardUpdated = true;
+          const updatedCount = (rpcRes as any)?.updated ?? args.items_count ?? 0;
+          replyText = st(userLang, 'checklist.bulk_update_success', { itemsCount: updatedCount, cardsCount: targetBulkIds.length });
+          if (bulkSkippedNotice) {
+            replyText += ` ${bulkSkippedNotice}`;
+          }
+          confirmedClientActions.push({
+            type: 'focus',
+            room_id: roomId,
+            card_ids: targetBulkIds,
+          });
+        }
+      }
+    } else if (toolName === 'delete_checklist') {
+      const { data: targetCardMeta } = await supabase
+        .from('cards')
+        .select('id, type, sticker_id')
+        .eq('id', args.card_id)
+        .maybeSingle();
+      const { allowed: allowedTargets, skippedNotice } = await partitionLockedStickerCards(
+        supabase,
+        roomId,
+        targetCardMeta ? [targetCardMeta] : [],
+        userLang
+      );
+
+      if (targetCardMeta && allowedTargets.length === 0) {
+        replyText = skippedNotice;
+      } else {
+        const { data: rpcRes, error: rpcErr } = await supabase.rpc('delete_checklist_list', {
+          p_card: args.card_id,
+          requesting_user_id: user.id,
+          p_list_id: args.list_id,
+          p_log_room: roomId,
+        });
+
+        if (rpcErr) {
+          console.error('delete_checklist_list RPC error in confirmed execution:', rpcErr);
+          replyText = st(userLang, 'checklist.delete_list_failed', { message: rpcErr.message });
+        } else {
+          anyCardUpdated = true;
+          replyText = st(userLang, 'checklist.delete_list_success', { title: args.list_title, cardTitle: '' });
+          confirmedClientActions.push({
+            type: 'focus',
+            room_id: roomId,
+            card_ids: [args.card_id],
+          });
+        }
+      }
+    } else if (toolName === 'set_checklist_items') {
+      const { data: targetCardMeta } = await supabase
+        .from('cards')
+        .select('id, type, sticker_id')
+        .eq('id', args.card_id)
+        .maybeSingle();
+      const { allowed: allowedTargets, skippedNotice } = await partitionLockedStickerCards(
+        supabase,
+        roomId,
+        targetCardMeta ? [targetCardMeta] : [],
+        userLang
+      );
+
+      if (targetCardMeta && allowedTargets.length === 0) {
+        replyText = skippedNotice;
+      } else {
+        if (Array.isArray(args.old_card_ids) && args.old_card_ids.length > 0) {
+          const { error: delErr } = await supabase.rpc('delete_cards', {
+            card_ids: args.old_card_ids,
+            requesting_user_id: user.id,
+          });
+          if (delErr) {
+            console.warn('delete_cards error when replacing checklist items:', delErr);
+          }
+        }
+
+        const { data: rpcRes, error: rpcErr } = await supabase.rpc('add_checklist_lists_bulk', {
+          p_card: args.card_id,
+          requesting_user_id: user.id,
+          p_lists: args.p_lists,
+          p_log_room: roomId,
+        });
+
+        if (rpcErr) {
+          console.error('add_checklist_lists_bulk error in confirmed set_checklist_items:', rpcErr);
+          replyText = st(userLang, 'checklist.update_failed', { message: rpcErr.message });
+        } else {
+          anyCardUpdated = true;
+          lastTargetCardId = args.card_id;
+          const itemsCreated = (rpcRes as any)?.items_created ?? args.new_count ?? 0;
+          replyText = st(userLang, 'checklist.set_items_success', { listTitle: args.list_title, cardTitle: '', count: itemsCreated });
+          confirmedClientActions.push({
+            type: 'focus',
+            room_id: roomId,
+            card_ids: [args.card_id],
+          });
+        }
       }
     } else if (toolName === 'move_cards_into_card') {
       const targetCardId = args.target_card_id;
@@ -2670,7 +2974,7 @@ ${sourceTexts}
         try {
           const { data: roomStickers } = await supabase
             .from('cards')
-            .select('id, title, sticker_layout')
+            .select('id, title, sticker_layout, sticker_locked')
             .eq('room_id', roomId)
             .eq('type', 'sticker')
             .is('deleted_at', null)
@@ -2726,6 +3030,9 @@ ${sourceTexts}
 
               const listMeta = stickerMeta.listByStickerId.get(stCard.id);
               const metaParts = [modeLabel, `${memberLabels.length} карт.`];
+              if (stCard.sticker_locked) {
+                metaParts.push('закрыт замком');
+              }
               if (listMeta) {
                 metaParts.push(
                   `список «${listMeta.listTitle}» чек-листа карточки «${listMeta.parentCardTitle}»`
@@ -4582,6 +4889,7 @@ ${knowledgeBaseBlock}
 - Переместить карточки в стикер или вынести на холст: move_cards_to_sticker («положи в стикер», «вынеси со стикера на холст»).
 - Удалить стикер (обычный или стикер-список): delete_sticker («удали стикер»; для стикера-списка с with_items=true удаляется весь список с пунктами, без этого — только стикер, пункты остаются обычными карточками).
 - КОЛОНКИ И СТИКЕРЫ-СПИСКИ: стикер-колонка (layout='column') вертикально упорядочивает свои карточки сверху вниз. Стикер-список — это колонка, связанная со списком чек-листа родительской карточки: порядок карточек колонки-списка равен порядку пунктов чек-листа. Карточки помещаются в стикер-список, переносятся между списками или выносятся на холст/в обычный стикер ТОЛЬКО этими инструментами (move_cards_to_sticker, create_sticker, move_checklist_item, checklist_item_to_card), никогда прямым изменением sticker_id.
+- ЗАКРЫТЫЕ СТИКЕРЫ (закрыт замком): для карточек внутри закрытого стикера запрещены удаление, перемещение, правка названия, описания, пунктов, списков, меток, вложений и полей задачи; разрешено только отмечать/снимать галочки выполнения пунктов (toggle_item) и переводить текст.
 - Продублировать карточки или стикер целиком (по sticker_title или use_selection): duplicate_card; поднять карточки или стикер на уровень выше («подними наверх»): move_cards_up (with_members: true по умолчанию — вместе с карточками, false — поднять только стикер, оставив карточки свободными).
 - Перевести карточки, стикер или всю комнату на английский/русский: translate_cards (перевод показывается участникам, у которых язык интерфейса совпадает с target_lang).
 - ВАЖНО: Удаление карточек всегда выполняется через delete_card (не пытайся удалять карточки через move_cards или update_card).
@@ -5188,6 +5496,11 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                   actionReplies.push(stRes.errorReply || st(userLang, 'sticker.not_found', { title: args.sticker_title.trim(), available: '' }));
                   continue;
                 }
+                if (stRes.sticker.sticker_locked) {
+                  const stTitle = (stRes.sticker.title || st(userLang, 'format.sticker')).trim();
+                  actionReplies.push(st(userLang, 'sticker.locked_target', { title: stTitle }));
+                  continue;
+                }
                 targetCreateSticker = stRes.sticker;
               }
 
@@ -5551,9 +5864,15 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
 
             // B.1. bulk_update_cards
             else if (funcName === 'bulk_update_cards') {
-              const { cards: targetCards, errorReply } = await resolveCardsForTool(args, 'bulk_update_cards');
-              if (!targetCards || targetCards.length === 0) {
-                actionReplies.push(errorReply || st(userLang, 'card.bulk_update_not_found'));
+              const { cards: rawTargetCards, errorReply } = await resolveCardsForTool(args, 'bulk_update_cards');
+              const { allowed: targetCards, skippedNotice: bulkSkippedNotice } = await partitionLockedStickerCards(
+                supabase,
+                roomId,
+                rawTargetCards || [],
+                userLang
+              );
+              if (targetCards.length === 0) {
+                actionReplies.push(bulkSkippedNotice || errorReply || st(userLang, 'card.bulk_update_not_found'));
               } else if (args.all_in_room === true || targetCards.length > 5) {
                 const details: string[] = [];
                 if (args.status) details.push(st(userLang, 'format.status', { status: args.status }));
@@ -5572,7 +5891,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                   summary,
                   createdAt: Date.now(),
                 });
-                actionReplies.push(st(userLang, 'confirm.question', { summary }));
+                actionReplies.push([bulkSkippedNotice, st(userLang, 'confirm.question', { summary })].filter(Boolean).join(' '));
               } else {
                 const rawStart = args.start_at !== undefined ? args.start_at : args.start_date;
                 const rawDue = args.due_at !== undefined ? args.due_at : args.due_date;
@@ -5669,18 +5988,25 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                   const detailStr = details.length > 0 ? ` (${details.join(', ')})` : '';
 
                   const convertedMsg = convertedCount > 0 ? st(userLang, 'card.bulk_update_converted', { count: convertedCount }) : '';
-                  actionReplies.push(st(userLang, 'card.bulk_update_success', { count: updatedCount, details: detailStr, converted: convertedMsg }));
+                  const successMsg = st(userLang, 'card.bulk_update_success', { count: updatedCount, details: detailStr, converted: convertedMsg });
+                  actionReplies.push([successMsg, bulkSkippedNotice].filter(Boolean).join(' '));
                 }
               }
             }
 
             // B.2. arrange_cards
             else if (funcName === 'arrange_cards') {
-              const { cards: targetCards, errorReply } = await resolveCardsForTool(args, 'arrange_cards');
-              if (!targetCards || targetCards.length === 0) {
-                actionReplies.push(errorReply || st(userLang, 'card.arrange_not_found'));
+              const { cards: rawTargetCards, errorReply } = await resolveCardsForTool(args, 'arrange_cards');
+              const { allowed: targetCards, skippedNotice } = await partitionLockedStickerCards(
+                supabase,
+                roomId,
+                rawTargetCards || [],
+                userLang
+              );
+              if (targetCards.length === 0) {
+                actionReplies.push(skippedNotice || errorReply || st(userLang, 'card.arrange_not_found'));
               } else if (targetCards.length <= 1) {
-                actionReplies.push(st(userLang, 'card.arrange_min_two'));
+                actionReplies.push([skippedNotice, st(userLang, 'card.arrange_min_two')].filter(Boolean).join(' '));
               } else if (args.all_in_room === true || targetCards.length > 5) {
                 const mode: ArrangeMode = args.mode || 'grid';
                 const modeLabels: Record<ArrangeMode, string> = {
@@ -5698,7 +6024,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                   summary,
                   createdAt: Date.now(),
                 });
-                actionReplies.push(st(userLang, 'confirm.question', { summary }));
+                actionReplies.push([skippedNotice, st(userLang, 'confirm.question', { summary })].filter(Boolean).join(' '));
               } else {
                 const mode: ArrangeMode = args.mode || 'grid';
                 const newPositions = computeArrangedPositions(targetCards, mode);
@@ -5738,15 +6064,22 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                   distribute_h: st(userLang, 'card.arrange_mode_distribute_h'),
                   distribute_v: st(userLang, 'card.arrange_mode_distribute_v'),
                 };
-                actionReplies.push(st(userLang, 'card.arrange_success', { count: targetCards.length, mode: modeLabels[mode] || mode }));
+                const successMsg = st(userLang, 'card.arrange_success', { count: targetCards.length, mode: modeLabels[mode] || mode });
+                actionReplies.push([successMsg, skippedNotice].filter(Boolean).join(' '));
               }
             }
 
             // C. update_card
             else if (funcName === 'update_card') {
-              const { cards: targetCards, errorReply } = await resolveCardsForTool(args, 'update_card');
-              if (!targetCards || targetCards.length === 0) {
-                actionReplies.push(errorReply || st(userLang, 'card.update_not_found'));
+              const { cards: rawTargetCards, errorReply } = await resolveCardsForTool(args, 'update_card');
+              const { allowed: targetCards, skippedNotice: updateSkippedNotice } = await partitionLockedStickerCards(
+                supabase,
+                roomId,
+                rawTargetCards || [],
+                userLang
+              );
+              if (targetCards.length === 0) {
+                actionReplies.push(updateSkippedNotice || errorReply || st(userLang, 'card.update_not_found'));
               } else {
                 let nextAssigneeId: string | null | undefined = undefined;
                 let assigneeNotFoundMsg: string | null = null;
@@ -5977,14 +6310,23 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                 if (extraReplies.length > 0) {
                   actionReplies.push(extraReplies.join(' '));
                 }
+                if (updateSkippedNotice) {
+                  actionReplies.push(updateSkippedNotice);
+                }
               }
             }
 
             // D. delete_card
             else if (funcName === 'delete_card') {
-              const { cards: targetCards, errorReply } = await resolveCardsForTool(args, 'delete_card');
-              if (!targetCards || targetCards.length === 0) {
-                actionReplies.push(errorReply || st(userLang, 'card.delete_not_found'));
+              const { cards: rawTargetCards, errorReply } = await resolveCardsForTool(args, 'delete_card');
+              const { allowed: targetCards, skippedNotice } = await partitionLockedStickerCards(
+                supabase,
+                roomId,
+                rawTargetCards || [],
+                userLang
+              );
+              if (targetCards.length === 0) {
+                actionReplies.push(skippedNotice || errorReply || st(userLang, 'card.delete_not_found'));
               } else {
                 const cardIds = targetCards.map((c) => c.id);
                 const names = targetCards.map((c) => `«${c.title || st(userLang, 'action.unnamed_card')}»`);
@@ -6000,7 +6342,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                   summary,
                   createdAt: Date.now(),
                 });
-                actionReplies.push(st(userLang, 'confirm.question', { summary }));
+                actionReplies.push([skippedNotice, st(userLang, 'confirm.question', { summary })].filter(Boolean).join(' '));
               }
             }
 
@@ -6008,14 +6350,20 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
             else if (funcName === 'delete_all_cards_in_room') {
               const { data: cardsInRoom } = await supabase
                 .from('cards')
-                .select('id, title, child_room_id')
+                .select('id, title, type, sticker_id, child_room_id')
                 .eq('room_id', roomId)
                 .is('deleted_at', null);
 
-              const eligible = (cardsInRoom || []).filter((c: any) => !c.child_room_id);
+              const nonRoomCards = (cardsInRoom || []).filter((c: any) => !c.child_room_id);
+              const { allowed: eligible, skippedNotice } = await partitionLockedStickerCards(
+                supabase,
+                roomId,
+                nonRoomCards,
+                userLang
+              );
               const count = eligible.length;
               if (count === 0) {
-                actionReplies.push(st(userLang, 'card.delete_none_in_room'));
+                actionReplies.push(skippedNotice || st(userLang, 'card.delete_none_in_room'));
               } else {
                 const summary = st(userLang, 'confirm.delete_all', { count });
                 pendingConfirmations.set(`${userId}:${roomId}`, {
@@ -6025,7 +6373,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                   summary,
                   createdAt: Date.now(),
                 });
-                actionReplies.push(st(userLang, 'confirm.question', { summary }));
+                actionReplies.push([skippedNotice, st(userLang, 'confirm.question', { summary })].filter(Boolean).join(' '));
               }
             }
 
@@ -6182,32 +6530,47 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
               const cardsList = Array.isArray(matchedCards) ? matchedCards : [];
               if (cardsList.length === 1) {
                 const targetCard = cardsList[0];
-                lastTargetCardId = targetCard.id;
-                const linkRes = await linkChatAttachmentToCard(
-                  targetCard.id,
-                  {
-                    url: attachment_url,
-                    storagePath: attachment_storage_path,
-                    contentType: attachment_content_type,
-                    description: attachment_description,
-                  },
-                  userId
+                const { data: targetCardMeta } = await supabase
+                  .from('cards')
+                  .select('id, type, sticker_id')
+                  .eq('id', targetCard.id)
+                  .maybeSingle();
+                const { allowed: allowedAttachTargets, skippedNotice: attachSkippedNotice } = await partitionLockedStickerCards(
+                  supabase,
+                  roomId,
+                  targetCardMeta ? [targetCardMeta] : [],
+                  userLang
                 );
-
-                if (linkRes.createdNewCard) {
-                  await supabase.rpc('log_action', {
-                    target_room_id: linkRes.roomId || roomId,
-                    p_action_type: 'create',
-                    target_card_id: linkRes.cardId,
-                    p_before_state: null,
-                    p_after_state: null,
-                    p_user_id: user.id,
-                  });
-                  actionReplies.push(st(userLang, 'attachment.added_inside', { title: targetCard.title || cardTitle }));
+                if (targetCardMeta && allowedAttachTargets.length === 0) {
+                  actionReplies.push(attachSkippedNotice);
                 } else {
-                  actionReplies.push(st(userLang, 'attachment.attached_to_card', { title: targetCard.title || cardTitle }));
+                  lastTargetCardId = targetCard.id;
+                  const linkRes = await linkChatAttachmentToCard(
+                    targetCard.id,
+                    {
+                      url: attachment_url,
+                      storagePath: attachment_storage_path,
+                      contentType: attachment_content_type,
+                      description: attachment_description,
+                    },
+                    userId
+                  );
+
+                  if (linkRes.createdNewCard) {
+                    await supabase.rpc('log_action', {
+                      target_room_id: linkRes.roomId || roomId,
+                      p_action_type: 'create',
+                      target_card_id: linkRes.cardId,
+                      p_before_state: null,
+                      p_after_state: null,
+                      p_user_id: user.id,
+                    });
+                    actionReplies.push(st(userLang, 'attachment.added_inside', { title: targetCard.title || cardTitle }));
+                  } else {
+                    actionReplies.push(st(userLang, 'attachment.attached_to_card', { title: targetCard.title || cardTitle }));
+                  }
+                  anyCardAttached = true;
                 }
-                anyCardAttached = true;
               } else if (cardsList.length > 1) {
                 const titlesList = cardsList.map((c: any) => `«${c.title}»`).join(', ');
                 actionReplies.push(st(userLang, 'attachment.multiple_match', { list: titlesList }));
@@ -6218,9 +6581,15 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
 
             // I. remove_card_attachment
             else if (funcName === 'remove_card_attachment') {
-              const { cards: targetCards, errorReply } = await resolveCardsForTool(args, 'remove_card_attachment');
-              if (!targetCards || targetCards.length === 0) {
-                actionReplies.push(errorReply || st(userLang, 'card.not_found_in_room'));
+              const { cards: rawTargetCards, errorReply } = await resolveCardsForTool(args, 'remove_card_attachment');
+              const { allowed: targetCards, skippedNotice: removeAttSkippedNotice } = await partitionLockedStickerCards(
+                supabase,
+                roomId,
+                rawTargetCards || [],
+                userLang
+              );
+              if (targetCards.length === 0) {
+                actionReplies.push(removeAttSkippedNotice || errorReply || st(userLang, 'card.not_found_in_room'));
               } else {
                 const attachmentHint = (args.attachment_hint || '').trim().toLowerCase();
                 for (const targetCard of targetCards) {
@@ -6320,14 +6689,39 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                     }
                   }
                 }
+                if (removeAttSkippedNotice) {
+                  actionReplies.push(removeAttSkippedNotice);
+                }
               }
             }
 
             // J. update_checklist
             else if (funcName === 'update_checklist') {
-              const { cards: targetCards, errorReply } = await resolveCardsForTool(args, 'update_checklist');
-              if (!targetCards || targetCards.length === 0) {
-                actionReplies.push(errorReply || st(userLang, 'checklist.target_not_found'));
+              const actionType = args.action || 'add_item';
+              const isPureDoneToggle =
+                actionType === 'toggle_item' ||
+                (actionType === 'update_item' &&
+                  args.done !== undefined &&
+                  !args.new_text &&
+                  !args.text &&
+                  !(args.item_text && args.item_index) &&
+                  args.is_task === undefined &&
+                  args.status === undefined &&
+                  args.assignee_email === undefined &&
+                  args.start_at === undefined &&
+                  args.due_at === undefined);
+
+              const { cards: rawTargetCards, errorReply } = await resolveCardsForTool(args, 'update_checklist');
+              let targetCards = rawTargetCards || [];
+              let checklistSkippedNotice = '';
+              if (!isPureDoneToggle) {
+                const part = await partitionLockedStickerCards(supabase, roomId, targetCards, userLang);
+                targetCards = part.allowed;
+                checklistSkippedNotice = part.skippedNotice;
+              }
+
+              if (targetCards.length === 0) {
+                actionReplies.push(checklistSkippedNotice || errorReply || st(userLang, 'checklist.target_not_found'));
               } else {
                 for (const targetCard of targetCards) {
                   lastTargetCardId = targetCard.id;
@@ -6814,6 +7208,9 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                     continue;
                   }
                 }
+                if (checklistSkippedNotice) {
+                  actionReplies.push(checklistSkippedNotice);
+                }
               }
             }
 
@@ -6824,6 +7221,16 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                 actionReplies.push(itemRes.errorReply);
               } else {
                 const { card: srcCard, group: srcGroup, item: srcItem, itemIndex0: srcIndex0 } = itemRes;
+                const { allowed: srcAllowed, skippedNotice: srcLockedNotice } = await partitionLockedStickerCards(
+                  supabase,
+                  roomId,
+                  [srcCard],
+                  userLang
+                );
+                if (srcAllowed.length === 0) {
+                  actionReplies.push(srcLockedNotice);
+                  continue;
+                }
 
                 let targetCard = srcCard;
                 if (args.target_card_ref || args.target_card_title || args.target_card_id) {
@@ -6840,6 +7247,16 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                     continue;
                   }
                   targetCard = targetRes.cards[0];
+                  const { allowed: targetAllowed, skippedNotice: targetLockedNotice } = await partitionLockedStickerCards(
+                    supabase,
+                    roomId,
+                    [targetCard],
+                    userLang
+                  );
+                  if (targetAllowed.length === 0) {
+                    actionReplies.push(targetLockedNotice);
+                    continue;
+                  }
                 }
 
                 let targetListId: string | null = null;
@@ -6944,6 +7361,11 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                       stRes.errorReply ||
                         st(userLang, 'sticker.not_found', { title: args.sticker_title.trim(), available: '' })
                     );
+                    continue;
+                  }
+                  if (stRes.sticker.sticker_locked) {
+                    const stTitle = (stRes.sticker.title || st(userLang, 'format.sticker')).trim();
+                    actionReplies.push(st(userLang, 'sticker.locked_target', { title: stTitle }));
                     continue;
                   }
                   const meta = await loadRoomStickerMeta(supabase, roomId, userLang);
@@ -7065,10 +7487,16 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                   actionReplies.push(targetRes.errorReply || st(userLang, 'card.target_not_found'));
                 } else {
                   const targetCard = targetRes.cards[0];
-                  const validSourceCards = sourceCards.filter((c) => c.id !== targetCard.id);
+                  const rawValidSourceCards = sourceCards.filter((c) => c.id !== targetCard.id);
+                  const { allowed: validSourceCards, skippedNotice } = await partitionLockedStickerCards(
+                    supabase,
+                    roomId,
+                    rawValidSourceCards,
+                    userLang
+                  );
 
                   if (validSourceCards.length === 0) {
-                    actionReplies.push(st(userLang, 'checklist.cards_to_checklist_self'));
+                    actionReplies.push(skippedNotice || st(userLang, 'checklist.cards_to_checklist_self'));
                   } else if (args.all_in_room === true || validSourceCards.length > 5) {
                     const summary = st(userLang, 'confirm.cards_to_checklist', {
                       count: validSourceCards.length,
@@ -7084,7 +7512,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                       summary,
                       createdAt: Date.now(),
                     });
-                    actionReplies.push(st(userLang, 'confirm.question', { summary }));
+                    actionReplies.push([skippedNotice, st(userLang, 'confirm.question', { summary })].filter(Boolean).join(' '));
                   } else {
                     let targetListId: string | null = null;
                     const targetGroups = Array.isArray(targetCard.checklist) ? targetCard.checklist : [];
@@ -7131,12 +7559,11 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                         room_id: roomId,
                         card_ids: [targetCard.id],
                       });
-                      actionReplies.push(
-                        st(userLang, 'checklist.cards_to_checklist_success', {
-                          count: absorbedCount,
-                          title: targetCard.title || st(userLang, 'action.unnamed_card'),
-                        })
-                      );
+                      const successMsg = st(userLang, 'checklist.cards_to_checklist_success', {
+                        count: absorbedCount,
+                        title: targetCard.title || st(userLang, 'action.unnamed_card'),
+                      });
+                      actionReplies.push([successMsg, skippedNotice].filter(Boolean).join(' '));
                     }
                   }
                 }
@@ -7162,10 +7589,16 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                   actionReplies.push(targetRes.errorReply || st(userLang, 'card.target_not_found'));
                 } else {
                   const targetCard = targetRes.cards[0];
-                  const validSourceCards = sourceCards.filter((c) => c.id !== targetCard.id);
+                  const rawValidSourceCards = sourceCards.filter((c) => c.id !== targetCard.id);
+                  const { allowed: validSourceCards, skippedNotice } = await partitionLockedStickerCards(
+                    supabase,
+                    roomId,
+                    rawValidSourceCards,
+                    userLang
+                  );
 
                   if (validSourceCards.length === 0) {
-                    actionReplies.push(st(userLang, 'move_inside.self'));
+                    actionReplies.push(skippedNotice || st(userLang, 'move_inside.self'));
                   } else if (args.all_in_room === true || validSourceCards.length > 5) {
                     const summary = st(userLang, 'confirm.move_cards_into_card', {
                       count: validSourceCards.length,
@@ -7181,7 +7614,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                       summary,
                       createdAt: Date.now(),
                     });
-                    actionReplies.push(st(userLang, 'confirm.question', { summary }));
+                    actionReplies.push([skippedNotice, st(userLang, 'confirm.question', { summary })].filter(Boolean).join(' '));
                   } else {
                     const { data: rpcRes, error: rpcErr } = await supabase.rpc('move_cards_into_card', {
                       card_ids: validSourceCards.map((c) => c.id),
@@ -7201,12 +7634,11 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                         room_id: roomId,
                         card_ids: [targetCard.id],
                       });
-                      actionReplies.push(
-                        st(userLang, 'move_inside.success', {
-                          count: movedCount,
-                          title: targetCard.title || st(userLang, 'action.unnamed_card'),
-                        })
-                      );
+                      const successMsg = st(userLang, 'move_inside.success', {
+                        count: movedCount,
+                        title: targetCard.title || st(userLang, 'action.unnamed_card'),
+                      });
+                      actionReplies.push([successMsg, skippedNotice].filter(Boolean).join(' '));
                     }
                   }
                 }
@@ -7216,6 +7648,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
             // J6. create_sticker
             else if (funcName === 'create_sticker') {
               let resolvedMembers: any[] = [];
+              let createSkippedNotice = '';
               if (
                 args.use_selection ||
                 args.card_ref ||
@@ -7227,7 +7660,15 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
               ) {
                 const { cards: memberCards } = await resolveCardsForTool(args, 'create_sticker');
                 if (memberCards && memberCards.length > 0) {
-                  resolvedMembers = memberCards.filter((c: any) => c.type !== 'sticker');
+                  const nonStickerMembers = memberCards.filter((c: any) => c.type !== 'sticker');
+                  const part = await partitionLockedStickerCards(
+                    supabase,
+                    roomId,
+                    nonStickerMembers,
+                    userLang
+                  );
+                  resolvedMembers = part.allowed;
+                  createSkippedNotice = part.skippedNotice;
                 }
               }
 
@@ -7322,12 +7763,11 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                 }
 
                 const countStr = totalMembers > 0 ? st(userLang, 'sticker.cards_count', { count: totalMembers }) : '';
-                actionReplies.push(
-                  st(userLang, desiredLayout === 'column' ? 'sticker.created_column' : 'sticker.created', {
-                    title,
-                    count: countStr,
-                  })
-                );
+                const createdMsg = st(userLang, desiredLayout === 'column' ? 'sticker.created_column' : 'sticker.created', {
+                  title,
+                  count: countStr,
+                });
+                actionReplies.push([createdMsg, createSkippedNotice].filter(Boolean).join(' '));
               }
             }
 
@@ -7549,13 +7989,6 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
 
             // J9. move_cards_to_sticker
             else if (funcName === 'move_cards_to_sticker') {
-              const { cards: resolvedCards, errorReply } = await resolveCardsForTool(args, 'move_cards_to_sticker');
-              const sourceCards = (resolvedCards || []).filter((c: any) => c.type !== 'sticker');
-              if (sourceCards.length === 0) {
-                actionReplies.push(errorReply || st(userLang, 'sticker.move_no_cards'));
-                continue;
-              }
-
               const toCanvas = args.to_canvas === true;
               const hasStickerTitle = typeof args.sticker_title === 'string' && args.sticker_title.trim().length > 0;
               if (!toCanvas && !hasStickerTitle) {
@@ -7573,7 +8006,25 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                   );
                   continue;
                 }
+                if (stRes.sticker.sticker_locked) {
+                  const stTitle = (stRes.sticker.title || st(userLang, 'format.sticker')).trim();
+                  actionReplies.push(st(userLang, 'sticker.locked_target', { title: stTitle }));
+                  continue;
+                }
                 targetSticker = stRes.sticker;
+              }
+
+              const { cards: resolvedCards, errorReply } = await resolveCardsForTool(args, 'move_cards_to_sticker');
+              const nonStickerCards = (resolvedCards || []).filter((c: any) => c.type !== 'sticker');
+              const { allowed: sourceCards, skippedNotice: moveSkippedNotice } = await partitionLockedStickerCards(
+                supabase,
+                roomId,
+                nonStickerCards,
+                userLang
+              );
+              if (sourceCards.length === 0) {
+                actionReplies.push(moveSkippedNotice || errorReply || st(userLang, 'sticker.move_no_cards'));
+                continue;
               }
 
               if (args.all_in_room === true || sourceCards.length > 5) {
@@ -7594,7 +8045,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                   summary,
                   createdAt: Date.now(),
                 });
-                actionReplies.push(st(userLang, 'confirm.question', { summary }));
+                actionReplies.push([moveSkippedNotice, st(userLang, 'confirm.question', { summary })].filter(Boolean).join(' '));
               } else {
                 const moveRes = await moveCardsRespectingListLinks(
                   supabase,
@@ -7620,38 +8071,37 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                     }
                   }
 
+                  let replyMsg: string;
                   if (toCanvas) {
-                    actionReplies.push(
+                    replyMsg =
                       moveRes.movedCount > 0
                         ? st(userLang, 'sticker.moved_to_canvas', { count: moveRes.movedCount })
-                        : st(userLang, 'sticker.moved_already_canvas')
-                    );
+                        : st(userLang, 'sticker.moved_already_canvas');
                   } else if (moveRes.isListSticker) {
                     const stTitle = (targetSticker.title || st(userLang, 'format.sticker')).trim();
-                    actionReplies.push(
+                    replyMsg =
                       moveRes.movedCount > 0
                         ? st(userLang, 'sticker.moved_to_list_sticker', {
                             count: moveRes.movedCount,
                             title: stTitle,
                             listTitle: moveRes.listTitle || stTitle,
                           })
-                        : st(userLang, 'sticker.moved_already_there', { title: stTitle })
-                    );
+                        : st(userLang, 'sticker.moved_already_there', { title: stTitle });
                   } else {
                     const stTitle = (targetSticker.title || st(userLang, 'format.sticker')).trim();
-                    actionReplies.push(
+                    replyMsg =
                       moveRes.movedCount > 0
                         ? st(userLang, 'sticker.moved_to_sticker', { count: moveRes.movedCount, title: stTitle })
-                        : st(userLang, 'sticker.moved_already_there', { title: stTitle })
-                    );
+                        : st(userLang, 'sticker.moved_already_there', { title: stTitle });
                   }
+                  actionReplies.push([replyMsg, moveSkippedNotice].filter(Boolean).join(' '));
                 }
               }
             }
 
             // J10. move_cards_up
             else if (funcName === 'move_cards_up') {
-              const combinedTargets: any[] = [];
+              const rawCombinedTargets: any[] = [];
               let resolveErrReply: string | undefined;
 
               if (args.sticker_title && typeof args.sticker_title === 'string' && args.sticker_title.trim()) {
@@ -7661,7 +8111,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                     stRes.errorReply ||
                     st(userLang, 'sticker.not_found', { title: args.sticker_title.trim(), available: '' });
                 } else {
-                  combinedTargets.push(stRes.sticker);
+                  rawCombinedTargets.push(stRes.sticker);
                 }
               }
 
@@ -7675,21 +8125,28 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                 (Array.isArray(args.card_ids) && args.card_ids.length > 0)
               );
 
-              if (!resolveErrReply && (hasCardSelectors || combinedTargets.length === 0)) {
+              if (!resolveErrReply && (hasCardSelectors || rawCombinedTargets.length === 0)) {
                 const { cards: resolvedCards, errorReply } = await resolveCardsForTool(args, 'move_cards_up');
                 if (resolvedCards && resolvedCards.length > 0) {
                   for (const c of resolvedCards) {
-                    if (!combinedTargets.some((existing) => existing.id === c.id)) {
-                      combinedTargets.push(c);
+                    if (!rawCombinedTargets.some((existing) => existing.id === c.id)) {
+                      rawCombinedTargets.push(c);
                     }
                   }
-                } else if (combinedTargets.length === 0) {
+                } else if (rawCombinedTargets.length === 0) {
                   resolveErrReply = errorReply;
                 }
               }
 
+              const { allowed: combinedTargets, skippedNotice: upSkippedNotice } = await partitionLockedStickerCards(
+                supabase,
+                roomId,
+                rawCombinedTargets,
+                userLang
+              );
+
               if (resolveErrReply || combinedTargets.length === 0) {
-                actionReplies.push(resolveErrReply || st(userLang, 'move_up.no_cards'));
+                actionReplies.push(upSkippedNotice || resolveErrReply || st(userLang, 'move_up.no_cards'));
                 continue;
               }
 
@@ -7796,6 +8253,9 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
               let confirmText = st(userLang, 'confirm.question', { summary });
               if (hasChecklistLinks) {
                 confirmText += ' ' + st(userLang, 'confirm.move_cards_up_checklist_note');
+              }
+              if (upSkippedNotice) {
+                confirmText = `${upSkippedNotice} ${confirmText}`;
               }
               actionReplies.push(confirmText);
             }
@@ -8037,10 +8497,16 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
 
             // M. group_cards_into_room
             else if (funcName === 'group_cards_into_room') {
-              const { cards: targetCards, errorReply } = await resolveCardsForTool(args, 'group_cards_into_room');
-              if (!targetCards || targetCards.length < 2) {
-                if (targetCards && targetCards.length === 1) {
-                  actionReplies.push(st(userLang, 'group.min_two'));
+              const { cards: rawTargetCards, errorReply } = await resolveCardsForTool(args, 'group_cards_into_room');
+              const { allowed: targetCards, skippedNotice: groupSkipped } = await partitionLockedStickerCards(
+                supabase,
+                roomId,
+                rawTargetCards || [],
+                userLang
+              );
+              if (targetCards.length < 2) {
+                if (targetCards.length === 1 || Boolean(groupSkipped)) {
+                  actionReplies.push([groupSkipped, st(userLang, 'group.min_two')].filter(Boolean).join(' '));
                 } else {
                   actionReplies.push(errorReply || st(userLang, 'group.min_two'));
                 }
@@ -8060,7 +8526,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                   summary,
                   createdAt: Date.now(),
                 });
-                actionReplies.push(st(userLang, 'confirm.question', { summary }));
+                actionReplies.push([groupSkipped, st(userLang, 'confirm.question', { summary })].filter(Boolean).join(' '));
               } else {
                 const cardIds = targetCards.map((c) => c.id);
                 const newTitle =
@@ -8092,14 +8558,15 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                     });
                   }
 
-                  actionReplies.push(st(userLang, 'group.success', { count: movedCount, title: roomTitle }));
+                  const successMsg = st(userLang, 'group.success', { count: movedCount, title: roomTitle });
+                  actionReplies.push([successMsg, groupSkipped].filter(Boolean).join(' '));
                 }
               }
             }
 
             // M2. merge_cards
             else if (funcName === 'merge_cards') {
-              const resolvedCards: any[] = [];
+              const rawResolvedCards: any[] = [];
               const seenIds = new Set<string>();
 
               if (args?.use_selection === true) {
@@ -8111,7 +8578,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                 for (const c of selRes.cards) {
                   if (!seenIds.has(c.id)) {
                     seenIds.add(c.id);
-                    resolvedCards.push(c);
+                    rawResolvedCards.push(c);
                   }
                 }
               } else {
@@ -8127,13 +8594,20 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                   const res = await resolveCardsForTool({ card_ref: ref }, 'merge_cards');
                   if (res.cards && res.cards[0] && !seenIds.has(res.cards[0].id)) {
                     seenIds.add(res.cards[0].id);
-                    resolvedCards.push(res.cards[0]);
+                    rawResolvedCards.push(res.cards[0]);
                   }
                 }
               }
 
+              const { allowed: resolvedCards, skippedNotice: mergeSkipped } = await partitionLockedStickerCards(
+                supabase,
+                roomId,
+                rawResolvedCards,
+                userLang
+              );
+
               if (resolvedCards.length < 2) {
-                actionReplies.push(st(userLang, 'merge.min_two'));
+                actionReplies.push([mergeSkipped, st(userLang, 'merge.min_two')].filter(Boolean).join(' '));
               } else if (resolvedCards.length > 5) {
                 const summary = st(userLang, 'confirm.merge_cards', { count: resolvedCards.length });
                 pendingConfirmations.set(`${userId}:${roomId}`, {
@@ -8143,7 +8617,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                   summary,
                   createdAt: Date.now(),
                 });
-                actionReplies.push(st(userLang, 'confirm.question', { summary }));
+                actionReplies.push([mergeSkipped, st(userLang, 'confirm.question', { summary })].filter(Boolean).join(' '));
               } else {
                 const cardIds = resolvedCards.map((c) => c.id);
                 const { data: mergeRes, error: mergeErr } = await supabase.rpc('merge_cards_into_one', {
@@ -8188,6 +8662,9 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                   if (assigneeDropped) {
                     msg += st(userLang, 'merge.assignees_cleared');
                   }
+                  if (mergeSkipped) {
+                    msg += ` ${mergeSkipped}`;
+                  }
                   actionReplies.push(msg);
                 }
               }
@@ -8195,9 +8672,15 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
 
             // N. set_card_label
             else if (funcName === 'set_card_label') {
-              const { cards: targetCards, errorReply } = await resolveCardsForTool(args, 'set_card_label');
-              if (!targetCards || targetCards.length === 0) {
-                actionReplies.push(errorReply || st(userLang, 'label.no_cards'));
+              const { cards: rawTargetCards, errorReply } = await resolveCardsForTool(args, 'set_card_label');
+              const { allowed: targetCards, skippedNotice: labelSkippedNotice } = await partitionLockedStickerCards(
+                supabase,
+                roomId,
+                rawTargetCards || [],
+                userLang
+              );
+              if (targetCards.length === 0) {
+                actionReplies.push(labelSkippedNotice || errorReply || st(userLang, 'label.no_cards'));
               } else if (args.all_in_room === true || targetCards.length > 5) {
                 const isRemove = args.remove === true || !args.label_name;
                 const summary = isRemove
@@ -8210,7 +8693,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                   summary,
                   createdAt: Date.now(),
                 });
-                actionReplies.push(st(userLang, 'confirm.question', { summary }));
+                actionReplies.push([labelSkippedNotice, st(userLang, 'confirm.question', { summary })].filter(Boolean).join(' '));
               } else {
                 const isRemove = args.remove === true || !args.label_name;
                 if (isRemove) {
@@ -8232,15 +8715,12 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                       room_id: roomId,
                       card_ids: targetCards.map((c: any) => c.id),
                     });
-                    if (targetCards.length === 1) {
-                      actionReplies.push(
-                        st(userLang, 'label.remove_single', {
+                    const baseMsg = targetCards.length === 1
+                      ? st(userLang, 'label.remove_single', {
                           title: targetCards[0].title || st(userLang, 'action.unnamed_card'),
                         })
-                      );
-                    } else {
-                      actionReplies.push(st(userLang, 'label.remove_multiple', { count: updatedCount }));
-                    }
+                      : st(userLang, 'label.remove_multiple', { count: updatedCount });
+                    actionReplies.push([baseMsg, labelSkippedNotice].filter(Boolean).join(' '));
                   }
                 } else {
                   const reqLabelName = String(args.label_name).trim();
@@ -8282,21 +8762,16 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                         room_id: roomId,
                         card_ids: targetCards.map((c: any) => c.id),
                       });
-                      if (targetCards.length === 1) {
-                        actionReplies.push(
-                          st(userLang, 'label.set_single', {
+                      const baseMsg = targetCards.length === 1
+                        ? st(userLang, 'label.set_single', {
                             label: matchedLabel.name,
                             title: targetCards[0].title || st(userLang, 'action.unnamed_card'),
                           })
-                        );
-                      } else {
-                        actionReplies.push(
-                          st(userLang, 'label.set_multiple', {
+                        : st(userLang, 'label.set_multiple', {
                             label: matchedLabel.name,
                             count: updatedCount,
-                          })
-                        );
-                      }
+                          });
+                      actionReplies.push([baseMsg, labelSkippedNotice].filter(Boolean).join(' '));
                     }
                   }
                 }
@@ -8465,11 +8940,14 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                     }
                   }
 
-                  // Always exclude stickers themselves from select_cards
-                  matchedCards = matchedCards.filter((c) => c.type !== 'sticker');
+                  // Always exclude stickers themselves and cards inside locked stickers from select_cards
+                  const nonStickerMatched = matchedCards.filter((c) => c.type !== 'sticker');
+                  const { allowed: selectableMatched, skippedNotice: selectSkipped } =
+                    await partitionLockedStickerCards(supabase, roomId, nonStickerMatched, userLang);
+                  matchedCards = selectableMatched;
 
                   if (matchedCards.length === 0) {
-                    actionReplies.push(st(userLang, 'select.none_matched'));
+                    actionReplies.push(selectSkipped || st(userLang, 'select.none_matched'));
                   } else {
                     const matchedIds = matchedCards.map((c) => c.id);
                     clientActions.push({
@@ -8485,20 +8963,15 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                     const count = matchedCards.length;
                     const countStr = st(userLang, 'select.cards_count', { count });
 
-                    if (count <= 5) {
-                      actionReplies.push(
-                        st(userLang, 'select.selected_top', { countStr, titles: top5Titles.join(', ') })
-                      );
-                    } else {
-                      const moreCount = count - 5;
-                      actionReplies.push(
-                        st(userLang, 'select.selected_more', {
-                          countStr,
-                          titles: top5Titles.join(', '),
-                          more: moreCount,
-                        })
-                      );
-                    }
+                    const selectReply =
+                      count <= 5
+                        ? st(userLang, 'select.selected_top', { countStr, titles: top5Titles.join(', ') })
+                        : st(userLang, 'select.selected_more', {
+                            countStr,
+                            titles: top5Titles.join(', '),
+                            more: count - 5,
+                          });
+                    actionReplies.push([selectReply, selectSkipped].filter(Boolean).join(' '));
                   }
                 }
               }
@@ -8846,7 +9319,17 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                       'attach_table_link'
                     );
                     if (resolvedRes.cards && resolvedRes.cards.length > 0) {
-                      targetCardId = resolvedRes.cards[0].id;
+                      const { allowed: allowedTableTargets, skippedNotice: tableLockedNotice } = await partitionLockedStickerCards(
+                        supabase,
+                        roomId,
+                        [resolvedRes.cards[0]],
+                        userLang
+                      );
+                      if (allowedTableTargets.length === 0) {
+                        actionReplies.push(tableLockedNotice);
+                        continue;
+                      }
+                      targetCardId = allowedTableTargets[0].id;
                     }
                   }
 
@@ -8962,6 +9445,16 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                 actionReplies.push(st(userLang, 'checklist.specify_card_for_create'));
                 continue;
               }
+              const { allowed: createChkAllowed, skippedNotice: createChkLockedNotice } = await partitionLockedStickerCards(
+                supabase,
+                roomId,
+                [targetCard],
+                userLang
+              );
+              if (createChkAllowed.length === 0) {
+                actionReplies.push(createChkLockedNotice);
+                continue;
+              }
 
               lastTargetCardId = targetCard.id;
               clientActions.push({
@@ -9067,15 +9560,30 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
 
             // Q. update_checklist_items_bulk
             else if (funcName === 'update_checklist_items_bulk') {
-              const { cards: targetCards, errorReply } = await resolveCardsForTool(args, 'update_checklist_items_bulk');
-              if (!targetCards || targetCards.length === 0) {
-                actionReplies.push(errorReply || st(userLang, 'checklist.cards_for_update_not_found'));
+              const rawPatch = args.patch || {};
+              const isPureDoneToggle =
+                rawPatch.done !== undefined &&
+                rawPatch.is_task === undefined &&
+                !rawPatch.status &&
+                rawPatch.assignee_email === undefined &&
+                rawPatch.start_at === undefined &&
+                rawPatch.due_at === undefined;
+
+              const { cards: rawTargetCards, errorReply } = await resolveCardsForTool(args, 'update_checklist_items_bulk');
+              let targetCards = rawTargetCards || [];
+              let bulkChkSkippedNotice = '';
+              if (!isPureDoneToggle) {
+                const part = await partitionLockedStickerCards(supabase, roomId, targetCards, userLang);
+                targetCards = part.allowed;
+                bulkChkSkippedNotice = part.skippedNotice;
+              }
+              if (targetCards.length === 0) {
+                actionReplies.push(bulkChkSkippedNotice || errorReply || st(userLang, 'checklist.cards_for_update_not_found'));
                 continue;
               }
 
               const cardIds = targetCards.map((c) => c.id);
               const patch: any = {};
-              const rawPatch = args.patch || {};
 
               if (rawPatch.done !== undefined) patch.done = Boolean(rawPatch.done);
               if (rawPatch.is_task !== undefined) patch.is_task = Boolean(rawPatch.is_task);
@@ -9168,7 +9676,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                   summary,
                   createdAt: Date.now(),
                 });
-                actionReplies.push(st(userLang, 'confirm.question', { summary }));
+                actionReplies.push([bulkChkSkippedNotice, st(userLang, 'confirm.question', { summary })].filter(Boolean).join(' '));
                 continue;
               }
 
@@ -9195,13 +9703,12 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                 for (const cid of cardIds) {
                   await updateCardEmbedding(cid, { userId, roomId });
                 }
-                actionReplies.push(
-                  st(userLang, 'checklist.bulk_update_success', {
-                    count: cardIds.length,
-                    itemsCount: updatedCount,
-                    cardsCount: cardIds.length,
-                  })
-                );
+                const successMsg = st(userLang, 'checklist.bulk_update_success', {
+                  count: cardIds.length,
+                  itemsCount: updatedCount,
+                  cardsCount: cardIds.length,
+                });
+                actionReplies.push([successMsg, bulkChkSkippedNotice].filter(Boolean).join(' '));
               }
             }
 
@@ -9213,6 +9720,16 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                 continue;
               }
               const targetCard = targetCards[0];
+              const { allowed: renameChkAllowed, skippedNotice: renameChkLockedNotice } = await partitionLockedStickerCards(
+                supabase,
+                roomId,
+                [targetCard],
+                userLang
+              );
+              if (renameChkAllowed.length === 0) {
+                actionReplies.push(renameChkLockedNotice);
+                continue;
+              }
               const listTitle = String(args.list_title || '').trim().toLowerCase();
               const newTitle = String(args.new_title || '').trim();
 
@@ -9296,6 +9813,16 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                 continue;
               }
               const targetCard = targetCards[0];
+              const { allowed: delChkAllowed, skippedNotice: delChkLockedNotice } = await partitionLockedStickerCards(
+                supabase,
+                roomId,
+                [targetCard],
+                userLang
+              );
+              if (delChkAllowed.length === 0) {
+                actionReplies.push(delChkLockedNotice);
+                continue;
+              }
               const listTitle = String(args.list_title || '').trim().toLowerCase();
 
               const groups = Array.isArray(targetCard.checklist) ? targetCard.checklist : [];
@@ -9662,8 +10189,88 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
     return `${safeBase || 'file'}${ext || '.bin'}`;
   };
 
+  type AttachmentAiResult = {
+    title: string | null;
+    description: string | null;
+  };
+
+  const SMART_TITLE_PROMPT_SUFFIX =
+    ' На первой строке напиши ровно: TITLE: <короткое осмысленное название карточки из 2–5 слов на том же языке, что и описание, без кавычек, без расширения файла и без точки в конце>. Со следующей строки напиши само описание.';
+
+  // Rename a file-created card if its title is auto/technical, unchanged since start, and not in a locked sticker.
+  const maybeRenameCardFromAttachment = async (
+    adminSb: ReturnType<typeof getSupabaseAdmin>,
+    cardId: string | null | undefined,
+    initialTitle: string | null | undefined,
+    proposedTitle: string | null | undefined
+  ): Promise<boolean> => {
+    if (!cardId || !initialTitle || !proposedTitle) return false;
+    const cleanedTitle = cleanSmartCardTitle(proposedTitle);
+    if (!cleanedTitle) return false;
+    if (cleanedTitle === initialTitle.trim()) return false;
+    if (!isAutoOrTechnicalCardTitle(initialTitle)) return false;
+
+    try {
+      const { data: freshCard, error: freshErr } = await adminSb
+        .from('cards')
+        .select('id, title, sticker_id, deleted_at')
+        .eq('id', cardId)
+        .maybeSingle();
+
+      if (freshErr || !freshCard || freshCard.deleted_at) return false;
+      if (freshCard.title !== initialTitle) return false;
+      if (!isAutoOrTechnicalCardTitle(freshCard.title)) return false;
+
+      if (freshCard.sticker_id) {
+        const { data: stickerRow, error: stickerErr } = await adminSb
+          .from('cards')
+          .select('sticker_locked, deleted_at')
+          .eq('id', freshCard.sticker_id)
+          .maybeSingle();
+        if (stickerErr) {
+          console.warn(`maybeRenameCardFromAttachment sticker check error for ${cardId}:`, stickerErr.message);
+          return false;
+        }
+        if (stickerRow && !stickerRow.deleted_at && stickerRow.sticker_locked === true) {
+          return false;
+        }
+      }
+
+      const candidates = [
+        cleanedTitle,
+        `${cleanedTitle} 2`,
+        `${cleanedTitle} 3`,
+        `${cleanedTitle} 4`,
+        `${cleanedTitle} 5`,
+      ];
+
+      for (const candidate of candidates) {
+        const { data: updatedRows, error: renameErr } = await adminSb
+          .from('cards')
+          .update({ title: candidate, updated_at: new Date().toISOString() })
+          .eq('id', cardId)
+          .eq('title', initialTitle)
+          .is('deleted_at', null)
+          .select('id');
+
+        if (!renameErr) {
+          return Array.isArray(updatedRows) && updatedRows.length > 0;
+        }
+        if (renameErr.code === '23505') {
+          continue;
+        }
+        console.warn(`maybeRenameCardFromAttachment update error for ${cardId}:`, renameErr.message);
+        return false;
+      }
+      return false;
+    } catch (renameEx: any) {
+      console.warn(`maybeRenameCardFromAttachment unexpected error for ${cardId}:`, renameEx?.message || renameEx);
+      return false;
+    }
+  };
+
   // Helper: core verbatim audio transcription engine using Gemini multimodal models
-  const transcribeAudioVerbatim = async (
+  const transcribeAudioVerbatimWithTitle = async (
     base64: string,
     contentType: string,
     options?: {
@@ -9672,8 +10279,10 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
       cardTitles?: string[];
       durationSec?: number;
       actionType?: 'describe_attachment' | 'transcribe_voice_message';
+      includeTitle?: boolean;
+      userComment?: string | null;
     }
-  ): Promise<string | null> => {
+  ): Promise<AttachmentAiResult | null> => {
     if (!base64 || !contentType) return null;
     const cleanBase64 = base64.includes(',') ? base64.split(',')[1] : base64;
     const cleanMime = contentType.split(';')[0].trim().toLowerCase();
@@ -9683,8 +10292,14 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
     else if (normalizedMime === 'audio/m4a' || normalizedMime === 'audio/x-m4a' || normalizedMime === 'audio/mp4a') normalizedMime = 'audio/mp4';
     else if (normalizedMime === 'audio/x-wav') normalizedMime = 'audio/wav';
 
-    let prompt =
-      'Дословно запиши речь из аудио на языке оригинала. Не пересказывай, не сокращай, не исправляй формулировки, не добавляй ничего от себя. Сохрани все слова, числа, названия. Расставь знаки препинания. Если речи нет — верни пустую строку.';
+    const includeTitle = Boolean(options?.includeTitle);
+    const titleUserComment = includeTitle ? sanitizeUserComment(options?.userComment) : null;
+    const titleCommentHint = titleUserComment
+      ? ` При выборе короткого названия (TITLE) учти пояснение пользователя: «${titleUserComment}» (но саму речь расшифровывай строго дословно).`
+      : '';
+    let prompt = includeTitle
+      ? `Дословно запиши речь из аудио на языке оригинала. Не пересказывай, не сокращай, не исправляй формулировки, не добавляй ничего от себя. Сохрани все слова, числа, названия. Расставь знаки препинания. Если речи нет — верни пустую строку.\nЕсли в аудио есть речь: на первой строке напиши ровно: TITLE: <короткое осмысленное название карточки из 2–5 слов на языке речи, без кавычек, без расширения файла и без точки в конце>, а со следующей строки начни дословную запись речи.${titleCommentHint}`
+      : 'Дословно запиши речь из аудио на языке оригинала. Не пересказывай, не сокращай, не исправляй формулировки, не добавляй ничего от себя. Сохрани все слова, числа, названия. Расставь знаки препинания. Если речи нет — верни пустую строку.';
 
     if (options?.cardTitles && options.cardTitles.length > 0) {
       const titlesList = options.cardTitles
@@ -9720,7 +10335,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
     };
 
     const modelsToTry = ['gemini-3.5-flash-lite', 'gemini-3.8-flash'];
-    const callGeminiOnce = async (): Promise<string | null> => {
+    const callGeminiOnce = async (): Promise<AttachmentAiResult | null> => {
       for (const model of modelsToTry) {
         try {
           const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
@@ -9743,7 +10358,10 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                 usageMetadata: geminiData?.usageMetadata,
               });
             }
-            return descText;
+            if (includeTitle) {
+              return parseTitleAndDescriptionResponse(descText);
+            }
+            return { title: null, description: descText };
           }
         } catch (descErr: any) {
           console.warn(`Error in transcribeAudio with model ${model}:`, descErr?.message || descErr);
@@ -9760,13 +10378,11 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
     const duration = options?.durationSec;
     if (typeof duration === 'number' && duration > 4) {
       const minChars = Math.floor(duration * 3);
-      const currentLength = (result || '').length;
+      const currentLength = (result?.description || '').length;
       if (currentLength < minChars) {
         const retryResult = await callGeminiOnce();
-        if (retryResult) {
-          if (retryResult.length >= currentLength) {
-            result = retryResult;
-          }
+        if (retryResult && (retryResult.description || '').length >= currentLength) {
+          result = retryResult;
         }
       }
     }
@@ -9785,33 +10401,114 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
       durationSec?: number;
     }
   ): Promise<string | null> => {
-    return transcribeAudioVerbatim(base64, contentType, {
+    const res = await transcribeAudioVerbatimWithTitle(base64, contentType, {
       ...options,
       actionType: 'transcribe_voice_message',
+      includeTitle: false,
     });
+    return res?.description ?? null;
   };
 
   // Helper: verbatim transcription for audio files attached to cards (Task 3: no room card titles hint)
-  const transcribeCardAudio = async (
+  const transcribeCardAudioWithTitle = async (
     base64: string,
     contentType: string,
     options?: {
       userId?: string | null;
       roomId?: string | null;
       durationSec?: number;
+      includeTitle?: boolean;
+      userComment?: string | null;
     }
-  ): Promise<string | null> => {
-    return transcribeAudioVerbatim(base64, contentType, {
+  ): Promise<AttachmentAiResult | null> => {
+    return transcribeAudioVerbatimWithTitle(base64, contentType, {
       userId: options?.userId,
       roomId: options?.roomId,
       durationSec: options?.durationSec,
       cardTitles: undefined, // no card titles hint for card audio attachments
       actionType: 'describe_attachment',
+      includeTitle: Boolean(options?.includeTitle),
+      userComment: options?.userComment,
     });
   };
 
+  const formatAttachmentSize = (sizeBytes: number, lang: ServerLang): string => {
+    const safeBytes = Math.max(0, Math.round(sizeBytes));
+    const formatNum = (val: number, decimals: number) => {
+      const formatted = val.toFixed(decimals);
+      return lang === 'ru' ? formatted.replace('.', ',') : formatted;
+    };
+    if (safeBytes < 1024) {
+      return `${safeBytes} ${st(lang, 'size.b')}`;
+    }
+    if (safeBytes < 1024 * 1024) {
+      const kb = safeBytes / 1024;
+      return `${formatNum(kb, kb >= 10 ? 0 : 1)} ${st(lang, 'size.kb')}`;
+    }
+    if (safeBytes < 1024 * 1024 * 1024) {
+      const mb = safeBytes / (1024 * 1024);
+      return `${formatNum(mb, 1)} ${st(lang, 'size.mb')}`;
+    }
+    const gb = safeBytes / (1024 * 1024 * 1024);
+    return `${formatNum(gb, 1)} ${st(lang, 'size.gb')}`;
+  };
+
+  const buildUnsupportedFileDescription = (
+    fileName: string,
+    mimeType: string,
+    sizeBytes: number,
+    lang: ServerLang,
+    userComment?: string | null
+  ): string => {
+    let ext = '';
+    const dotIdx = fileName.lastIndexOf('.');
+    if (dotIdx !== -1 && dotIdx < fileName.length - 1) {
+      const rawExt = fileName.slice(dotIdx + 1).trim();
+      if (/^[a-zA-Z0-9]{1,10}$/.test(rawExt)) {
+        ext = rawExt.toUpperCase();
+      }
+    }
+    if (!ext) {
+      if (mimeType === 'model/gltf-binary') ext = 'GLB';
+      else if (mimeType === 'model/gltf+json') ext = 'GLTF';
+      else if (mimeType === 'application/zip' || mimeType === 'application/x-zip-compressed') ext = 'ZIP';
+      else if (mimeType === 'application/x-rar-compressed' || mimeType === 'application/vnd.rar') ext = 'RAR';
+      else if (mimeType === 'application/x-7z-compressed') ext = '7Z';
+      else if (mimeType === 'application/x-tar') ext = 'TAR';
+      else if (mimeType === 'application/gzip' || mimeType === 'application/x-gzip') ext = 'GZ';
+      else if (mimeType === 'application/x-apple-diskimage') ext = 'DMG';
+      else if (mimeType === 'application/x-iso9660-image') ext = 'ISO';
+      else if (mimeType === 'application/x-msdownload' || mimeType === 'application/vnd.microsoft.portable-executable') ext = 'EXE';
+    }
+
+    const lowerExt = ext.toLowerCase();
+    let kind: string;
+    if (['glb', 'gltf', 'obj', 'fbx', 'stl', 'usdz', 'dae', '3ds', 'ply', 'blend'].includes(lowerExt)) {
+      kind = st(lang, 'attachment.kind_3d', { ext });
+    } else if (['zip', 'rar', '7z', 'tar', 'gz', 'tgz', 'bz2', 'xz', 'zst'].includes(lowerExt)) {
+      kind = st(lang, 'attachment.kind_archive', { ext });
+    } else if (['dmg', 'iso', 'img'].includes(lowerExt)) {
+      kind = st(lang, 'attachment.kind_disk_image', { ext });
+    } else if (['exe', 'msi', 'pkg', 'apk', 'ipa', 'deb', 'rpm', 'appimage'].includes(lowerExt)) {
+      kind = st(lang, 'attachment.kind_app', { ext });
+    } else if (ext) {
+      kind = st(lang, 'attachment.kind_file_ext', { ext });
+    } else {
+      kind = st(lang, 'attachment.kind_file');
+    }
+
+    const sizeStr = formatAttachmentSize(sizeBytes, lang);
+    const baseDesc = st(lang, 'attachment.desc_with_size', { kind, size: sizeStr });
+    const cleanComment = sanitizeUserComment(userComment);
+    if (!cleanComment) {
+      return truncateDescriptionAt300(baseDesc) || baseDesc;
+    }
+    const combined = `${baseDesc.replace(/\.+$/, '')}. ${cleanComment}`;
+    return truncateDescriptionAt300(combined) || combined;
+  };
+
   // Helper: describe attachment content using Gemini multimodal model (images, PDF, spreadsheets)
-  const describeAttachment = async (
+  const describeAttachmentWithTitle = async (
     base64: string,
     contentType: string,
     logContext?: {
@@ -9820,13 +10517,22 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
       attachmentId?: string | null;
       fileName?: string | null;
       fileSize?: number | null;
+      includeTitle?: boolean;
+      userComment?: string | null;
     }
-  ): Promise<string | null> => {
-    if (!base64 || !contentType) return null;
+  ): Promise<AttachmentAiResult | null> => {
+    if (!base64) return null;
+    const includeTitle = Boolean(logContext?.includeTitle);
+    const cleanUserComment = sanitizeUserComment(logContext?.userComment);
     const attLang: ServerLang = logContext?.userId ? await getUserLang(logContext.userId) : 'en';
     const langDirective = attLang === 'ru' ? 'Пиши по-русски.' : 'Write in English.';
+    const conciseDescDirective =
+      'Описание не длиннее 300 символов, одна–две фразы: главная суть файла, без вступлений, без перечисления очевидного, без воды; для больших документов — только главная мысль и назначение.';
+    const userCommentDirective = cleanUserComment
+      ? ` Пользователь пояснил: «${cleanUserComment}». Опиши файл в контексте этого пояснения${includeTitle ? ' (и учти пояснение при выборе названия)' : ''}.`
+      : '';
     const cleanBase64 = base64.includes(',') ? base64.split(',')[1] : base64;
-    const cleanMime = contentType.split(';')[0].trim().toLowerCase();
+    const cleanMime = (contentType || 'application/octet-stream').split(';')[0].trim().toLowerCase();
 
     const fileName = logContext?.fileName || '';
     const isSpreadsheet =
@@ -9842,7 +10548,9 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
       const sizeBytes = logContext?.fileSize || fileBuffer.length;
 
       if (sizeBytes > 10 * 1024 * 1024) {
-        const descText = st(attLang, 'table.too_large');
+        const rawTooLarge = st(attLang, 'table.too_large');
+        const descText =
+          truncateDescriptionAt300(cleanUserComment ? `${rawTooLarge} ${cleanUserComment}` : rawTooLarge) || rawTooLarge;
         if (logContext?.attachmentId) {
           const supabase = getSupabaseAdmin();
           await supabase
@@ -9854,7 +10562,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
             })
             .eq('id', logContext.attachmentId);
         }
-        return descText;
+        return { title: null, description: descText };
       }
 
       let title = st(attLang, 'table.default_file_title');
@@ -9865,7 +10573,14 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
 
       try {
         const snapshot = parseBufferToTableSnapshot(fileBuffer, title, 'file');
-        const descText = await generateTableSummaryWithGemini(title, snapshot, geminiPost, attLang);
+        const rawSummary = await generateTableSummaryWithGemini(title, snapshot, geminiPost, attLang, {
+          withTitle: includeTitle,
+          userComment: cleanUserComment,
+        });
+        const parsed = includeTitle
+          ? parseTitleAndDescriptionResponse(rawSummary)
+          : { title: null, description: rawSummary };
+        const descText = truncateDescriptionAt300(parsed.description || rawSummary) || rawSummary;
 
         if (logContext?.attachmentId) {
           const supabase = getSupabaseAdmin();
@@ -9878,10 +10593,13 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
             })
             .eq('id', logContext.attachmentId);
         }
-        return descText;
+        return { title: parsed.title, description: descText };
       } catch (err) {
         console.warn('Spreadsheet Processing failed:', err);
-        const descText = st(attLang, 'table.file_desc', { title });
+        const fallbackBase = st(attLang, 'table.file_desc', { title });
+        const descText =
+          truncateDescriptionAt300(cleanUserComment ? `${fallbackBase}. ${cleanUserComment}` : fallbackBase) ||
+          fallbackBase;
         if (logContext?.attachmentId) {
           const supabase = getSupabaseAdmin();
           await supabase
@@ -9893,7 +10611,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
             })
             .eq('id', logContext.attachmentId);
         }
-        return descText;
+        return { title: null, description: descText };
       }
     }
 
@@ -9903,20 +10621,23 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
     else if (normalizedMime === 'audio/m4a' || normalizedMime === 'audio/x-m4a' || normalizedMime === 'audio/mp4a') normalizedMime = 'audio/mp4';
     else if (normalizedMime === 'audio/x-wav') normalizedMime = 'audio/wav';
 
-    // If audio attachment, route directly to verbatim audio transcription without card titles (Task 3)
+    // If audio attachment, route directly to verbatim audio transcription (never truncated)
     if (normalizedMime.startsWith('audio/')) {
-      return transcribeCardAudio(cleanBase64, normalizedMime, {
+      return transcribeCardAudioWithTitle(cleanBase64, normalizedMime, {
         userId: logContext?.userId,
         roomId: logContext?.roomId,
+        includeTitle,
+        userComment: cleanUserComment,
       });
     }
 
+    const titleDirective = includeTitle ? SMART_TITLE_PROMPT_SUFFIX : '';
     let prompt: string | null = null;
     if (normalizedMime.startsWith('image/')) {
       prompt =
-        `Кратко, в 1-3 предложениях, опиши, что изображено на этой картинке или скетче — для использования как текстовый контекст в базе знаний команды. Если это диаграмма, схема или текст на изображении — перескажи суть содержания, а не оформление. ${langDirective}`;
+        `Опиши суть того, что изображено на этой картинке или скетче, для базы знаний команды. Если это диаграмма, схема или текст на изображении — передай главную суть содержания, а не оформление. ${conciseDescDirective}${userCommentDirective} ${langDirective}${titleDirective}`;
     } else if (normalizedMime === 'application/pdf') {
-      prompt = `Кратко перескажи суть содержимого этого документа для базы знаний команды. ${langDirective}`;
+      prompt = `Перескажи главную суть и назначение этого PDF-документа для базы знаний команды. ${conciseDescDirective}${userCommentDirective} ${langDirective}${titleDirective}`;
     } else if (
       normalizedMime === 'text/plain' ||
       normalizedMime === 'text/markdown' ||
@@ -9931,11 +10652,11 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
         console.warn('Failed to extract text from document:', err);
       }
 
-      const fallbackDesc = decodedText ? decodedText.slice(0, 300) : null;
+      const fallbackDesc = decodedText ? truncateDescriptionAt300(decodedText) : null;
       const textSample = decodedText ? decodedText.slice(0, 30000) : '';
 
       if (textSample) {
-        const promptText = `Кратко опиши, о чём этот документ: 1–3 предложения. Назови главное. Не пересказывай целиком и не цитируй длинные куски. ${langDirective}\n\n${textSample}`;
+        const promptText = `Опиши, о чём этот документ для базы знаний команды. Не пересказывай целиком и не цитируй длинные куски. ${conciseDescDirective}${userCommentDirective} ${langDirective}${titleDirective}\n\n${textSample}`;
         const payload = {
           contents: [
             {
@@ -9972,7 +10693,13 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                   usageMetadata: geminiData?.usageMetadata,
                 });
               }
-              return aiDesc;
+              const parsed = includeTitle
+                ? parseTitleAndDescriptionResponse(aiDesc)
+                : { title: null, description: aiDesc };
+              return {
+                title: parsed.title,
+                description: truncateDescriptionAt300(parsed.description),
+              };
             }
           } catch (descErr: any) {
             console.warn(`Error in describeAttachment for text doc with model ${model}:`, descErr?.message || descErr);
@@ -9980,11 +10707,21 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
         }
       }
 
-      // Gemini unavailable or failed: return fallback first 300 chars
-      return fallbackDesc;
-    } else {
-      // For any other file types - return null, do not call Gemini
+      // Gemini unavailable or failed: return clean fallback <= 300 chars
+      if (fallbackDesc || cleanUserComment) {
+        const mergedFallback = cleanUserComment
+          ? (fallbackDesc ? `${cleanUserComment}. ${fallbackDesc}` : cleanUserComment)
+          : fallbackDesc;
+        return { title: null, description: truncateDescriptionAt300(mergedFallback) };
+      }
       return null;
+    } else {
+      // Unsupported / binary files (glb, gltf, zip, rar, 7z, exe, dmg, iso, etc.) - do NOT call Gemini
+      const sizeBytes = logContext?.fileSize || Buffer.from(cleanBase64, 'base64').length;
+      return {
+        title: null,
+        description: buildUnsupportedFileDescription(fileName, normalizedMime, sizeBytes, attLang, cleanUserComment),
+      };
     }
 
     const payload = {
@@ -10029,7 +10766,13 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
               usageMetadata: geminiData?.usageMetadata,
             });
           }
-          return descText;
+          const parsed = includeTitle
+            ? parseTitleAndDescriptionResponse(descText)
+            : { title: null, description: descText };
+          return {
+            title: parsed.title,
+            description: truncateDescriptionAt300(parsed.description),
+          };
         }
       } catch (descErr: any) {
         console.warn(`Error in describeAttachment with model ${model}:`, descErr?.message || descErr);
@@ -10037,6 +10780,25 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
     }
 
     return null;
+  };
+
+  const describeAttachment = async (
+    base64: string,
+    contentType: string,
+    logContext?: {
+      userId?: string | null;
+      roomId?: string | null;
+      attachmentId?: string | null;
+      fileName?: string | null;
+      fileSize?: number | null;
+      userComment?: string | null;
+    }
+  ): Promise<string | null> => {
+    const res = await describeAttachmentWithTitle(base64, contentType, {
+      ...logContext,
+      includeTitle: false,
+    });
+    return res?.description ?? null;
   };
 
   // Helper to summarize merged cards using Gemini AI and update card body
@@ -10250,17 +11012,24 @@ ${bodyFormatted}
     title: string,
     snapshot: TableSnapshot,
     geminiPostFn: Function,
-    lang: ServerLang = 'en'
+    lang: ServerLang = 'en',
+    options?: { withTitle?: boolean; userComment?: string | null }
   ): Promise<string> => {
     const sheet = snapshot.sheets?.[0];
     const sheetsSummary = (snapshot.sheets || [])
       .map((s) => `Лист "${s.name}": ${s.total_rows} строк, ${s.total_cols} столбцов, столбцы: ${s.columns.join(', ')}`)
       .join('; ');
     const langDirective = lang === 'ru' ? 'Пиши по-русски.' : 'Write in English.';
-    const prompt = `Создай короткое описание (1-2 предложения) для прикреплённой Google Таблицы:
+    const withTitle = Boolean(options?.withTitle);
+    const titleDirective = withTitle ? SMART_TITLE_PROMPT_SUFFIX : '';
+    const cleanComment = sanitizeUserComment(options?.userComment);
+    const userCommentDirective = cleanComment
+      ? ` Пользователь пояснил: «${cleanComment}». Опиши таблицу в контексте этого пояснения${withTitle ? ' (и учти пояснение при выборе названия)' : ''}.`
+      : '';
+    const prompt = `Создай описание для прикреплённой Таблицы:
 Название: "${title}"
 Структура: ${sheetsSummary}
-Напиши кратко, о чём таблица, какие основные столбцы и сколько строк. НЕ пересказывай конкретные данные из строк. ${langDirective}`;
+Напиши суть таблицы (о чём она, основные столбцы и размер), НЕ пересказывая конкретные данные из строк. Описание не длиннее 300 символов, одна–две фразы: главная суть файла, без вступлений, без перечисления очевидного, без воды.${userCommentDirective} ${langDirective}${titleDirective}`;
 
     try {
       const res = await geminiPostFn(
@@ -10271,7 +11040,10 @@ ${bodyFormatted}
         'generate_table_summary'
       );
       const text = res?.candidates?.[0]?.content?.parts?.[0]?.text;
-      if (text && typeof text === 'string') return text.trim();
+      if (text && typeof text === 'string') {
+        const trimmed = text.trim();
+        return withTitle ? trimmed : (truncateDescriptionAt300(trimmed) || trimmed);
+      }
     } catch (err) {
       console.warn('Gemini Table Summary failed:', err);
     }
@@ -10279,7 +11051,8 @@ ${bodyFormatted}
     const dims = sheet
       ? st(lang, 'table.summary_dims', { rows: sheet.total_rows, cols: sheet.total_cols })
       : '';
-    return st(lang, 'table.summary_fallback', { title, dims });
+    const fallback = st(lang, 'table.summary_fallback', { title, dims });
+    return withTitle ? fallback : (truncateDescriptionAt300(fallback) || fallback);
   };
 
   // API Endpoint: POST /api/tables/google
@@ -10392,6 +11165,20 @@ ${bodyFormatted}
 
         attachment_id = attRow?.id || null;
       } else if (room_id) {
+        if (sticker_id) {
+          const { data: targetStk } = await supabase
+            .from('cards')
+            .select('id, title, sticker_locked')
+            .eq('id', sticker_id)
+            .eq('room_id', room_id)
+            .eq('type', 'sticker')
+            .is('deleted_at', null)
+            .maybeSingle();
+          if (targetStk?.sticker_locked) {
+            const stTitle = (targetStk.title || st(reqLang, 'format.sticker')).trim();
+            return res.status(400).json({ error: st(reqLang, 'sticker.locked_target', { title: stTitle }) });
+          }
+        }
         const { data: rpcRes, error: rpcErr } = await supabase.rpc('create_media_cards', {
           target_room_id: room_id,
           requesting_user_id: user.id,
@@ -10662,8 +11449,11 @@ ${bodyFormatted}
         recropCover,
         targetAttachmentId,
         uploadOnly,
+        forceInside,
+        userComment: reqUserComment,
       } = req.body || {};
 
+      const cleanUserComment = !forChat && !forVoice && !recropCover ? sanitizeUserComment(reqUserComment) : null;
       const isChatMode = Boolean(forChat || forVoice);
       if (typeof fileBase64 !== 'string' || !fileBase64 || (!isChatMode && !cardId && !uploadOnly)) {
         return res.status(400).json({
@@ -10757,6 +11547,8 @@ ${bodyFormatted}
         else if (lowerName.endsWith('.png')) mimeType = 'image/png';
         else if (lowerName.endsWith('.jpg') || lowerName.endsWith('.jpeg')) mimeType = 'image/jpeg';
         else if (lowerName.endsWith('.webp')) mimeType = 'image/webp';
+        else if (lowerName.endsWith('.glb')) mimeType = 'model/gltf-binary';
+        else if (lowerName.endsWith('.gltf')) mimeType = 'model/gltf+json';
       }
 
       // Mode: forChat / forVoice
@@ -10939,7 +11731,8 @@ ${bodyFormatted}
         movedOld = Boolean(replaceRes?.moved_old);
         resultingCardId = cardId;
       } else {
-        const initialDescription: string | null = req.body?.description || null;
+        const rawInitialDescription: string | null = req.body?.description || null;
+        const initialDescription = cleanUserComment ? null : truncateDescriptionAt300(rawInitialDescription);
 
         const { data: attachRes, error: attachErr } = await supabase.rpc('attach_media_to_card', {
           target_card_id: cardId,
@@ -10948,6 +11741,7 @@ ${bodyFormatted}
           p_storage_path: storagePath,
           p_content_type: mimeType,
           p_description: initialDescription,
+          p_force_inside: Boolean(forceInside),
         });
 
         if (attachErr) {
@@ -10963,7 +11757,8 @@ ${bodyFormatted}
       // Set is_processing status immediately
       if (attId) {
         try {
-          const initialDescription: string | null = req.body?.description || null;
+          const rawInitialDescription: string | null = req.body?.description || null;
+          const initialDescription = cleanUserComment ? null : truncateDescriptionAt300(rawInitialDescription);
           await supabase
             .from('attachments')
             .update({
@@ -10996,21 +11791,23 @@ ${bodyFormatted}
         createdAt: new Date().toISOString(),
       });
 
-      // Async description generation using describeAttachment (fire-and-forget, does not block response)
+      // Async description generation using describeAttachmentWithTitle (fire-and-forget, does not block response)
       if (attId) {
         (async () => {
           const adminSb = getSupabaseAdmin();
           let cardRoomId: string | null = resultingRoomId;
-          if (!cardRoomId) {
-            try {
-              const { data: cRow } = await adminSb
-                .from('cards')
-                .select('room_id')
-                .eq('id', resultingCardId)
-                .maybeSingle();
-              cardRoomId = cRow?.room_id || null;
-            } catch {}
-          }
+          let initialCardTitle: string | null = null;
+          try {
+            const { data: cRow } = await adminSb
+              .from('cards')
+              .select('room_id, title')
+              .eq('id', resultingCardId)
+              .maybeSingle();
+            if (!cardRoomId) cardRoomId = cRow?.room_id || null;
+            initialCardTitle = cRow?.title ?? null;
+          } catch {}
+
+          const canAttemptSmartRename = isAutoOrTechnicalCardTitle(initialCardTitle);
 
           try {
             let timeoutHandle: NodeJS.Timeout | null = null;
@@ -11023,22 +11820,27 @@ ${bodyFormatted}
 
             const isAudio = mimeType.startsWith('audio/');
             const descPromise = isAudio
-              ? transcribeCardAudio(cleanBase64, mimeType, {
+              ? transcribeCardAudioWithTitle(cleanBase64, mimeType, {
                   userId,
                   roomId: cardRoomId,
                   durationSec: parsedDurationSec,
+                  includeTitle: canAttemptSmartRename,
+                  userComment: canAttemptSmartRename ? cleanUserComment : null,
                 })
-              : describeAttachment(cleanBase64, mimeType, {
+              : describeAttachmentWithTitle(cleanBase64, mimeType, {
                   userId,
                   roomId: cardRoomId,
                   attachmentId: attId,
                   fileName: fileName || safeName,
                   fileSize: buffer.length,
+                  includeTitle: canAttemptSmartRename,
+                  userComment: cleanUserComment,
                 });
 
-            const descText = await Promise.race([descPromise, timeoutPromise]).finally(() => {
+            const aiResult = await Promise.race([descPromise, timeoutPromise]).finally(() => {
               if (timeoutHandle) clearTimeout(timeoutHandle);
             });
+            const descText = aiResult?.description ?? null;
 
             if (descText) {
               const { error: updateErr } = await adminSb
@@ -11048,6 +11850,10 @@ ${bodyFormatted}
 
               if (updateErr) {
                 console.error('Failed to update attachment description:', updateErr);
+              }
+
+              if (canAttemptSmartRename && aiResult?.title) {
+                await maybeRenameCardFromAttachment(adminSb, resultingCardId, initialCardTitle, aiResult.title);
               }
 
               await updateCardEmbedding(resultingCardId, {
@@ -11117,7 +11923,9 @@ ${bodyFormatted}
         fileBase64,
         contentType: reqContentType,
         roomId: reqRoomId,
+        userComment: reqUserComment,
       } = req.body || {};
+      const cleanUserComment = sanitizeUserComment(reqUserComment);
 
       if (!attachmentId || typeof attachmentId !== 'string') {
         return res.status(400).json({ error: st(reqLang, 'error.attachment_id_required') });
@@ -11166,10 +11974,18 @@ ${bodyFormatted}
         const adminSb = getSupabaseAdmin();
         try {
           let cardRoomId = reqRoomId || null;
-          if (!cardRoomId && cardId) {
-            const { data: cRow } = await adminSb.from('cards').select('room_id').eq('id', cardId).maybeSingle();
-            cardRoomId = cRow?.room_id || null;
+          let initialCardTitle: string | null = null;
+          if (cardId) {
+            const { data: cRow } = await adminSb
+              .from('cards')
+              .select('room_id, title')
+              .eq('id', cardId)
+              .maybeSingle();
+            if (!cardRoomId) cardRoomId = cRow?.room_id || null;
+            initialCardTitle = cRow?.title ?? null;
           }
+
+          const canAttemptSmartRename = isAutoOrTechnicalCardTitle(initialCardTitle);
 
           let cleanBase64 = typeof fileBase64 === 'string' && fileBase64
             ? (fileBase64.includes(',') ? fileBase64.split(',')[1] : fileBase64)
@@ -11208,11 +12024,13 @@ ${bodyFormatted}
 
           const isAudio = mimeType.startsWith('audio/');
           const descPromise = isAudio
-            ? transcribeCardAudio(cleanBase64, mimeType, {
+            ? transcribeCardAudioWithTitle(cleanBase64, mimeType, {
                 userId,
                 roomId: cardRoomId,
+                includeTitle: canAttemptSmartRename,
+                userComment: canAttemptSmartRename ? cleanUserComment : null,
               })
-            : describeAttachment(cleanBase64, mimeType, {
+            : describeAttachmentWithTitle(cleanBase64, mimeType, {
                 userId,
                 roomId: cardRoomId,
                 attachmentId,
@@ -11220,17 +12038,24 @@ ${bodyFormatted}
                   ? attRow.storage_path.split('/').pop()?.replace(/^\d+_/, '') || attRow.storage_path.split('/').pop()
                   : '',
                 fileSize: cleanBase64 ? Buffer.from(cleanBase64, 'base64').length : null,
+                includeTitle: canAttemptSmartRename,
+                userComment: cleanUserComment,
               });
 
-          const descText = await Promise.race([descPromise, timeoutPromise]).finally(() => {
+          const aiResult = await Promise.race([descPromise, timeoutPromise]).finally(() => {
             if (timeoutHandle) clearTimeout(timeoutHandle);
           });
+          const descText = aiResult?.description ?? null;
 
           if (descText) {
             await adminSb
               .from('attachments')
               .update({ description: descText })
               .eq('id', attachmentId);
+
+            if (canAttemptSmartRename && aiResult?.title) {
+              await maybeRenameCardFromAttachment(adminSb, cardId, initialCardTitle, aiResult.title);
+            }
 
             await updateCardEmbedding(cardId, {
               userId,

@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next';
 import {
   GripVertical,
   Check,
-  CheckCircle2,
+  Flag,
   MoreHorizontal,
   ChevronRight,
   ChevronLeft,
@@ -32,6 +32,7 @@ export interface ChecklistItemRowProps {
   isTask: boolean;
   canEdit: boolean;
   canEditContent: boolean;
+  canToggleItems?: boolean;
   isEditable: boolean;
   variant?: 'normal' | 'shared';
   cardWidth: number;
@@ -90,6 +91,7 @@ const ChecklistItemRowComponent: React.FC<ChecklistItemRowProps> = ({
   isTask,
   canEdit,
   canEditContent,
+  canToggleItems,
   isEditable,
   variant,
   cardWidth,
@@ -132,6 +134,7 @@ const ChecklistItemRowComponent: React.FC<ChecklistItemRowProps> = ({
   onItemDatesSave,
 }) => {
   const { t } = useTranslation();
+  const canToggle = canToggleItems ?? canEditContent;
   const localMenuBtnRef = useRef<HTMLButtonElement | null>(null);
   const localAssigneeBtnRef = useRef<HTMLButtonElement | null>(null);
   const localTextareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -216,14 +219,14 @@ const ChecklistItemRowComponent: React.FC<ChecklistItemRowProps> = ({
         <button
           type="button"
           data-drag-ignore="true"
-          disabled={!canEditContent}
+          disabled={!canToggle}
           onClick={() => {
-            if (canEditContent) {
+            if (canToggle) {
               onToggleChecklistItem(groupId, item.id);
             }
           }}
           className={`w-3.5 h-3.5 rounded border flex items-center justify-center transition-colors shrink-0 ${
-            !canEditContent ? 'cursor-default' : 'cursor-pointer hover:border-neutral-400'
+            !canToggle ? 'cursor-default' : 'cursor-pointer hover:border-neutral-400'
           } ${
             item.done
               ? 'bg-emerald-600 border-emerald-600 text-white'
@@ -322,11 +325,11 @@ const ChecklistItemRowComponent: React.FC<ChecklistItemRowProps> = ({
             title={item.is_task ? t('checklist.removeTaskStatus', { defaultValue: 'Remove task status' }) : t('checklist.makeTask', { defaultValue: 'Make task (deadline, assignee)' })}
             className={`p-0.5 rounded cursor-pointer transition-opacity ${
               item.is_task
-                ? 'text-emerald-600 opacity-90 hover:opacity-100 hover:bg-emerald-50'
-                : 'opacity-0 group-hover/chk:opacity-100 text-neutral-400 hover:text-neutral-700 hover:bg-neutral-100'
+                ? 'text-blue-500 opacity-90 hover:opacity-100 hover:bg-blue-50'
+                : 'opacity-0 group-hover/chk:opacity-100 text-neutral-400 hover:text-blue-500 hover:bg-neutral-100'
             }`}
           >
-            <CheckCircle2 className="w-3 h-3" />
+            <Flag className={`w-3 h-3 ${item.is_task ? 'fill-current' : ''}`} />
           </button>
         )}
 

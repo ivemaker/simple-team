@@ -325,7 +325,9 @@
     "unlinkSharedRoom": "Unlink shared room",
     "listDeleted": "Checklist deleted",
     "card": "Card",
-    "seek": "Seek"
+    "seek": "Seek",
+    "showMoreBody": "more",
+    "showLessBody": "less"
   },
   "attachmentMenu": {
     "media": "Media",
@@ -438,7 +440,11 @@
     "deleteStickerConfirmTitle": "Delete sticker \"{{title}}\"?",
     "deleteStickerConfirmMessage": "Cards inside: {{count}}",
     "deleteStickerWithCards": "Delete with cards ({{count}})",
-    "keepCardsOnCanvas": "Sticker only, keep cards"
+    "keepCardsOnCanvas": "Sticker only, keep cards",
+    "fitToContent": "Fit to content",
+    "lockTooltip": "Lock sticker — cards can't be moved or edited",
+    "unlockTooltip": "Locked — cards can't be moved or edited",
+    "lockedBadgeTooltip": "Locked — cards can't be moved or edited"
   },
   "labels": {
     "title": "Color labels",
@@ -648,6 +654,7 @@
     "stickerCreateError": "Failed to create sticker",
     "stickerLayoutColumn": "Switched to column",
     "stickerLayoutFree": "Switched to freeform",
+    "stickerLocked": "Sticker is locked",
     "sharedCardSaveError": "Failed to save shared card",
     "undoError": "Error undoing action",
     "nothingToUndo": "Nothing to undo",
@@ -825,6 +832,15 @@
     "content": "Content:",
     "previewUnavailable": "Preview is not available for this file type.",
     "openDownload": "Open / Download",
+    "openInNewTab": "Open in new tab",
+    "pdfLoadFailed": "Could not display PDF in the embedded viewer.",
+    "pdfLoading": "Loading PDF…",
+    "pdfPageOf": "p. {{current}} of {{total}}",
+    "pdfFitWidth": "Fit width",
+    "pdfZoomOut": "Zoom out",
+    "pdfZoomIn": "Zoom in",
+    "loading3d": "Loading 3D model…",
+    "error3d": "Failed to load 3D model.",
     "closeHint": "Press <kbd className=\"px-1.5 py-0.5 rounded bg-neutral-800 text-neutral-300 font-mono text-[10px]\">Esc</kbd> or click outside the window to close"
   },
   "selectionMenu": {
@@ -1138,5 +1154,20 @@
     "cancelProgress": "Cancel translation ({{done}}/{{total}})",
     "loading": "Translating…",
     "error": "Failed to translate"
+  },
+  "paste": {
+    "whereToPasteTitle": "Where to paste?",
+    "whereToPasteMessage_one": "Card \"{{title}}\" · {{count}} file",
+    "whereToPasteMessage_other": "Card \"{{title}}\" · {{count}} files",
+    "asCover": "As cover",
+    "insideCard": "Inside the card"
+  },
+  "uploadComment": {
+    "titleSingle": "Comment for file",
+    "titleMultiple": "Comment for files ({{count}})",
+    "placeholder": "What is this file or why is it here…",
+    "hint": "Tell us what this is and why — the description will be more accurate",
+    "apply": "Apply",
+    "skip": "Skip"
   }
 }

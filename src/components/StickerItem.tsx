@@ -1,7 +1,7 @@
 import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Card, StickerLayout } from '../types';
-import { Palette, ListTodo, Settings2, Check, Plus } from 'lucide-react';
+import { Palette, ListTodo, Settings2, Check, Plus, Minimize2, Lock, LockOpen } from 'lucide-react';
 import { CardPopover } from './CardPopover';
 import { STICKER_HEADER_HEIGHT, STICKER_PADDING } from '../utils/arrangeUnits';
 import { CardTranslationButton } from './CardTranslationButton';
@@ -43,6 +43,19 @@ interface StickerItemProps {
     beforeSize?: { width: number; height: number },
     extra?: { auto_height?: boolean }
   ) => void;
+  onResizeSnapStart?: (objectId: string) => void;
+  onResizeSnapMove?: (
+    objectId: string,
+    left: number,
+    top: number,
+    rawWidth: number,
+    rawHeight: number,
+    minWidth: number,
+    minHeight: number,
+    snapY: boolean,
+    altKey: boolean
+  ) => { width: number; height: number };
+  onResizeSnapEnd?: () => void;
   onUpdateCardFields: (
     id: string,
     fields: Partial<Card>,
@@ -57,6 +70,8 @@ interface StickerItemProps {
   isChecklistSticker?: boolean;
   isColumnEmpty?: boolean;
   isColumnEndDropActive?: boolean;
+  externalEditNonce?: number;
+  onFitToContent?: (stickerId: string) => void;
 }
 
 const PALETTE_COLORS = [
@@ -126,6 +141,9 @@ const StickerItemComponent: React.FC<StickerItemProps> = ({
   canEdit = true,
   onPointerDown,
   onResizeEnd,
+  onResizeSnapStart,
+  onResizeSnapMove,
+  onResizeSnapEnd,
   onUpdateCardFields,
   onChangeLayout,
   onAddCardToColumn,
@@ -136,6 +154,8 @@ const StickerItemComponent: React.FC<StickerItemProps> = ({
   isChecklistSticker = false,
   isColumnEmpty = false,
   isColumnEndDropActive = false,
+  externalEditNonce = 0,
+  onFitToContent,
 }) => {
   const { t, i18n } = useTranslation();
   const uiLang: TextLang = i18n.language === 'ru' ? 'ru' : 'en';
@@ -233,6 +253,7 @@ const StickerItemComponent: React.FC<StickerItemProps> = ({
   const displayStickerTitle = translatedTitle ?? card.title;
 
   const isColumn = card.sticker_layout === 'column';
+  const isLocked = Boolean(card.sticker_locked);
   const defaultStickerTitle = t('sticker.defaultTitle', 'Sticker');
   const [isEditingTitle, setIsEditingTitle] = useState(false);
   const [titleInput, setTitleInput] = useState(card.title || defaultStickerTitle);
@@ -264,8 +285,10 @@ const StickerItemComponent: React.FC<StickerItemProps> = ({
     }
   }, [card.title, isEditingTitle, defaultStickerTitle]);
 
+  const lastExternalEditNonceRef = useRef(0);
   useEffect(() => {
     if (isEditingTitle) {
+      titleInputRef.current?.focus();
       titleInputRef.current?.select();
     }
   }, [isEditingTitle]);
@@ -277,6 +300,13 @@ const StickerItemComponent: React.FC<StickerItemProps> = ({
       setIsLayoutMenuOpen(false);
     }
   }, [isTranslationRunning]);
+
+  useEffect(() => {
+    if (externalEditNonce > 0 && externalEditNonce !== lastExternalEditNonceRef.current && effectiveCanEdit) {
+      lastExternalEditNonceRef.current = externalEditNonce;
+      setIsEditingTitle(true);
+    }
+  }, [externalEditNonce, effectiveCanEdit]);
 
   // Handle closing color popover and saving changes once to DB with undo logging
   const handleCloseColorPicker = useCallback(() => {
@@ -339,13 +369,37 @@ const StickerItemComponent: React.FC<StickerItemProps> = ({
     let currentW = startW;
     let currentH = startH;
 
-    const handlePointerMove = (moveEv: PointerEvent) => {
-      const dx = (moveEv.clientX - startX) / effectiveScale;
-      const dy = (moveEv.clientY - startY) / effectiveScale;
+    onResizeSnapStart?.(card.id);
 
-      currentW = Math.max(effectiveMinW, Math.round(startW + dx));
+    const computeSnappedStickerSize = (clientX: number, clientY: number, altKey: boolean) => {
+      const liveScale = scaleRef?.current ?? scale ?? 1;
+      const dx = (clientX - startX) / liveScale;
+      const dy = (clientY - startY) / liveScale;
+
+      const rawW = Math.max(effectiveMinW, Math.round(startW + dx));
+      const rawH = isColumn ? startH : Math.max(minHeight, Math.round(startH + dy));
+
+      if (onResizeSnapMove) {
+        return onResizeSnapMove(
+          card.id,
+          card.pos_x,
+          card.pos_y,
+          rawW,
+          rawH,
+          effectiveMinW,
+          minHeight,
+          !isColumn,
+          altKey
+        );
+      }
+      return { width: rawW, height: rawH };
+    };
+
+    const handlePointerMove = (moveEv: PointerEvent) => {
+      const next = computeSnappedStickerSize(moveEv.clientX, moveEv.clientY, moveEv.altKey);
+      currentW = next.width;
       if (!isColumn) {
-        currentH = Math.max(minHeight, Math.round(startH + dy));
+        currentH = next.height;
       }
 
       const el = document.getElementById(`sticker-container-${card.id}`);
@@ -357,9 +411,25 @@ const StickerItemComponent: React.FC<StickerItemProps> = ({
       }
     };
 
-    const handlePointerUp = () => {
+    const handlePointerUp = (upEv: PointerEvent) => {
       window.removeEventListener('pointermove', handlePointerMove);
       window.removeEventListener('pointerup', handlePointerUp);
+      window.removeEventListener('pointercancel', handlePointerUp);
+
+      const finalSize = computeSnappedStickerSize(upEv.clientX, upEv.clientY, upEv.altKey);
+      currentW = finalSize.width;
+      if (!isColumn) {
+        currentH = finalSize.height;
+      }
+      onResizeSnapEnd?.();
+
+      const el = document.getElementById(`sticker-container-${card.id}`);
+      if (el) {
+        el.style.width = `${currentW}px`;
+        if (!isColumn) {
+          el.style.height = `${currentH}px`;
+        }
+      }
 
       if (isColumn) {
         if (currentW !== startW) {
@@ -372,6 +442,7 @@ const StickerItemComponent: React.FC<StickerItemProps> = ({
 
     window.addEventListener('pointermove', handlePointerMove);
     window.addEventListener('pointerup', handlePointerUp);
+    window.addEventListener('pointercancel', handlePointerUp);
   };
 
   const currentColor = isColorPickerOpen ? liveColor : card.sticker_color || '#6366f1';
@@ -419,13 +490,15 @@ const StickerItemComponent: React.FC<StickerItemProps> = ({
           width: `${card.width || 480}px`,
           height: `${card.height || 320}px`,
           backgroundColor: bgRgba,
-          borderColor: borderRgba,
+          borderColor: isLocked && !isHighlighted ? undefined : borderRgba,
           pointerEvents: 'none',
           transition: isPositionTransitioning
             ? 'left 280ms cubic-bezier(0.32, 0.72, 0, 1), top 280ms cubic-bezier(0.32, 0.72, 0, 1), width 280ms cubic-bezier(0.32, 0.72, 0, 1), height 280ms cubic-bezier(0.32, 0.72, 0, 1)'
             : undefined,
         }}
         className={`rounded-2xl border transition-shadow select-none group ${
+          isLocked && !isHighlighted ? 'border-amber-400/60' : ''
+        } ${
           isSelected
             ? 'ring-2 ring-blue-500 shadow-md'
             : isHighlighted
@@ -444,6 +517,17 @@ const StickerItemComponent: React.FC<StickerItemProps> = ({
           onPointerDown={(e) => {
             if (isEditingTitle) return;
             onPointerDown(e, card.id);
+          }}
+          onDoubleClick={(e) => {
+            const targetEl = e.target as HTMLElement | null;
+            if (targetEl?.closest('button, input, textarea, [data-no-rename="true"]')) {
+              e.stopPropagation();
+              return;
+            }
+            e.stopPropagation();
+            if (effectiveCanEdit) {
+              setIsEditingTitle(true);
+            }
           }}
           data-sticker-header="true"
           className="h-10 px-3.5 flex items-center justify-between rounded-t-2xl border-b select-none"
@@ -476,15 +560,15 @@ const StickerItemComponent: React.FC<StickerItemProps> = ({
               <span
                 data-drag-ignore="true"
                 onDoubleClick={(e) => {
-                  if (!effectiveCanEdit) return;
                   e.stopPropagation();
+                  if (!effectiveCanEdit) return;
                   setIsEditingTitle(true);
                 }}
                 title={effectiveCanEdit ? t('sticker.doubleClickRename', 'Double click to rename') : undefined}
                 style={
                   isLiteZoomMode
                     ? {
-                        fontSize: 'calc(13px * min(var(--lite-title-scale, 1), 1.6))',
+                        fontSize: 'calc(13px * min(var(--lite-title-scale, 1), 2.4))',
                         lineHeight: 1.2,
                       }
                     : undefined
@@ -498,8 +582,9 @@ const StickerItemComponent: React.FC<StickerItemProps> = ({
             )}
           </div>
 
-          {/* Header Right Controls: Translate Button & Layout Mode Switcher */}
+          {/* Header Right Controls: Translate Button, Lock Toggle & Layout Mode Switcher */}
           {(effectiveCanEdit ||
+            isLocked ||
             (!isOfflineDemo && (aggregateTranslationState.hasForeignText || isTranslationRunning))) && (
             <div className="flex items-center gap-1 shrink-0 ml-2">
               {!isOfflineDemo && (
@@ -515,6 +600,56 @@ const StickerItemComponent: React.FC<StickerItemProps> = ({
                   onCancelClick={handleStickerCancelClick}
                   variant="sticker"
                 />
+              )}
+
+              {effectiveCanEdit ? (
+                <button
+                  type="button"
+                  id={`btn-sticker-lock-${card.id}`}
+                  data-drag-ignore="true"
+                  data-no-rename="true"
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onDoubleClick={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onUpdateCardFields(
+                      card.id,
+                      { sticker_locked: !isLocked },
+                      { sticker_locked: isLocked }
+                    );
+                  }}
+                  title={
+                    isLocked
+                      ? t('sticker.lockedBadgeTooltip', "Locked — cards can't be moved or edited")
+                      : t('sticker.lockTooltip', "Lock sticker — cards can't be moved or edited")
+                  }
+                  className={
+                    isLocked
+                      ? 'p-1 rounded-full bg-amber-500 hover:bg-amber-600 text-white shadow-2xs transition-all cursor-pointer opacity-100'
+                      : `p-1 rounded-lg hover:bg-black/10 text-neutral-600 hover:text-neutral-900 transition-all cursor-pointer ${
+                          isSelected || isHovered
+                            ? 'opacity-100'
+                            : 'opacity-0 group-hover:opacity-100'
+                        }`
+                  }
+                >
+                  {isLocked ? (
+                    <Lock className="w-3.5 h-3.5" />
+                  ) : (
+                    <LockOpen className="w-3.5 h-3.5" />
+                  )}
+                </button>
+              ) : (
+                isLocked && (
+                  <div
+                    data-drag-ignore="true"
+                    data-no-rename="true"
+                    title={t('sticker.lockedBadgeTooltip', "Locked — cards can't be moved or edited")}
+                    className="p-1 rounded-full bg-amber-500 text-white shadow-2xs shrink-0 opacity-100"
+                  >
+                    <Lock className="w-3.5 h-3.5" />
+                  </div>
+                )
               )}
 
               {effectiveCanEdit && (
@@ -549,7 +684,8 @@ const StickerItemComponent: React.FC<StickerItemProps> = ({
                       data-drag-ignore="true"
                       onPointerDown={(e) => e.stopPropagation()}
                       onClick={(e) => e.stopPropagation()}
-                      className="w-44 p-1 bg-white/95 backdrop-blur-md rounded-xl border border-neutral-200/90 shadow-xl flex flex-col gap-0.5 text-xs select-none animate-in fade-in zoom-in-95 duration-100"
+                      onDoubleClick={(e) => e.stopPropagation()}
+                      className="w-48 p-1 bg-white/95 backdrop-blur-md rounded-xl border border-neutral-200/90 shadow-xl flex flex-col gap-0.5 text-xs select-none animate-in fade-in zoom-in-95 duration-100"
                     >
                       <button
                         type="button"
@@ -581,6 +717,28 @@ const StickerItemComponent: React.FC<StickerItemProps> = ({
                         <span>{t('sticker.layoutColumn', 'Column')}</span>
                         {isColumn && <Check className="w-3.5 h-3.5 text-neutral-800 shrink-0" />}
                       </button>
+                      {!isColumn && (
+                        <>
+                          <div className="my-0.5 border-t border-neutral-100" />
+                          <button
+                            type="button"
+                            disabled={memberCards.length === 0}
+                            onClick={() => {
+                              if (memberCards.length === 0) return;
+                              setIsLayoutMenuOpen(false);
+                              onFitToContent?.(card.id);
+                            }}
+                            className={`w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-left transition-colors whitespace-nowrap ${
+                              memberCards.length === 0
+                                ? 'text-neutral-400 cursor-not-allowed opacity-60'
+                                : 'text-neutral-700 hover:bg-neutral-50 cursor-pointer'
+                            }`}
+                          >
+                            <Minimize2 className="w-3.5 h-3.5 shrink-0" />
+                            <span>{t('sticker.fitToContent', 'Fit to content')}</span>
+                          </button>
+                        </>
+                      )}
                     </div>
                   </CardPopover>
                 </div>
@@ -590,13 +748,14 @@ const StickerItemComponent: React.FC<StickerItemProps> = ({
         </div>
 
         {/* Next-Card Slot in Column Sticker (height 36px, width = column cards, 12px gap below last card) */}
-        {isColumn && effectiveCanEdit && (
+        {isColumn && effectiveCanEdit && !isLocked && (
           <button
             type="button"
             data-drag-ignore="true"
             onMouseEnter={() => setIsAddSlotHovered(true)}
             onMouseLeave={() => setIsAddSlotHovered(false)}
             onPointerDown={(e) => e.stopPropagation()}
+            onDoubleClick={(e) => e.stopPropagation()}
             onClick={(e) => {
               e.stopPropagation();
               onAddCardToColumn?.(card.id);
@@ -646,6 +805,7 @@ const StickerItemComponent: React.FC<StickerItemProps> = ({
         {effectiveCanEdit && (
           <div
             data-drag-ignore="true"
+            onDoubleClick={(e) => e.stopPropagation()}
             style={{ pointerEvents: 'auto' }}
             className={`absolute bottom-2 right-2 flex items-center gap-1.5 transition-opacity ${
               isHovered || isSelected ? 'opacity-100' : 'opacity-40 group-hover:opacity-100'
@@ -733,7 +893,7 @@ const StickerItemComponent: React.FC<StickerItemProps> = ({
               <div
                 onPointerDown={handleResizePointerDown}
                 title={t('sticker.resize', 'Resize')}
-                className={`w-6 h-6 rounded-lg bg-white/90 hover:bg-white text-neutral-700 shadow-xs border border-neutral-200/80 flex items-center justify-center transition-all hover:scale-105 ${
+                className={`touch-none w-6 h-6 rounded-lg bg-white/90 hover:bg-white text-neutral-700 shadow-xs border border-neutral-200/80 flex items-center justify-center transition-all hover:scale-105 ${
                   isColumn ? 'cursor-ew-resize' : 'cursor-nwse-resize'
                 }`}
               >

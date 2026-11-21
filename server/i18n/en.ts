@@ -230,6 +230,17 @@ export const en: TranslationDict = {
   'attachment.type_video': 'Video',
   'attachment.type_pdf': 'PDF document',
   'attachment.type_file': 'File',
+  'attachment.desc_with_size': '{{kind}}, {{size}}',
+  'attachment.kind_3d': '3D model ({{ext}})',
+  'attachment.kind_archive': 'Archive ({{ext}})',
+  'attachment.kind_disk_image': 'Disk image ({{ext}})',
+  'attachment.kind_app': 'Application ({{ext}})',
+  'attachment.kind_file_ext': 'File ({{ext}})',
+  'attachment.kind_file': 'File',
+  'size.b': 'B',
+  'size.kb': 'KB',
+  'size.mb': 'MB',
+  'size.gb': 'GB',
 
   // Checklist operations
   'checklist.target_not_found': 'Card for checklist update not found.',
@@ -320,6 +331,8 @@ export const en: TranslationDict = {
   'sticker.moved_already_there': 'All specified cards are already in sticker "{{title}}".',
   'sticker.moved_already_canvas': 'All specified cards are already on the canvas outside stickers.',
   'sticker.move_failed': 'Failed to move cards: {{message}}',
+  'sticker.locked_target': 'sticker "{{title}}" is locked.',
+  'sticker.locked_skipped': 'Skipped ({{count}}): sticker {{titles}} is locked.',
 
   // Move cards up
   'move_up.no_cards': 'Specify cards or a sticker to move up.',

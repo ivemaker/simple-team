@@ -22,6 +22,8 @@ import { computeArrangedPositions, ArrangeMode, CardPositionItem } from '../util
 import {
   buildArrangeUnits,
   computeExpandedStickerBounds,
+  computeFreeformStickerGrowth,
+  computeFitStickerBounds,
   computeEffectiveLayout,
   sortColumnMembers,
   sortChecklistAwareMembers,
@@ -32,12 +34,25 @@ import {
   COLUMN_MIN_WIDTH,
   COLUMN_MIN_HEIGHT,
   DragLayoutLock,
+  RectBox,
 } from '../utils/arrangeUnits';
 import { parseCardContent } from '../utils/cardMetadata';
+import {
+  SnapRect,
+  SnapTargets,
+  SnapGuideSegment,
+  EMPTY_SNAP_TARGETS,
+  SNAP_SCREEN_THRESHOLD_PX,
+  SNAP_MAX_DRAG_OBJECTS,
+  computeExpandedHalfScreenBounds,
+  buildSnapTargets,
+  snapDragGroup,
+  snapResizeRect,
+} from '../utils/snapGuides';
 import { getSupabase } from '../lib/supabase';
 import { CARD_COLUMNS, CARD_COLUMNS_WITH_LABEL } from '../lib/cardColumns';
 import { getNextAvailableCardTitle } from '../lib/cardTitleService';
-import { uploadRawMedia, triggerAttachmentProcess, uploadCardAttachment, RawMediaUploadResult } from '../lib/storageService';
+import { uploadRawMedia, triggerAttachmentProcess, uploadCardAttachment, replaceCardCover, RawMediaUploadResult } from '../lib/storageService';
 import { fetchRoomsPreview, fetchRoomsMembers, fetchAttachmentsForCards, mapAttachmentRow } from '../lib/cardMediaService';
 import { fetchSingleRoomMembers } from '../lib/roomMembersService';
 import {
@@ -59,6 +74,7 @@ import * as htmlToImage from 'html-to-image';
 import { SKETCH_ASPECT_RATIO } from './AppleDrawingModal';
 import { StickerItem } from './StickerItem';
 import { ConfirmDialog } from './ConfirmDialog';
+import { UploadCommentDialog } from './UploadCommentDialog';
 import { Minus, Plus, RotateCcw, RotateCw, LogOut, CheckSquare, Bot, UserPlus, Users, BarChart3, Network, Shield, Camera, X, Loader2, ChevronDown, Layers, Upload, Check, AlertCircle, HelpCircle, Keyboard, MousePointer, Zap } from 'lucide-react';
 import { APP_VERSION } from '../version';
 import {
@@ -270,9 +286,39 @@ export const Canvas: React.FC<CanvasProps> = ({
 
   // Measured card heights for client-side column sticker layout (throttled to <= 1 rAF per frame)
   const measuredHeightsRef = useRef<Map<string, number>>(new Map());
+  const measuredWidthsRef = useRef<Map<string, number>>(new Map());
   const measuredImageAspectsRef = useRef<Map<string, number>>(new Map());
   const [heightsVersion, setHeightsVersion] = useState(0);
   const heightsRafRef = useRef<number | null>(null);
+
+  // Freeform sticker automatic growth tracking (only local edits within 3s, debounced 400ms)
+  const localCardEditAtRef = useRef<Map<string, number>>(new Map());
+  const lastKnownCardSizeRef = useRef<Map<string, { width: number; height: number }>>(new Map());
+  const freeformGrowthPendingRef = useRef<
+    Map<
+      string,
+      {
+        roomId: string;
+        timer: number;
+        oldRects: Map<string, RectBox>;
+        newSizes: Map<string, { width: number; height: number }>;
+        dirtyCardIds: Set<string>;
+      }
+    >
+  >(new Map());
+  const scheduleFreeformGrowthRef = useRef<
+    ((
+      cardId: string,
+      newWidth: number,
+      newHeight: number,
+      fallbackPrevWidth?: number,
+      fallbackPrevHeight?: number
+    ) => void) | null
+  >(null);
+  const [editingStickerRequest, setEditingStickerRequest] = useState<{
+    stickerId: string;
+    nonce: number;
+  } | null>(null);
 
   useEffect(() => {
     return () => {
@@ -284,6 +330,10 @@ export const Canvas: React.FC<CanvasProps> = ({
         cancelAnimationFrame(stickerDrawHighlightRafRef.current);
         stickerDrawHighlightRafRef.current = null;
       }
+      freeformGrowthPendingRef.current.forEach((entry) => {
+        window.clearTimeout(entry.timer);
+      });
+      freeformGrowthPendingRef.current.clear();
     };
   }, []);
 
@@ -377,13 +427,184 @@ export const Canvas: React.FC<CanvasProps> = ({
     }
   }, []);
 
-  const handleCardMeasuredHeight = useCallback((cardId: string, height: number) => {
-    measuredHeightsRef.current.set(cardId, height);
-  }, []);
+  const handleCardMeasuredHeight = useCallback(
+    (cardId: string, height: number, width?: number) => {
+      const prevMeasuredW = measuredWidthsRef.current.get(cardId);
+      const prevMeasuredH = measuredHeightsRef.current.get(cardId);
+      const cardObj = cardsRef.current.find((c) => c.id === cardId);
+      const resolvedWidth = width ?? prevMeasuredW ?? cardObj?.width ?? 240;
+
+      measuredHeightsRef.current.set(cardId, height);
+      if (width !== undefined) {
+        measuredWidthsRef.current.set(cardId, width);
+      }
+
+      scheduleFreeformGrowthRef.current?.(
+        cardId,
+        resolvedWidth,
+        height,
+        prevMeasuredW,
+        prevMeasuredH
+      );
+    },
+    []
+  );
 
   const handleCardImageAspect = useCallback((cardId: string, aspect: number) => {
     measuredImageAspectsRef.current.set(cardId, aspect);
   }, []);
+
+  const snapTargetsRef = useRef<SnapTargets>(EMPTY_SNAP_TARGETS);
+  const snapGuideVRef = useRef<HTMLDivElement>(null);
+  const snapGuideHRef = useRef<HTMLDivElement>(null);
+
+  const hideSnapGuides = useCallback(() => {
+    if (snapGuideVRef.current) {
+      snapGuideVRef.current.style.display = 'none';
+    }
+    if (snapGuideHRef.current) {
+      snapGuideHRef.current.style.display = 'none';
+    }
+  }, []);
+
+  const updateSnapGuidesDOM = useCallback(
+    (xGuide: SnapGuideSegment | null, yGuide: SnapGuideSegment | null) => {
+      const tr = transformRef.current;
+      const vEl = snapGuideVRef.current;
+      if (vEl) {
+        if (xGuide) {
+          const sx = xGuide.coord * tr.scale + tr.x;
+          const sy1 = xGuide.spanStart * tr.scale + tr.y;
+          const sy2 = xGuide.spanEnd * tr.scale + tr.y;
+          vEl.style.display = 'block';
+          vEl.style.left = `${sx}px`;
+          vEl.style.top = `${sy1}px`;
+          vEl.style.width = '1px';
+          vEl.style.height = `${Math.max(1, sy2 - sy1)}px`;
+        } else {
+          vEl.style.display = 'none';
+        }
+      }
+      const hEl = snapGuideHRef.current;
+      if (hEl) {
+        if (yGuide) {
+          const sy = yGuide.coord * tr.scale + tr.y;
+          const sx1 = yGuide.spanStart * tr.scale + tr.x;
+          const sx2 = yGuide.spanEnd * tr.scale + tr.x;
+          hEl.style.display = 'block';
+          hEl.style.left = `${sx1}px`;
+          hEl.style.top = `${sy}px`;
+          hEl.style.width = `${Math.max(1, sx2 - sx1)}px`;
+          hEl.style.height = '1px';
+        } else {
+          hEl.style.display = 'none';
+        }
+      }
+    },
+    []
+  );
+
+  const buildRoomSnapTargets = useCallback((excludeIds: ReadonlySet<string>): SnapTargets => {
+    const vw = containerRef.current?.clientWidth || window.innerWidth || 1280;
+    const vh = containerRef.current?.clientHeight || window.innerHeight || 720;
+    const bounds = computeExpandedHalfScreenBounds(transformRef.current, vw, vh);
+    const rects: SnapRect[] = [];
+
+    const effCards = effectiveCardsRef.current;
+    for (let i = 0; i < effCards.length; i++) {
+      const c = effCards[i];
+      if (c.deleted_at || excludeIds.has(c.id)) continue;
+      if (c.pos_x === null || c.pos_y === null) continue;
+      const isSticker = c.type === 'sticker';
+      const w = c.width || (isSticker ? 480 : 240);
+      const h = isSticker
+        ? (c.height || (c.sticker_layout === 'column' ? 136 : 320))
+        : (measuredHeightsRef.current.get(c.id) || c.height || (c.type === 'task' ? 110 : 80));
+      rects.push({
+        id: c.id,
+        left: c.pos_x,
+        top: c.pos_y,
+        width: w,
+        height: h,
+      });
+    }
+
+    const pins = sharedPinsRef.current;
+    for (let i = 0; i < pins.length; i++) {
+      const pin = pins[i];
+      if (excludeIds.has(pin.id)) continue;
+      if (pin.pos_x === null || pin.pos_y === null) continue;
+      rects.push({
+        id: pin.id,
+        left: pin.pos_x,
+        top: pin.pos_y,
+        width: pin.width || 240,
+        height: measuredHeightsRef.current.get(pin.id) || pin.height || 160,
+      });
+    }
+
+    return buildSnapTargets(rects, excludeIds, bounds);
+  }, []);
+
+  const handleResizeSnapStart = useCallback(
+    (objectId: string) => {
+      const exclude = new Set<string>([objectId]);
+      const effCards = effectiveCardsRef.current;
+      const targetObj = effCards.find((c) => c.id === objectId);
+      if (targetObj && targetObj.type === 'sticker') {
+        for (let i = 0; i < effCards.length; i++) {
+          const m = effCards[i];
+          if (m.sticker_id === objectId && !m.deleted_at) {
+            exclude.add(m.id);
+          }
+        }
+      }
+      snapTargetsRef.current = buildRoomSnapTargets(exclude);
+    },
+    [buildRoomSnapTargets]
+  );
+
+  const handleResizeSnapMove = useCallback(
+    (
+      _objectId: string,
+      left: number,
+      top: number,
+      rawWidth: number,
+      rawHeight: number,
+      minWidth: number,
+      minHeight: number,
+      snapY: boolean,
+      altKey: boolean
+    ): { width: number; height: number } => {
+      if (altKey) {
+        hideSnapGuides();
+        return {
+          width: Math.max(minWidth, Math.round(rawWidth)),
+          height: Math.max(minHeight, Math.round(rawHeight)),
+        };
+      }
+      const scale = transformRef.current.scale > 0 ? transformRef.current.scale : 1;
+      const res = snapResizeRect(
+        left,
+        top,
+        rawWidth,
+        rawHeight,
+        minWidth,
+        minHeight,
+        snapY,
+        snapTargetsRef.current,
+        SNAP_SCREEN_THRESHOLD_PX / scale
+      );
+      updateSnapGuidesDOM(res.xGuide, res.yGuide);
+      return { width: res.width, height: res.height };
+    },
+    [hideSnapGuides, updateSnapGuidesDOM]
+  );
+
+  const handleResizeSnapEnd = useCallback(() => {
+    hideSnapGuides();
+    snapTargetsRef.current = EMPTY_SNAP_TARGETS;
+  }, [hideSnapGuides]);
 
   const dragLayoutLockRef = useRef<DragLayoutLock | null>(null);
   const [columnDropIndicator, setColumnDropIndicator] = useState<{
@@ -518,6 +739,44 @@ export const Canvas: React.FC<CanvasProps> = ({
     []
   );
 
+  const isCardInLockedSticker = useCallback(
+    (card: Card, cardList: Card[] = cardsRef.current): boolean => {
+      if (!card || card.type === 'sticker' || !card.sticker_id) return false;
+      const parent = cardList.find(
+        (s) => s.id === card.sticker_id && s.type === 'sticker' && !s.deleted_at
+      );
+      return Boolean(parent?.sticker_locked);
+    },
+    []
+  );
+
+  useEffect(() => {
+    const lockedIds = new Set(
+      cards.filter((c) => c.type === 'sticker' && !c.deleted_at && c.sticker_locked).map((c) => c.id)
+    );
+    if (lockedIds.size === 0) return;
+
+    const lockedMemberIds = new Set(
+      cards
+        .filter((c) => c.type !== 'sticker' && c.sticker_id && lockedIds.has(c.sticker_id))
+        .map((c) => c.id)
+    );
+    if (lockedMemberIds.size === 0) return;
+
+    setSelectedCardIds((prev) => {
+      let changed = false;
+      for (const id of prev) {
+        if (lockedMemberIds.has(id)) {
+          changed = true;
+          break;
+        }
+      }
+      if (!changed) return prev;
+      return new Set([...prev].filter((id) => !lockedMemberIds.has(id)));
+    });
+    setSelectedCardId((prev) => (prev && lockedMemberIds.has(prev) ? null : prev));
+  }, [cards]);
+
   // Drag over empty canvas with files state (ghost 240x160 under cursor)
   const [canvasFileDragOver, setCanvasFileDragOver] = useState<{
     clientX: number;
@@ -602,6 +861,8 @@ export const Canvas: React.FC<CanvasProps> = ({
   const [currentRoomRole, setCurrentRoomRole] = useState<'owner' | 'editor' | 'viewer' | null>('owner');
   const isViewer = currentRoomRole === 'viewer';
   const canEditRoom = !isViewer;
+  const canEditRoomRef = useRef(canEditRoom);
+  canEditRoomRef.current = canEditRoom;
 
   // Active checklist item drag state
   const [activeChecklistDrag, setActiveChecklistDrag] = useState<{
@@ -661,9 +922,16 @@ export const Canvas: React.FC<CanvasProps> = ({
     isDestructive?: boolean;
     secondaryLabel?: string;
     secondaryIsDestructive?: boolean;
-    onConfirm: () => void;
-    onSecondary?: () => void;
+    showCommentInput?: boolean;
+    onConfirm: (comment?: string | null) => void;
+    onSecondary?: (comment?: string | null) => void;
     onCancel?: () => void;
+  } | null>(null);
+  const [pendingCanvasUploadComment, setPendingCanvasUploadComment] = useState<{
+    files: File[];
+    canvasX: number;
+    canvasY: number;
+    stickerId: string | null;
   } | null>(null);
 
   const isRecentlyDeleted = useCallback((id: string): boolean => {
@@ -1324,6 +1592,14 @@ export const Canvas: React.FC<CanvasProps> = ({
         setSharedPins((prev) => (prev.length ? [] : prev));
       }
 
+      freeformGrowthPendingRef.current.forEach((entry) => {
+        window.clearTimeout(entry.timer);
+      });
+      freeformGrowthPendingRef.current.clear();
+      localCardEditAtRef.current.clear();
+      lastKnownCardSizeRef.current.clear();
+      setEditingStickerRequest(null);
+
       setSelectedCardIds(new Set());
       setSelectedCardId(null);
       setCurrentRoomId(roomId);
@@ -1357,6 +1633,7 @@ export const Canvas: React.FC<CanvasProps> = ({
         const childRoomIds = prefetchedCards
           .map((c: any) => c.child_room_id)
           .filter(Boolean) as string[];
+        const memberRoomIds = Array.from(new Set([targetRoomId, ...childRoomIds].filter(Boolean)));
 
         let prefetchedPreviews: Record<string, RoomPreview> = {};
         let prefetchedMembers: Record<string, RoomMemberInfo[]> = {};
@@ -1368,8 +1645,8 @@ export const Canvas: React.FC<CanvasProps> = ({
           childRoomIds.length > 0
             ? fetchRoomsPreview(childRoomIds, userId)
             : Promise.resolve({} as Record<string, RoomPreview>),
-          childRoomIds.length > 0
-            ? fetchRoomsMembers(childRoomIds)
+          memberRoomIds.length > 0
+            ? fetchRoomsMembers(memberRoomIds)
             : Promise.resolve({} as Record<string, RoomMemberInfo[]>),
         ]);
 
@@ -2446,7 +2723,7 @@ export const Canvas: React.FC<CanvasProps> = ({
               });
           }
 
-          // Fetch child room previews and members for cards that have child rooms
+          // Fetch child room previews and members (for current room + child rooms)
           const childRoomIds = (data || []).map((c: any) => c.child_room_id).filter(Boolean) as string[];
           if (childRoomIds.length > 0) {
             fetchRoomsPreview(childRoomIds, userId).then((previews) => {
@@ -2456,7 +2733,10 @@ export const Canvas: React.FC<CanvasProps> = ({
                 setRoomMemoryCache(targetRoomId, existingEntry);
               }
             });
-            fetchRoomsMembers(childRoomIds).then((membersMap) => {
+          }
+          const memberRoomIds = Array.from(new Set([targetRoomId, ...childRoomIds].filter(Boolean)));
+          if (memberRoomIds.length > 0) {
+            fetchRoomsMembers(memberRoomIds).then((membersMap) => {
               if (isMounted && currentRoomIdRef.current === targetRoomId && roomLoadSeqRef.current === loadSeq && membersMap) {
                 setRoomsMembers((prev) => ({ ...prev, ...membersMap }));
                 existingEntry.members = { ...(existingEntry.members || {}), ...membersMap };
@@ -3396,11 +3676,12 @@ export const Canvas: React.FC<CanvasProps> = ({
         );
       }
 
-      // Re-fetch members for child rooms and pins in the room
-      const allChildAndPinRoomIds = [
+      // Re-fetch members for current room, child rooms, and pins in the room
+      const allChildAndPinRoomIds = Array.from(new Set([
+        currentRoomId,
         ...cardsRef.current.map((c) => c.child_room_id).filter(Boolean) as string[],
         ...sharedPins.map((p) => p.target_room_id || p.child_room_id).filter(Boolean) as string[],
-      ];
+      ].filter(Boolean)));
       if (allChildAndPinRoomIds.length > 0) {
         const membersMap = await fetchRoomsMembers(allChildAndPinRoomIds);
         if (membersMap) {
@@ -3597,11 +3878,12 @@ export const Canvas: React.FC<CanvasProps> = ({
 
     const target = e.target as HTMLElement;
 
-    // If target itself or any parent is a card item or pin, don't create a new card
+    // If target itself or any parent is a card item, pin, or interactive control, don't create a new card
     if (
       target.closest('[data-card-item]') ||
       target.closest('[id^="card-"]') ||
-      target.closest('[data-room-pin]')
+      target.closest('[data-room-pin]') ||
+      target.closest('button, input, textarea, [data-no-rename="true"]')
     ) {
       return;
     }
@@ -3630,11 +3912,6 @@ export const Canvas: React.FC<CanvasProps> = ({
       return;
     }
 
-    // Only create card if clicking the canvas background
-    if (target !== containerRef.current && !target.dataset.canvasBg) {
-      return;
-    }
-
     const clickScreenX = e.clientX;
     const clickScreenY = e.clientY;
 
@@ -3642,6 +3919,24 @@ export const Canvas: React.FC<CanvasProps> = ({
     const curTransform = transformRef.current;
     const worldX = Math.round((clickScreenX - curTransform.x) / curTransform.scale);
     const worldY = Math.round((clickScreenY - curTransform.y) / curTransform.scale);
+
+    // Double click anywhere on empty sticker body (or sticker element) renames the sticker
+    const clickedStickerEl = target.closest('[data-sticker-id]') as HTMLElement | null;
+    const hitStickerId =
+      clickedStickerEl?.getAttribute('data-sticker-id') ||
+      findStickerAtCanvasCoords(worldX, worldY);
+    if (hitStickerId) {
+      setEditingStickerRequest((prev) => ({
+        stickerId: hitStickerId,
+        nonce: (prev?.nonce ?? 0) + 1,
+      }));
+      return;
+    }
+
+    // Only create card if clicking the canvas background
+    if (target !== containerRef.current && !target.dataset.canvasBg) {
+      return;
+    }
 
     await createNoteCardAt(worldX, worldY, null);
   };
@@ -3657,7 +3952,12 @@ export const Canvas: React.FC<CanvasProps> = ({
   }) => {
     if (!currentRoomId || !canEditRoom) return;
 
-    const cardIds = opts.cardIds || [];
+    const cardIds = (opts.cardIds || []).filter((id) => {
+      const c =
+        cardsRef.current.find((item) => item.id === id) ||
+        effectiveCardsRef.current.find((item) => item.id === id);
+      return !(c && isCardInLockedSticker(c, cardsRef.current));
+    });
     const title = opts.title || t("sticker.defaultTitle");
 
     if (isOfflineDemo) {
@@ -3778,6 +4078,12 @@ export const Canvas: React.FC<CanvasProps> = ({
     const finalWidth = isColumnStickerResize ? Math.max(COLUMN_MIN_WIDTH, width) : width;
     const autoHeightValue = extraFields?.auto_height !== undefined ? extraFields.auto_height : false;
 
+    localCardEditAtRef.current.set(id, Date.now());
+    measuredWidthsRef.current.set(id, finalWidth);
+    if (!isColumnStickerResize) {
+      measuredHeightsRef.current.set(id, height);
+    }
+
     setCards((prev) =>
       prev.map((c) =>
         c.id === id
@@ -3797,6 +4103,16 @@ export const Canvas: React.FC<CanvasProps> = ({
           : c
       )
     );
+
+    if (!isColumnStickerResize) {
+      scheduleFreeformGrowthRef.current?.(
+        id,
+        finalWidth,
+        height,
+        beforeSize?.width,
+        beforeSize?.height
+      );
+    }
 
     if (isOfflineDemo) {
       const card = offlineCardsRef.current.find((c) => c.id === id);
@@ -3856,38 +4172,6 @@ export const Canvas: React.FC<CanvasProps> = ({
             : { width: finalWidth, height, auto_height: autoHeightValue }
         );
       }
-
-      // Check if resized card belongs to a freeform sticker and if the sticker needs to expand to fit it
-      const effCardsSnapshot = effectiveCardsRef.current;
-      const resizedCard = effCardsSnapshot.find((c) => c.id === id) || cardsRef.current.find((c) => c.id === id);
-      if (resizedCard && resizedCard.sticker_id) {
-        const parentSticker = effCardsSnapshot.find((s) => s.id === resizedCard.sticker_id) || cardsRef.current.find((s) => s.id === resizedCard.sticker_id);
-        if (parentSticker && parentSticker.sticker_layout !== 'column') {
-          const tempPosMap = new Map<string, { pos_x: number; pos_y: number; width?: number; height?: number }>();
-          tempPosMap.set(id, { pos_x: resizedCard.pos_x, pos_y: resizedCard.pos_y, width: finalWidth, height });
-          const bounds = computeExpandedStickerBounds(parentSticker, effCardsSnapshot, tempPosMap);
-          if (bounds.changed) {
-            setCards((prev) =>
-              prev.map((c) =>
-                c.id === parentSticker.id
-                  ? { ...c, pos_x: bounds.pos_x, pos_y: bounds.pos_y, width: bounds.width, height: bounds.height }
-                  : c
-              )
-            );
-            if (!isOfflineDemo) {
-              const { error: moveErr } = await supabase.rpc('move_cards', {
-                moves: [{ id: parentSticker.id, pos_x: bounds.pos_x, pos_y: bounds.pos_y, width: bounds.width, height: bounds.height }],
-                requesting_user_id: userId,
-              });
-              if (moveErr) {
-                console.error('move_cards RPC error in handleResizeCardEnd parentSticker expansion:', moveErr);
-              } else {
-                checkActionLogState();
-              }
-            }
-          }
-        }
-      }
     } catch (err) {
       console.error('Resize error:', err);
     } finally {
@@ -3902,6 +4186,7 @@ export const Canvas: React.FC<CanvasProps> = ({
     body: string,
     beforeContent?: { title: string; body: string }
   ) => {
+    localCardEditAtRef.current.set(id, Date.now());
     const existingCard = cards.find((c) => c.id === id);
     const bodyChanged = beforeContent !== undefined
       ? beforeContent.body !== body
@@ -4022,6 +4307,7 @@ export const Canvas: React.FC<CanvasProps> = ({
       fields: Partial<Card>,
       beforeFields?: Partial<Card>
     ) => {
+      localCardEditAtRef.current.set(id, Date.now());
       // Check if target is a shared pin
       const targetPin = sharedPinsRef.current.find(
         (p) => p.source_card_id === id || p.id === id || p.room_access_id === id
@@ -4122,6 +4408,21 @@ export const Canvas: React.FC<CanvasProps> = ({
         prev.map((c) => (c.id === id ? { ...c, ...fields, updated_at: new Date().toISOString() } : c))
       );
 
+      if (fields.sticker_locked === true) {
+        const memberIds = new Set(
+          cardsRef.current
+            .filter((c) => c.type !== 'sticker' && c.sticker_id === id)
+            .map((c) => c.id)
+        );
+        if (memberIds.size > 0) {
+          setSelectedCardIds((prev) => {
+            const hasAny = [...prev].some((selId) => memberIds.has(selId));
+            return hasAny ? new Set([...prev].filter((selId) => !memberIds.has(selId))) : prev;
+          });
+          setSelectedCardId((prev) => (prev && memberIds.has(prev) ? null : prev));
+        }
+      }
+
       if (isOfflineDemo) {
         const card = offlineCardsRef.current.find((c) => c.id === id);
         if (card) {
@@ -4159,6 +4460,7 @@ export const Canvas: React.FC<CanvasProps> = ({
         'sticker_color',
         'sticker_opacity',
         'sticker_layout',
+        'sticker_locked',
       ]);
 
       const dbPayload: Record<string, any> = {
@@ -4476,6 +4778,7 @@ export const Canvas: React.FC<CanvasProps> = ({
 
         const intersectingIds = new Set<string>();
         effectiveCardsRef.current.forEach((card) => {
+          if (isCardInLockedSticker(card, effectiveCardsRef.current)) return;
           const cardW = card.width || 240;
           const cardH = card.height || 72;
           const cardLeft = card.pos_x;
@@ -4876,7 +5179,10 @@ export const Canvas: React.FC<CanvasProps> = ({
 
           const rawCardIds = Array.isArray(act.card_ids) ? act.card_ids : [];
           const currentRoomCards = effectiveCardsRef.current;
-          const validCardIds = rawCardIds.filter((id) => currentRoomCards.some((c) => c.id === id));
+          const validCardIds = rawCardIds.filter((id) => {
+            const found = currentRoomCards.find((c) => c.id === id);
+            return Boolean(found && !isCardInLockedSticker(found, currentRoomCards));
+          });
 
           if (rawCardIds.length === 0) {
             // Clearing selection
@@ -5212,7 +5518,7 @@ export const Canvas: React.FC<CanvasProps> = ({
       const sticker = effectiveCardsRef.current.find(
         (c) => c.id === stickerId && c.type === 'sticker' && !c.deleted_at
       );
-      if (!sticker) return;
+      if (!sticker || sticker.sticker_locked) return;
 
       const listMeta = checklistStickerMapRef.current.get(stickerId);
       if (listMeta) {
@@ -5695,6 +6001,12 @@ export const Canvas: React.FC<CanvasProps> = ({
     const supabase = getSupabase();
     if (!supabase) return;
 
+    freeformGrowthPendingRef.current.forEach((entry) => {
+      window.clearTimeout(entry.timer);
+    });
+    freeformGrowthPendingRef.current.clear();
+    localCardEditAtRef.current.clear();
+
     const prevCardIds = new Set(cardsRef.current.map((c) => c.id));
 
     try {
@@ -5717,6 +6029,12 @@ export const Canvas: React.FC<CanvasProps> = ({
     if (isOfflineDemo || !userId) return;
     const supabase = getSupabase();
     if (!supabase) return;
+
+    freeformGrowthPendingRef.current.forEach((entry) => {
+      window.clearTimeout(entry.timer);
+    });
+    freeformGrowthPendingRef.current.clear();
+    localCardEditAtRef.current.clear();
 
     const prevCardIds = new Set(cardsRef.current.map((c) => c.id));
 
@@ -5882,6 +6200,341 @@ export const Canvas: React.FC<CanvasProps> = ({
       }
     },
     [canEditRoom, currentRoomId, isOfflineDemo, userId, showToast, checkActionLogState, handleUndo, t]
+  );
+
+  const markCardLocalEdit = useCallback((cardId: string) => {
+    if (!cardId) return;
+    localCardEditAtRef.current.set(cardId, Date.now());
+  }, []);
+
+  const flushFreeformStickerGrowth = useCallback(
+    async (stickerId: string) => {
+      const pending = freeformGrowthPendingRef.current.get(stickerId);
+      if (!pending) return;
+      freeformGrowthPendingRef.current.delete(stickerId);
+
+      const updateDirtyBaselines = () => {
+        pending.dirtyCardIds.forEach((cid) => {
+          const ns = pending.newSizes.get(cid);
+          if (ns) {
+            lastKnownCardSizeRef.current.set(cid, { width: ns.width, height: ns.height });
+          }
+        });
+      };
+
+      if (!canEditRoomRef.current || currentRoomIdRef.current !== pending.roomId) {
+        updateDirtyBaselines();
+        return;
+      }
+
+      const currentCards = cardsRef.current;
+      const sticker = currentCards.find(
+        (c) => c.id === stickerId && c.type === 'sticker' && !c.deleted_at
+      );
+      if (!sticker || sticker.sticker_layout === 'column') {
+        updateDirtyBaselines();
+        return;
+      }
+
+      const members = currentCards.filter(
+        (c) => c.sticker_id === stickerId && c.type !== 'sticker' && !c.deleted_at
+      );
+      if (members.length === 0) {
+        updateDirtyBaselines();
+        return;
+      }
+
+      const { moves } = computeFreeformStickerGrowth(
+        sticker,
+        members,
+        pending.oldRects,
+        pending.newSizes,
+        pending.dirtyCardIds
+      );
+
+      updateDirtyBaselines();
+
+      if (moves.length === 0) return;
+
+      const moveMap = new Map(moves.map((mv) => [mv.id, mv]));
+      setCards((prev) =>
+        prev.map((c) => {
+          const mv = moveMap.get(c.id);
+          if (!mv) return c;
+          return {
+            ...c,
+            pos_x: mv.pos_x,
+            pos_y: mv.pos_y,
+            ...(mv.width !== undefined ? { width: mv.width } : {}),
+            ...(mv.height !== undefined ? { height: mv.height } : {}),
+          };
+        })
+      );
+      triggerCardPositionAnimation(moves.map((mv) => mv.id));
+
+      if (isOfflineDemo) {
+        offlineCardsRef.current.forEach((c) => {
+          const mv = moveMap.get(c.id);
+          if (!mv) return;
+          c.pos_x = mv.pos_x;
+          c.pos_y = mv.pos_y;
+          if (mv.width !== undefined) c.width = mv.width;
+          if (mv.height !== undefined) c.height = mv.height;
+        });
+        return;
+      }
+
+      const supabase = getSupabase();
+      if (!supabase) return;
+
+      try {
+        const { error } = await supabase.rpc('move_cards', {
+          moves,
+          requesting_user_id: userId,
+        });
+        if (error) {
+          console.error('move_cards RPC error in flushFreeformStickerGrowth:', error);
+        } else {
+          checkActionLogState();
+        }
+      } catch (err) {
+        console.error('Failed to flush freeform sticker growth:', err);
+      }
+    },
+    [isOfflineDemo, userId, triggerCardPositionAnimation, checkActionLogState]
+  );
+
+  const scheduleFreeformStickerGrowth = useCallback(
+    (
+      cardId: string,
+      newWidth: number,
+      newHeight: number,
+      fallbackPrevWidth?: number,
+      fallbackPrevHeight?: number
+    ) => {
+      const card = cardsRef.current.find(
+        (c) => c.id === cardId && c.type !== 'sticker' && !c.deleted_at
+      );
+      if (!card || !card.sticker_id) {
+        lastKnownCardSizeRef.current.set(cardId, { width: newWidth, height: newHeight });
+        return;
+      }
+
+      const sticker = cardsRef.current.find(
+        (s) => s.id === card.sticker_id && s.type === 'sticker' && !s.deleted_at
+      );
+      if (!sticker || sticker.sticker_layout === 'column') {
+        lastKnownCardSizeRef.current.set(cardId, { width: newWidth, height: newHeight });
+        return;
+      }
+
+      const editAt = localCardEditAtRef.current.get(cardId);
+      const isRecentLocalEdit =
+        Boolean(canEditRoomRef.current) &&
+        editAt !== undefined &&
+        Date.now() - editAt <= 3000;
+
+      if (!isRecentLocalEdit) {
+        if (!freeformGrowthPendingRef.current.has(sticker.id)) {
+          lastKnownCardSizeRef.current.set(cardId, { width: newWidth, height: newHeight });
+        }
+        return;
+      }
+
+      let pending = freeformGrowthPendingRef.current.get(sticker.id);
+      if (!pending) {
+        const members = cardsRef.current.filter(
+          (c) => c.sticker_id === sticker.id && c.type !== 'sticker' && !c.deleted_at
+        );
+        const oldRects = new Map<string, RectBox>();
+        for (const m of members) {
+          const known = lastKnownCardSizeRef.current.get(m.id);
+          const defaultH = m.type === 'task' ? 110 : 80;
+          const baseW =
+            known?.width ??
+            (m.id === cardId && fallbackPrevWidth !== undefined
+              ? fallbackPrevWidth
+              : m.id === cardId
+              ? m.width && m.width > 0
+                ? m.width
+                : 240
+              : measuredWidthsRef.current.get(m.id) ?? (m.width && m.width > 0 ? m.width : 240));
+          const baseH =
+            known?.height ??
+            (m.id === cardId && fallbackPrevHeight !== undefined
+              ? fallbackPrevHeight
+              : m.id === cardId
+              ? m.height && m.height > 0
+                ? m.height
+                : defaultH
+              : measuredHeightsRef.current.get(m.id) ??
+                (m.height && m.height > 0 ? m.height : defaultH));
+          oldRects.set(m.id, {
+            pos_x: m.pos_x,
+            pos_y: m.pos_y,
+            width: baseW,
+            height: baseH,
+          });
+        }
+
+        const baseForEdited = oldRects.get(cardId);
+        if (
+          baseForEdited &&
+          newHeight <= baseForEdited.height &&
+          newWidth <= baseForEdited.width
+        ) {
+          lastKnownCardSizeRef.current.set(cardId, { width: newWidth, height: newHeight });
+          return;
+        }
+
+        const timer = window.setTimeout(() => {
+          flushFreeformStickerGrowth(sticker.id);
+        }, 400);
+
+        pending = {
+          roomId: currentRoomIdRef.current || sticker.room_id,
+          timer,
+          oldRects,
+          newSizes: new Map([[cardId, { width: newWidth, height: newHeight }]]),
+          dirtyCardIds: new Set([cardId]),
+        };
+        freeformGrowthPendingRef.current.set(sticker.id, pending);
+        return;
+      }
+
+      if (!pending.oldRects.has(cardId)) {
+        const defaultH = card.type === 'task' ? 110 : 80;
+        const known = lastKnownCardSizeRef.current.get(cardId);
+        pending.oldRects.set(cardId, {
+          pos_x: card.pos_x,
+          pos_y: card.pos_y,
+          width:
+            known?.width ??
+            fallbackPrevWidth ??
+            (card.width && card.width > 0 ? card.width : 240),
+          height:
+            known?.height ??
+            fallbackPrevHeight ??
+            (card.height && card.height > 0 ? card.height : defaultH),
+        });
+      }
+
+      pending.dirtyCardIds.add(cardId);
+      pending.newSizes.set(cardId, { width: newWidth, height: newHeight });
+      window.clearTimeout(pending.timer);
+      pending.timer = window.setTimeout(() => {
+        flushFreeformStickerGrowth(sticker.id);
+      }, 400);
+    },
+    [flushFreeformStickerGrowth]
+  );
+
+  scheduleFreeformGrowthRef.current = scheduleFreeformStickerGrowth;
+
+  const handleFitStickerToContent = useCallback(
+    async (stickerId: string) => {
+      if (!canEditRoom) return;
+      const rawSticker = cardsRef.current.find(
+        (c) => c.id === stickerId && c.type === 'sticker' && !c.deleted_at
+      );
+      if (!rawSticker || rawSticker.sticker_layout === 'column') return;
+
+      const members = cardsRef.current.filter(
+        (c) => c.sticker_id === stickerId && c.type !== 'sticker' && !c.deleted_at
+      );
+      if (members.length === 0) return;
+
+      const pending = freeformGrowthPendingRef.current.get(stickerId);
+      if (pending) {
+        window.clearTimeout(pending.timer);
+        freeformGrowthPendingRef.current.delete(stickerId);
+      }
+
+      const bounds = computeFitStickerBounds(rawSticker, members, (m) => ({
+        width: measuredWidthsRef.current.get(m.id) ?? (m.width && m.width > 0 ? m.width : 240),
+        height:
+          measuredHeightsRef.current.get(m.id) ??
+          (m.height && m.height > 0 ? m.height : m.type === 'task' ? 110 : 80),
+      }));
+      if (!bounds || !bounds.changed) return;
+
+      const prevSnapshot = {
+        pos_x: rawSticker.pos_x,
+        pos_y: rawSticker.pos_y,
+        width: rawSticker.width,
+        height: rawSticker.height,
+      };
+
+      setCards((prev) =>
+        prev.map((c) =>
+          c.id === stickerId
+            ? {
+                ...c,
+                pos_x: bounds.pos_x,
+                pos_y: bounds.pos_y,
+                width: bounds.width,
+                height: bounds.height,
+              }
+            : c
+        )
+      );
+      triggerCardPositionAnimation([stickerId]);
+
+      if (isOfflineDemo) {
+        const off = offlineCardsRef.current.find((c) => c.id === stickerId);
+        if (off) {
+          off.pos_x = bounds.pos_x;
+          off.pos_y = bounds.pos_y;
+          off.width = bounds.width;
+          off.height = bounds.height;
+        }
+        return;
+      }
+
+      const supabase = getSupabase();
+      if (!supabase) return;
+
+      setSyncStatus('saving');
+      try {
+        const { error } = await supabase.rpc('move_cards', {
+          moves: [
+            {
+              id: stickerId,
+              pos_x: bounds.pos_x,
+              pos_y: bounds.pos_y,
+              width: bounds.width,
+              height: bounds.height,
+            },
+          ],
+          requesting_user_id: userId,
+        });
+        if (error) {
+          console.error('move_cards RPC error in handleFitStickerToContent:', error);
+          setCards((prev) =>
+            prev.map((c) => (c.id === stickerId ? { ...c, ...prevSnapshot } : c))
+          );
+          showToast(translateDbError(error));
+        } else {
+          checkActionLogState();
+        }
+      } catch (err: any) {
+        console.error('Failed to fit sticker to content:', err);
+        setCards((prev) =>
+          prev.map((c) => (c.id === stickerId ? { ...c, ...prevSnapshot } : c))
+        );
+        showToast(translateDbError(err));
+      } finally {
+        setSyncStatus('synced');
+      }
+    },
+    [
+      canEditRoom,
+      isOfflineDemo,
+      userId,
+      triggerCardPositionAnimation,
+      showToast,
+      checkActionLogState,
+    ]
   );
 
   // Delete any sticker keeping its member cards in place with visible effective geometry
@@ -6155,7 +6808,7 @@ export const Canvas: React.FC<CanvasProps> = ({
         const c = cardsRef.current.find((card) => card.id === id);
         if (c && c.type === 'sticker') {
           stickerCardsToDelete.push(c);
-        } else {
+        } else if (!c || !isCardInLockedSticker(c, cardsRef.current)) {
           normalCardIds.push(id);
         }
       }
@@ -6282,7 +6935,11 @@ export const Canvas: React.FC<CanvasProps> = ({
   const requestDeleteCards = useCallback(
     (ids: string[]) => {
       if (ids.length === 0 || !canEditRoom) return;
-      const deletableIds = ids.filter((id) => !isCardTranslationRunning(id));
+      const deletableIds = ids.filter((id) => {
+        if (isCardTranslationRunning(id)) return false;
+        const c = cardsRef.current.find((card) => card.id === id);
+        return !(c && isCardInLockedSticker(c, cardsRef.current));
+      });
       if (deletableIds.length === 0) return;
       if (deletableIds.length === 1) {
         const single = cardsRef.current.find((c) => c.id === deletableIds[0]);
@@ -6327,6 +6984,7 @@ export const Canvas: React.FC<CanvasProps> = ({
       if (!canEditRoom) return;
       if (isCardTranslationRunning(id)) return;
       const target = cardsRef.current.find((c) => c.id === id);
+      if (target && isCardInLockedSticker(target, cardsRef.current)) return;
       if (target?.type === 'sticker') {
         requestDeleteSticker(target);
         return;
@@ -6496,6 +7154,12 @@ export const Canvas: React.FC<CanvasProps> = ({
       const canvasX = (clientX - cRect.left - curCam.x) / curCam.scale;
       const canvasY = (clientY - cRect.top - curCam.y) / curCam.scale;
       const stickerId = findStickerAtCanvasCoords(canvasX, canvasY);
+      const hitSticker = stickerId
+        ? effectiveCardsRef.current.find((s) => s.id === stickerId && s.type === 'sticker' && !s.deleted_at)
+        : null;
+      if (hitSticker?.sticker_locked) {
+        return { type: 'forbidden' as const, stickerId };
+      }
 
       return {
         type: 'canvas' as const,
@@ -6649,7 +7313,12 @@ export const Canvas: React.FC<CanvasProps> = ({
       setActiveChecklistDrag(null);
 
       if (!drag || !drag.isDragging || !drag.target) return;
-      if (drag.target.type === 'forbidden') return;
+      if (drag.target.type === 'forbidden') {
+        if (drag.target.stickerId) {
+          showToast(t('toasts.stickerLocked'));
+        }
+        return;
+      }
 
       if (
         drag.target.type === 'item_slot' ||
@@ -6908,6 +7577,13 @@ export const Canvas: React.FC<CanvasProps> = ({
         const posX = Math.round(canvasX - 120);
         const posY = Math.round(canvasY - 20);
         const targetStickerId = findStickerAtCanvasCoords(canvasX, canvasY);
+        const targetSticker = targetStickerId
+          ? effectiveCardsRef.current.find((s) => s.id === targetStickerId && s.type === 'sticker' && !s.deleted_at)
+          : null;
+        if (targetSticker?.sticker_locked) {
+          showToast(t('toasts.stickerLocked'));
+          return;
+        }
 
         if (!Number.isFinite(posX) || !Number.isFinite(posY)) {
           showToast(t("toasts.couldNotDeterminePlace"));
@@ -6999,7 +7675,7 @@ export const Canvas: React.FC<CanvasProps> = ({
   // Card Dragging & Selection Handler (Figma-like unified flow)
   // ----------------------------------------------------
   const handleCardPointerDown = useCallback(
-    (e: React.PointerEvent, cardId: string) => {
+    (e: React.PointerEvent, rawCardId: string) => {
       // Only primary mouse/pointer button
       if (e.button !== 0) return;
 
@@ -7017,6 +7693,17 @@ export const Canvas: React.FC<CanvasProps> = ({
       }
 
       e.stopPropagation();
+
+      let cardId = rawCardId;
+      const rawCard = cardsRef.current.find((c) => c.id === rawCardId);
+      if (rawCard && rawCard.type !== 'sticker' && rawCard.sticker_id) {
+        const parentSticker = cardsRef.current.find(
+          (s) => s.id === rawCard.sticker_id && s.type === 'sticker' && !s.deleted_at
+        );
+        if (parentSticker?.sticker_locked) {
+          cardId = parentSticker.id;
+        }
+      }
 
       // In read-only viewer mode: only allow selection, no dragging
       if (!canEditRoom) {
@@ -7096,10 +7783,21 @@ export const Canvas: React.FC<CanvasProps> = ({
       for (const id of activeCardIds) {
         const c = preDragEffCards.find((card) => card.id === id);
         if (c && c.type === 'sticker') {
+          const pendingForSticker = freeformGrowthPendingRef.current.get(c.id);
+          if (pendingForSticker) {
+            window.clearTimeout(pendingForSticker.timer);
+            freeformGrowthPendingRef.current.delete(c.id);
+          }
           const members = preDragEffCards.filter(
             (m) => m.sticker_id === c.id && m.type !== 'sticker' && !m.deleted_at
           );
           members.forEach((m) => movingCardIds.add(m.id));
+        } else if (c?.sticker_id) {
+          const pendingForParent = freeformGrowthPendingRef.current.get(c.sticker_id);
+          if (pendingForParent) {
+            window.clearTimeout(pendingForParent.timer);
+            freeformGrowthPendingRef.current.delete(c.sticker_id);
+          }
         }
       }
 
@@ -7107,16 +7805,47 @@ export const Canvas: React.FC<CanvasProps> = ({
       const startClientY = e.clientY;
 
       const startPositions = new Map<string, { pos_x: number; pos_y: number }>();
+      let groupMinX = Infinity;
+      let groupMinY = Infinity;
+      let groupMaxX = -Infinity;
+      let groupMaxY = -Infinity;
+
       for (const c of preDragEffCards) {
         if (movingCardIds.has(c.id)) {
           startPositions.set(c.id, { pos_x: c.pos_x, pos_y: c.pos_y });
+          const isStk = c.type === 'sticker';
+          const cw = c.width || (isStk ? 480 : 240);
+          const ch = isStk
+            ? (c.height || (c.sticker_layout === 'column' ? 136 : 320))
+            : (measuredHeightsRef.current.get(c.id) || c.height || (c.type === 'task' ? 110 : 80));
+          if (c.pos_x < groupMinX) groupMinX = c.pos_x;
+          if (c.pos_y < groupMinY) groupMinY = c.pos_y;
+          if (c.pos_x + cw > groupMaxX) groupMaxX = c.pos_x + cw;
+          if (c.pos_y + ch > groupMaxY) groupMaxY = c.pos_y + ch;
         }
       }
       for (const pin of sharedPinsRef.current) {
         if (movingCardIds.has(pin.id)) {
           startPositions.set(pin.id, { pos_x: pin.pos_x, pos_y: pin.pos_y });
+          const pw = pin.width || 240;
+          const ph = measuredHeightsRef.current.get(pin.id) || pin.height || 160;
+          if (pin.pos_x < groupMinX) groupMinX = pin.pos_x;
+          if (pin.pos_y < groupMinY) groupMinY = pin.pos_y;
+          if (pin.pos_x + pw > groupMaxX) groupMaxX = pin.pos_x + pw;
+          if (pin.pos_y + ph > groupMaxY) groupMaxY = pin.pos_y + ph;
         }
       }
+
+      const dragGroupStartBox =
+        Number.isFinite(groupMinX) && Number.isFinite(groupMinY)
+          ? {
+              left: groupMinX,
+              top: groupMinY,
+              width: Math.max(1, groupMaxX - groupMinX),
+              height: Math.max(1, groupMaxY - groupMinY),
+            }
+          : null;
+      const dragSnapDisabledByCount = movingCardIds.size > SNAP_MAX_DRAG_OBJECTS;
 
       let hasMoved = false;
 
@@ -7278,6 +8007,11 @@ export const Canvas: React.FC<CanvasProps> = ({
         if (!hasMoved) {
           if (Math.hypot(screenDx, screenDy) >= 6) {
             hasMoved = true;
+            if (!dragSnapDisabledByCount) {
+              snapTargetsRef.current = buildRoomSnapTargets(movingCardIds);
+            } else {
+              snapTargetsRef.current = EMPTY_SNAP_TARGETS;
+            }
             if (!hasStickersOrPins && draggedNormalCards.length > 0) {
               dragLayoutLockRef.current = {
                 draggedIds: new Set(draggedNormalCards.map((c) => c.id)),
@@ -7296,8 +8030,44 @@ export const Canvas: React.FC<CanvasProps> = ({
 
         if (hasMoved) {
           const currentScale = transformRef.current.scale;
-          const canvasDx = Math.round(screenDx / currentScale);
-          const canvasDy = Math.round(screenDy / currentScale);
+          const rawCanvasDx = Math.round(screenDx / currentScale);
+          const rawCanvasDy = Math.round(screenDy / currentScale);
+
+          let isOverColumn = false;
+          if (draggedNormalCards.length > 0 && !hasStickersOrPins && canEditRoom && !activeCardDragHoverTargetRef.current) {
+            const primaryCard = draggedNormalCards.find((c) => c.id === cardId) || draggedNormalCards[0];
+            const pStart = startPositions.get(primaryCard.id);
+            const pEff = preDragEffMap.get(primaryCard.id);
+            if (pStart) {
+              const rawCenterX = pStart.pos_x + rawCanvasDx + (pEff?.width || primaryCard.width || 240) / 2;
+              const rawCenterY = pStart.pos_y + rawCanvasDy + (pEff?.height || primaryCard.height || 72) / 2;
+              const rawTempMoved = new Map<string, { pos_x: number; pos_y: number }>();
+              startPositions.forEach((st, cId) => {
+                rawTempMoved.set(cId, { pos_x: st.pos_x + rawCanvasDx, pos_y: st.pos_y + rawCanvasDy });
+              });
+              const rawColTarget = resolveColumnTarget(moveEv, rawCenterX, rawCenterY, rawTempMoved);
+              if (rawColTarget && !rawColTarget.sticker.sticker_locked) {
+                isOverColumn = true;
+              }
+            }
+          }
+
+          let canvasDx = rawCanvasDx;
+          let canvasDy = rawCanvasDy;
+          if (!moveEv.altKey && !dragSnapDisabledByCount && !isOverColumn && dragGroupStartBox) {
+            const snapRes = snapDragGroup(
+              dragGroupStartBox,
+              rawCanvasDx,
+              rawCanvasDy,
+              snapTargetsRef.current,
+              SNAP_SCREEN_THRESHOLD_PX / (currentScale > 0 ? currentScale : 1)
+            );
+            canvasDx = snapRes.dx;
+            canvasDy = snapRes.dy;
+            updateSnapGuidesDOM(snapRes.xGuide, snapRes.yGuide);
+          } else {
+            hideSnapGuides();
+          }
 
           // Move card/sticker DOM wrappers directly without React re-render
           movingCardIds.forEach((mId) => {
@@ -7608,13 +8378,18 @@ export const Canvas: React.FC<CanvasProps> = ({
               const curCenterX = curX + (pEff?.width || primaryCard.width || 240) / 2;
               const curCenterY = curY + (pEff?.height || primaryCard.height || 72) / 2;
               const colTarget = resolveColumnTarget(moveEv, curCenterX, curCenterY, tempMoved);
-              const candidateId = colTarget
+              const rawCandidateId = colTarget
                 ? colTarget.sticker.id
                 : findStickerUnderPoint(curCenterX, curCenterY, tempMoved);
+              const candidateSticker = rawCandidateId
+                ? preDragEffCards.find((s) => s.id === rawCandidateId && s.type === 'sticker')
+                : null;
+              const isCandidateLocked = Boolean(candidateSticker?.sticker_locked);
+              const candidateId = isCandidateLocked ? null : rawCandidateId;
               setHighlightedStickerId((prev) => (prev === candidateId ? prev : candidateId));
 
               if (candidateId) {
-                const targetSticker = preDragEffCards.find((s) => s.id === candidateId && s.type === 'sticker');
+                const targetSticker = candidateSticker;
                 if (targetSticker && targetSticker.sticker_layout !== 'column') {
                   const bounds = computeExpandedStickerBounds(
                     targetSticker,
@@ -7647,7 +8422,7 @@ export const Canvas: React.FC<CanvasProps> = ({
                 setDragProjectedBounds(null);
               }
 
-              if (canEditRoom && colTarget && !activeCardDragHoverTargetRef.current) {
+              if (canEditRoom && colTarget && !isCandidateLocked && !activeCardDragHoverTargetRef.current) {
                 const ind = computeColumnInsertion(colTarget.sticker, colTarget.refY);
                 const isEndOfColumn = ind.insertIndex === ind.nonDragged.length;
                 setColumnDropIndicator((prev) =>
@@ -7708,6 +8483,8 @@ export const Canvas: React.FC<CanvasProps> = ({
         window.removeEventListener('pointerup', handlePointerUp);
         window.removeEventListener('pointercancel', handlePointerUp);
         dragLayoutLockRef.current = null;
+        hideSnapGuides();
+        snapTargetsRef.current = EMPTY_SNAP_TARGETS;
         draggingCardIdsRef.current.clear();
         setDraggingCardIds(new Set());
         setHighlightedStickerId(null);
@@ -7896,8 +8673,45 @@ export const Canvas: React.FC<CanvasProps> = ({
         const currentScale = transformRef.current.scale;
         const screenDx = upEv.clientX - startClientX;
         const screenDy = upEv.clientY - startClientY;
-        const canvasDx = Math.round(screenDx / currentScale);
-        const canvasDy = Math.round(screenDy / currentScale);
+        const rawCanvasDx = Math.round(screenDx / currentScale);
+        const rawCanvasDy = Math.round(screenDy / currentScale);
+
+        let isUpOverColumn = false;
+        if (draggedNormalCards.length > 0 && !hasStickersOrPins && canEditRoom) {
+          const primaryCard = draggedNormalCards.find((c) => c.id === cardId) || draggedNormalCards[0];
+          const pStart = startPositions.get(primaryCard.id);
+          const pEff = preDragEffMap.get(primaryCard.id);
+          if (pStart) {
+            const rawCenterX = pStart.pos_x + rawCanvasDx + (pEff?.width || primaryCard.width || 240) / 2;
+            const rawCenterY = pStart.pos_y + rawCanvasDy + (pEff?.height || primaryCard.height || 72) / 2;
+            const rawTempMoved = new Map<string, { pos_x: number; pos_y: number }>();
+            startPositions.forEach((st, cId) => {
+              rawTempMoved.set(cId, { pos_x: st.pos_x + rawCanvasDx, pos_y: st.pos_y + rawCanvasDy });
+            });
+            const rawColTarget = resolveColumnTarget(upEv, rawCenterX, rawCenterY, rawTempMoved);
+            if (rawColTarget && !rawColTarget.sticker.sticker_locked) {
+              isUpOverColumn = true;
+            }
+          }
+        }
+
+        let canvasDx = rawCanvasDx;
+        let canvasDy = rawCanvasDy;
+        if (!upEv.altKey && !dragSnapDisabledByCount && !isUpOverColumn && dragGroupStartBox) {
+          const upSnapTargets =
+            snapTargetsRef.current.xLines.length > 0 || snapTargetsRef.current.yLines.length > 0
+              ? snapTargetsRef.current
+              : buildRoomSnapTargets(movingCardIds);
+          const snapRes = snapDragGroup(
+            dragGroupStartBox,
+            rawCanvasDx,
+            rawCanvasDy,
+            upSnapTargets,
+            SNAP_SCREEN_THRESHOLD_PX / (currentScale > 0 ? currentScale : 1)
+          );
+          canvasDx = snapRes.dx;
+          canvasDy = snapRes.dy;
+        }
 
         if (canvasDx === 0 && canvasDy === 0) {
           clearDragDomTransforms();
@@ -7941,6 +8755,11 @@ export const Canvas: React.FC<CanvasProps> = ({
             const dropSticker = dropColTarget?.sticker || null;
 
             if (dropSticker && dropColTarget) {
+              if (dropSticker.sticker_locked) {
+                clearDragDomTransforms();
+                showToast(t('toasts.stickerLocked'));
+                return;
+              }
               const targetListMeta = checklistStickerMapRef.current.get(dropSticker.id);
               const { nonDragged, insertIndex } = computeColumnInsertion(dropSticker, dropColTarget.refY);
               const sortedDragged = sortColumnMembers(draggedNormalCards);
@@ -8187,6 +9006,35 @@ export const Canvas: React.FC<CanvasProps> = ({
         }
 
         if (!handledColumnDrop) {
+          let blockedByLockedSticker = false;
+          startPositions.forEach((start, cId) => {
+            if (blockedByLockedSticker) return;
+            const isPin = sharedPinsRef.current.some((p) => p.id === cId || p.room_access_id === cId);
+            if (isPin) return;
+            const cardObj = preDragRawCardsMap.get(cId);
+            if (!cardObj || cardObj.type === 'sticker') return;
+            const preEff = preDragEffMap.get(cId);
+            const cardW = preEff?.width || cardObj.width || 240;
+            const cardH = preEff?.height || cardObj.height || 72;
+            const centerX = start.pos_x + canvasDx + cardW / 2;
+            const centerY = start.pos_y + canvasDy + cardH / 2;
+            const targetStickerId = findStickerUnderPoint(centerX, centerY, finalPositions);
+            if (!targetStickerId) return;
+            const targetStickerObj = preDragRawCardsMap.get(targetStickerId);
+            if (
+              targetStickerObj?.sticker_locked &&
+              (!movingCardIds.has(targetStickerId) || cardObj.sticker_id !== targetStickerId)
+            ) {
+              blockedByLockedSticker = true;
+            }
+          });
+
+          if (blockedByLockedSticker) {
+            clearDragDomTransforms();
+            showToast(t('toasts.stickerLocked'));
+            return;
+          }
+
           startPositions.forEach((start, cId) => {
             const newX = start.pos_x + canvasDx;
             const newY = start.pos_y + canvasDy;
@@ -9025,7 +9873,9 @@ export const Canvas: React.FC<CanvasProps> = ({
   );
 
   const handleMoveCardsUp = useCallback(() => {
-    const selected = cards.filter((c) => selectedCardIds.has(c.id) || c.id === selectedCardId);
+    const selected = cards.filter(
+      (c) => (selectedCardIds.has(c.id) || c.id === selectedCardId) && !isCardInLockedSticker(c, cards)
+    );
     if (!canMoveUp || selected.length === 0 || !currentRoomId || !parentBreadcrumb?.roomId) return;
 
     const selectedStickers = selected.filter((c) => c.type === 'sticker');
@@ -9245,6 +10095,7 @@ export const Canvas: React.FC<CanvasProps> = ({
     handleUndo,
     updateParentChecklistStickerIds,
     checkActionLogState,
+    isCardInLockedSticker,
     t,
   ]);
 
@@ -9660,9 +10511,12 @@ export const Canvas: React.FC<CanvasProps> = ({
           return;
         }
         e.preventDefault();
-        const allIds = new Set(cardsRef.current.map((c) => c.id));
+        const selectableCards = cardsRef.current.filter(
+          (c) => !isCardInLockedSticker(c, cardsRef.current)
+        );
+        const allIds = new Set(selectableCards.map((c) => c.id));
         setSelectedCardIds(allIds);
-        setSelectedCardId(cardsRef.current[0]?.id || null);
+        setSelectedCardId(selectableCards[0]?.id || null);
         return;
       }
 
@@ -9825,9 +10679,20 @@ export const Canvas: React.FC<CanvasProps> = ({
     canvasX: number,
     canvasY: number,
     stickerId: string | null,
-    onSuccess?: (createdCount: number) => void
+    onSuccess?: (createdCount: number) => void,
+    userComment?: string | null
   ) => {
     if (!currentRoomId || files.length === 0) return;
+
+    if (stickerId) {
+      const targetStickerObj = effectiveCardsRef.current.find(
+        (s) => s.id === stickerId && s.type === 'sticker' && !s.deleted_at
+      );
+      if (targetStickerObj?.sticker_locked) {
+        showToast(t('toasts.stickerLocked'));
+        return;
+      }
+    }
 
     // First card centered at drop point (card dimensions 240x160)
     const startX = Math.round(canvasX - 120);
@@ -10067,6 +10932,7 @@ export const Canvas: React.FC<CanvasProps> = ({
             fileBase64: item?.data?.fileBase64,
             contentType: item?.data?.content_type,
             roomId: currentRoomId,
+            userComment,
           }).catch((err) => {
             console.warn(`triggerAttachmentProcess failed for attachment ${attId}:`, err);
             locallyProcessingAttIdsRef.current.delete(attId);
@@ -10140,6 +11006,15 @@ export const Canvas: React.FC<CanvasProps> = ({
     }
 
     const targetStickerId = findStickerAtCanvasCoords(canvasX, canvasY);
+    const targetStickerObj = targetStickerId
+      ? effectiveCardsRef.current.find((s) => s.id === targetStickerId && s.type === 'sticker' && !s.deleted_at)
+      : null;
+    if (targetStickerObj?.sticker_locked) {
+      e.dataTransfer.dropEffect = 'none';
+      if (highlightedStickerId) setHighlightedStickerId(null);
+      if (canvasFileDragOver) setCanvasFileDragOver(null);
+      return;
+    }
     setHighlightedStickerId(targetStickerId);
 
     setCanvasFileDragOver({
@@ -10180,8 +11055,28 @@ export const Canvas: React.FC<CanvasProps> = ({
     const canvasY = Math.round((clientY - curTrDrop.y) / curTrDrop.scale);
 
     const targetStickerId = findStickerAtCanvasCoords(canvasX, canvasY);
+    const targetStickerObj = targetStickerId
+      ? effectiveCardsRef.current.find((s) => s.id === targetStickerId && s.type === 'sticker' && !s.deleted_at)
+      : null;
+    if (targetStickerObj?.sticker_locked) {
+      showToast(t('toasts.stickerLocked'));
+      return;
+    }
 
-    await handleBatchCreateMediaFiles(droppedFiles, canvasX, canvasY, targetStickerId);
+    const MAX_FILE_SIZE = 50 * 1024 * 1024;
+    const validFiles = droppedFiles.filter((f) => f.size <= MAX_FILE_SIZE);
+    const oversizedFiles = droppedFiles.filter((f) => f.size > MAX_FILE_SIZE);
+    if (oversizedFiles.length > 0) {
+      showToast(t('toasts.uploadOversizedError', { files: oversizedFiles.map((f) => f.name).join(', ') }));
+    }
+    if (validFiles.length === 0) return;
+
+    setPendingCanvasUploadComment({
+      files: validFiles,
+      canvasX,
+      canvasY,
+      stickerId: targetStickerId,
+    });
   };
 
   // Global capture listeners to guarantee ghost preview is dismissed on any drop, dragend, or when hovering cards
@@ -10274,6 +11169,7 @@ export const Canvas: React.FC<CanvasProps> = ({
 
       let isGoogleTable = false;
       let pastedText = '';
+      const hasRealClipboardFiles = files.length > 0;
 
       if (files.length === 0) {
         pastedText = (clipboardData.getData('text/plain') || clipboardData.getData('text') || '').trim();
@@ -10325,6 +11221,11 @@ export const Canvas: React.FC<CanvasProps> = ({
 
       // Destination A: Exactly one normal card is selected
       if (singleTargetCard) {
+        if (isCardInLockedSticker(singleTargetCard, cardsRef.current)) {
+          showToast(t('toasts.stickerLocked'));
+          return;
+        }
+
         if (isGoogleTable) {
           try {
             const supabase = getSupabase();
@@ -10345,6 +11246,7 @@ export const Canvas: React.FC<CanvasProps> = ({
               showToast(data.error ? translateDbError(data.error) : t('toasts.tableAttachError'));
               return;
             }
+            markCardLocalEdit(singleTargetCard.id);
             await reloadCurrentRoomCards();
             checkActionLogState();
             showToast(t('toasts.insertedIntoTarget', { title: singleTargetCard.title || t('card.card', { defaultValue: 'card' }) }), handleUndo);
@@ -10354,7 +11256,6 @@ export const Canvas: React.FC<CanvasProps> = ({
           return;
         }
 
-        // Attach files sequentially to singleTargetCard (images NOT cropped)
         const MAX_FILE_SIZE = 50 * 1024 * 1024;
         const validFiles = files.filter((f) => f.size <= MAX_FILE_SIZE);
         const oversized = files.filter((f) => f.size > MAX_FILE_SIZE);
@@ -10363,19 +11264,95 @@ export const Canvas: React.FC<CanvasProps> = ({
         }
         if (validFiles.length === 0) return;
 
-        try {
-          for (const f of validFiles) {
-            await uploadCardAttachment(singleTargetCard.id, f, f.name, null);
+        const runPasteIntoCard = async (
+          mode: 'direct' | 'cover' | 'inside',
+          targetCard: Card,
+          filesToUpload: File[],
+          userComment?: string | null
+        ) => {
+          try {
+            markCardLocalEdit(targetCard.id);
+            const commentOpt = userComment?.trim() ? { userComment: userComment.trim() } : {};
+            if (mode === 'inside') {
+              for (const f of filesToUpload) {
+                await uploadCardAttachment(targetCard.id, f, f.name, null, { forceInside: true, ...commentOpt });
+              }
+            } else if (mode === 'cover') {
+              const latestCard = cardsRef.current.find((c) => c.id === targetCard.id) || targetCard;
+              const parsedExisting = latestCard.body ? parseCardContent(latestCard.body) : null;
+              const hasExistingCover = Boolean(
+                (latestCard.attachments && latestCard.attachments.length > 0) ||
+                  latestCard.media ||
+                  (parsedExisting && parsedExisting.attachments.length > 0)
+              );
+              const firstFile = filesToUpload[0];
+              if (hasExistingCover) {
+                await replaceCardCover(targetCard.id, firstFile, firstFile.name, commentOpt);
+              } else {
+                await uploadCardAttachment(targetCard.id, firstFile, firstFile.name, null, commentOpt);
+              }
+              for (const f of filesToUpload.slice(1)) {
+                await uploadCardAttachment(targetCard.id, f, f.name, null, { forceInside: true, ...commentOpt });
+              }
+            } else {
+              for (const f of filesToUpload) {
+                await uploadCardAttachment(targetCard.id, f, f.name, null, commentOpt);
+              }
+            }
+            markCardLocalEdit(targetCard.id);
+            await reloadCurrentRoomCards();
+            checkActionLogState();
+            showToast(
+              t('toasts.insertedIntoTarget', {
+                title: targetCard.title || t('card.card', { defaultValue: 'card' }),
+              }),
+              handleUndo
+            );
+          } catch (err: any) {
+            console.error('Failed to attach files to card:', err);
+            if (!(err?.status === 401 || err?.status === 403 || err?.status === 413)) {
+              showToast(
+                err?.isUserFacing
+                  ? err.message
+                  : err?.message
+                  ? `${t('toasts.tableAttachError')}: ${translateDbError(err)}`
+                  : t('toasts.tableAttachError')
+              );
+            }
           }
-          await reloadCurrentRoomCards();
-          checkActionLogState();
-          showToast(t('toasts.insertedIntoTarget', { title: singleTargetCard.title || t('card.card', { defaultValue: 'card' }) }), handleUndo);
-        } catch (err: any) {
-          console.error('Failed to attach files to card:', err);
-          if (!(err?.status === 401 || err?.status === 403 || err?.status === 413)) {
-            showToast(err?.isUserFacing ? err.message : (err?.message ? `${t('toasts.tableAttachError')}: ${translateDbError(err)}` : t('toasts.tableAttachError')));
-          }
+        };
+
+        if (!hasRealClipboardFiles) {
+          await runPasteIntoCard('direct', singleTargetCard, validFiles);
+          return;
         }
+
+        const targetCardSnapshot = singleTargetCard;
+        setConfirmDialog({
+          isOpen: true,
+          title: t('paste.whereToPasteTitle'),
+          message: t('paste.whereToPasteMessage', {
+            title: targetCardSnapshot.title || t('common.untitled'),
+            count: validFiles.length,
+          }),
+          confirmLabel: t('paste.asCover'),
+          secondaryLabel: t('paste.insideCard'),
+          cancelLabel: t('common.cancel'),
+          isDestructive: false,
+          secondaryIsDestructive: false,
+          showCommentInput: true,
+          onConfirm: (comment) => {
+            setConfirmDialog(null);
+            void runPasteIntoCard('cover', targetCardSnapshot, validFiles, comment);
+          },
+          onSecondary: (comment) => {
+            setConfirmDialog(null);
+            void runPasteIntoCard('inside', targetCardSnapshot, validFiles, comment);
+          },
+          onCancel: () => {
+            setConfirmDialog(null);
+          },
+        });
         return;
       }
 
@@ -10389,6 +11366,13 @@ export const Canvas: React.FC<CanvasProps> = ({
       const canvasX = Math.round((clientX - transformRef.current.x) / transformRef.current.scale);
       const canvasY = Math.round((clientY - transformRef.current.y) / transformRef.current.scale);
       const targetStickerId = findStickerAtCanvasCoords(canvasX, canvasY);
+      const targetStickerObj = targetStickerId
+        ? effectiveCardsRef.current.find((s) => s.id === targetStickerId && s.type === 'sticker' && !s.deleted_at)
+        : null;
+      if (targetStickerObj?.sticker_locked) {
+        showToast(t('toasts.stickerLocked'));
+        return;
+      }
 
       if (isGoogleTable) {
         try {
@@ -10443,6 +11427,9 @@ export const Canvas: React.FC<CanvasProps> = ({
     showToast,
     reloadCurrentRoomCards,
     checkActionLogState,
+    markCardLocalEdit,
+    isCardInLockedSticker,
+    t,
   ]);
 
   // Stable callbacks for CardItem and StickerItem to ensure React.memo effectiveness
@@ -10850,9 +11837,16 @@ export const Canvas: React.FC<CanvasProps> = ({
                   canEdit={canEditRoom}
                   onPointerDown={handleCardPointerDown}
                   onResizeEnd={handleResizeEnd}
+                  onResizeSnapStart={handleResizeSnapStart}
+                  onResizeSnapMove={handleResizeSnapMove}
+                  onResizeSnapEnd={handleResizeSnapEnd}
                   onUpdateCardFields={handleUpdateCardFields}
                   onChangeLayout={handleSetStickerLayout}
                   onAddCardToColumn={handleAddCardToColumn}
+                  onFitToContent={handleFitStickerToContent}
+                  externalEditNonce={
+                    editingStickerRequest?.stickerId === sticker.id ? editingStickerRequest.nonce : 0
+                  }
                   onDelete={handleDeleteCard}
                   minWidth={minW}
                   minHeight={minH}
@@ -10915,82 +11909,93 @@ export const Canvas: React.FC<CanvasProps> = ({
           )}
 
           {/* 2. Normal Cards Layer */}
-          {visibleNormalCards.map((card) => {
-            const parentSticker = card.sticker_id ? stickerById.get(card.sticker_id) : undefined;
-            const inColumn = Boolean(parentSticker && parentSticker.sticker_layout === 'column');
-            const columnMemberWidth = inColumn
-              ? Math.max(COLUMN_MIN_WIDTH, parentSticker!.width || 480) - STICKER_PADDING * 2
-              : undefined;
-            const isSelected = selectedCardIds.has(card.id) || selectedCardId === card.id;
-            const isCardDragging = draggingCardIds.has(card.id);
-            const isCardEditing = editingCardIds.has(card.id) || newlyCreatedCardId === card.id;
-            const shouldRenderLite =
-              isLiteZoomMode && !isSelected && !isCardDragging && !isCardEditing;
+          {(() => {
+            const currentRoomMembers = currentRoomId ? (roomsMembers[currentRoomId] || EMPTY_ARRAY) : EMPTY_ARRAY;
+            return visibleNormalCards.map((card) => {
+              const parentSticker = card.sticker_id ? stickerById.get(card.sticker_id) : undefined;
+              const inColumn = Boolean(parentSticker && parentSticker.sticker_layout === 'column');
+              const columnMemberWidth = inColumn
+                ? Math.max(COLUMN_MIN_WIDTH, parentSticker!.width || 480) - STICKER_PADDING * 2
+                : undefined;
+              const isSelected = selectedCardIds.has(card.id) || selectedCardId === card.id;
+              const isCardDragging = draggingCardIds.has(card.id);
+              const isCardEditing = editingCardIds.has(card.id) || newlyCreatedCardId === card.id;
+              const shouldRenderLite =
+                isLiteZoomMode && !isSelected && !isCardDragging && !isCardEditing;
+              const cardRoomMembers =
+                card.type === 'sticker' || (card.checklist_parent_id && !card.child_room_id)
+                  ? EMPTY_ARRAY
+                  : card.child_room_id
+                    ? (roomsMembers[card.child_room_id] || EMPTY_ARRAY)
+                    : currentRoomMembers;
 
-            return (
-              <div
-                key={card.id}
-                id={`drag-wrap-${card.id}`}
-                style={isCardDragging ? { position: 'relative', zIndex: 35 } : undefined}
-              >
-                {shouldRenderLite ? (
-                  <CardLite
-                    card={card}
-                    userId={userId}
-                    columnWidth={columnMemberWidth}
-                    measuredHeight={measuredHeightsRef.current.get(card.id)}
-                    measuredImageAspect={measuredImageAspectsRef.current.get(card.id)}
-                    insideCount={
-                      card.child_room_id ? (roomPreviews[card.child_room_id]?.totalCount ?? 0) : 0
-                    }
-                    insideMediaCount={
-                      card.child_room_id
-                        ? Math.min(roomPreviews[card.child_room_id]?.mediaItems?.length ?? 0, 4)
-                        : 0
-                    }
-                    labels={labels}
-                    isHighlighted={highlightedCardIds.has(card.id)}
-                    hasArrivalHighlight={arrivalHighlightCardIds.has(card.id)}
-                    isReducedMotionHighlight={isReducedMotionArrival}
-                    isSemiTransparent={confirmingCardDropIds.has(card.id)}
-                    isPositionTransitioning={animatingCardIds.has(card.id)}
-                    isStickerCaptureHighlighted={stickerCaptureHighlightIds.has(card.id)}
-                    onCardPointerDown={handleCardPointerDown}
-                    onOpenRoom={handleOpenRoom}
-                  />
-                ) : (
-                  <CardItem
-                    card={card}
-                    currentRoomId={currentRoomId}
-                    scaleRef={scaleRef}
-                    profiles={roomMembers}
-                    isOfflineDemo={isOfflineDemo}
-                    userId={userId}
-                    canEdit={canEditRoom}
-                    isSelected={isSelected}
-                    isMultiSelected={selectedCardIds.size > 1 && selectedCardIds.has(card.id)}
-                    isHighlighted={highlightedCardIds.has(card.id)}
-                    hasArrivalHighlight={arrivalHighlightCardIds.has(card.id)}
-                    isReducedMotionHighlight={isReducedMotionArrival}
-                    autoSelectTitle={newlyCreatedCardId === card.id}
-                    existingCards={cards}
-                    labels={labels}
-                    onCreateLabel={handleCreateLabel}
-                    onDeleteLabel={handleDeleteLabel}
-                    onUpdateLabel={handleUpdateCardLabel}
-                    onShowToast={showToast}
-                    onUndoAction={handleUndo}
-                    onCardPointerDown={handleCardPointerDown}
-                    isDragging={isCardDragging}
-                    onResizeEnd={handleResizeEnd}
-                    onContentChange={handleContentChange}
-                    onUpdateCardFields={handleUpdateCardFields}
-                    onDelete={handleDeleteCard}
-                    onOpenRoom={handleOpenRoom}
-                    onPreloadRoom={preloadRoom}
-                    roomPreview={card.child_room_id ? roomPreviews[card.child_room_id] : null}
-                    roomMembers={card.child_room_id ? (roomsMembers[card.child_room_id] || EMPTY_ARRAY) : EMPTY_ARRAY}
-                    onPreviewMedia={handlePreviewMedia}
+              return (
+                <div
+                  key={card.id}
+                  id={`drag-wrap-${card.id}`}
+                  style={isCardDragging ? { position: 'relative', zIndex: 35 } : undefined}
+                >
+                  {shouldRenderLite ? (
+                    <CardLite
+                      card={card}
+                      userId={userId}
+                      columnWidth={columnMemberWidth}
+                      measuredHeight={measuredHeightsRef.current.get(card.id)}
+                      measuredImageAspect={measuredImageAspectsRef.current.get(card.id)}
+                      insideCount={
+                        card.child_room_id ? (roomPreviews[card.child_room_id]?.totalCount ?? 0) : 0
+                      }
+                      insideMediaCount={
+                        card.child_room_id
+                          ? Math.min(roomPreviews[card.child_room_id]?.mediaItems?.length ?? 0, 4)
+                          : 0
+                      }
+                      labels={labels}
+                      isHighlighted={highlightedCardIds.has(card.id)}
+                      hasArrivalHighlight={arrivalHighlightCardIds.has(card.id)}
+                      isReducedMotionHighlight={isReducedMotionArrival}
+                      isSemiTransparent={confirmingCardDropIds.has(card.id)}
+                      isPositionTransitioning={animatingCardIds.has(card.id)}
+                      isStickerCaptureHighlighted={stickerCaptureHighlightIds.has(card.id)}
+                      onCardPointerDown={handleCardPointerDown}
+                      onOpenRoom={handleOpenRoom}
+                    />
+                  ) : (
+                    <CardItem
+                      card={card}
+                      currentRoomId={currentRoomId}
+                      scaleRef={scaleRef}
+                      profiles={roomMembers}
+                      isOfflineDemo={isOfflineDemo}
+                      userId={userId}
+                      canEdit={canEditRoom}
+                      isSelected={isSelected}
+                      isMultiSelected={selectedCardIds.size > 1 && selectedCardIds.has(card.id)}
+                      isHighlighted={highlightedCardIds.has(card.id)}
+                      hasArrivalHighlight={arrivalHighlightCardIds.has(card.id)}
+                      isReducedMotionHighlight={isReducedMotionArrival}
+                      autoSelectTitle={newlyCreatedCardId === card.id}
+                      existingCards={cards}
+                      labels={labels}
+                      onCreateLabel={handleCreateLabel}
+                      onDeleteLabel={handleDeleteLabel}
+                      onUpdateLabel={handleUpdateCardLabel}
+                      onShowToast={showToast}
+                      onUndoAction={handleUndo}
+                      onCardPointerDown={handleCardPointerDown}
+                      isDragging={isCardDragging}
+                      onResizeEnd={handleResizeEnd}
+                      onResizeSnapStart={handleResizeSnapStart}
+                      onResizeSnapMove={handleResizeSnapMove}
+                      onResizeSnapEnd={handleResizeSnapEnd}
+                      onContentChange={handleContentChange}
+                      onUpdateCardFields={handleUpdateCardFields}
+                      onDelete={handleDeleteCard}
+                      onOpenRoom={handleOpenRoom}
+                      onPreloadRoom={preloadRoom}
+                      roomPreview={card.child_room_id ? roomPreviews[card.child_room_id] : null}
+                      roomMembers={cardRoomMembers}
+                      onPreviewMedia={handlePreviewMedia}
                     onReloadRoom={reloadCurrentRoomCards}
                     onRequestRoomSnapshot={handleRequestRoomSnapshot}
                     capturedSnapshotBlob={capturedSnapshotBlob}
@@ -11005,14 +12010,17 @@ export const Canvas: React.FC<CanvasProps> = ({
                     columnWidth={columnMemberWidth}
                     onColumnHeight={handleColumnHeight}
                     onMeasuredHeight={handleCardMeasuredHeight}
+                    onLocalCardEdit={markCardLocalEdit}
                     onImageAspect={handleCardImageAspect}
                     onAttachmentsLoaded={handleAttachmentsLoaded}
                     isStickerCaptureHighlighted={stickerCaptureHighlightIds.has(card.id)}
+                    isParentStickerLocked={Boolean(parentSticker?.sticker_locked)}
                   />
                 )}
               </div>
-            );
-          })}
+              );
+            });
+          })()}
 
           {/* Column Drop Insertion Line Indicator (hidden when dropping into end slot) */}
           {columnDropIndicator && !columnDropIndicator.isEndOfColumn && (
@@ -11142,6 +12150,9 @@ export const Canvas: React.FC<CanvasProps> = ({
                     onSelect={handleSelectSharedPin}
                     onMoveEnd={handleSharedPinMoveEnd}
                     onResizeEnd={handleSharedPinResizeEnd}
+                    onResizeSnapStart={handleResizeSnapStart}
+                    onResizeSnapMove={handleResizeSnapMove}
+                    onResizeSnapEnd={handleResizeSnapEnd}
                     onContentChange={handleSharedPinContentChange}
                     onUpdateCardFields={handleSharedPinUpdateCardFields}
                     onDelete={handleDeleteSharedPin}
@@ -11237,6 +12248,32 @@ export const Canvas: React.FC<CanvasProps> = ({
             })()}
         </div>
       </div>
+
+      {/* Alignment Snap Guide Overlay (1px screen lines in #ff3b6b, updated via DOM refs) */}
+      <div
+        ref={snapGuideVRef}
+        data-snap-guide="v"
+        style={{
+          display: 'none',
+          position: 'absolute',
+          pointerEvents: 'none',
+          zIndex: 36,
+          backgroundColor: '#ff3b6b',
+          width: '1px',
+        }}
+      />
+      <div
+        ref={snapGuideHRef}
+        data-snap-guide="h"
+        style={{
+          display: 'none',
+          position: 'absolute',
+          pointerEvents: 'none',
+          zIndex: 36,
+          backgroundColor: '#ff3b6b',
+          height: '1px',
+        }}
+      />
 
       {/* Room Snapshot Viewfinder Mode */}
       {isSnapshotMode && (
@@ -11939,6 +12976,7 @@ export const Canvas: React.FC<CanvasProps> = ({
           isDestructive={confirmDialog.isDestructive}
           secondaryLabel={confirmDialog.secondaryLabel}
           secondaryIsDestructive={confirmDialog.secondaryIsDestructive}
+          showCommentInput={confirmDialog.showCommentInput}
           onConfirm={confirmDialog.onConfirm}
           onSecondary={confirmDialog.onSecondary}
           onCancel={() => {
@@ -11950,6 +12988,40 @@ export const Canvas: React.FC<CanvasProps> = ({
           }}
         />
       )}
+
+      {/* Pre-upload Comment Dialog for canvas file drops */}
+      <UploadCommentDialog
+        isOpen={Boolean(pendingCanvasUploadComment)}
+        fileCount={pendingCanvasUploadComment?.files.length ?? 0}
+        onApply={(comment) => {
+          const pending = pendingCanvasUploadComment;
+          setPendingCanvasUploadComment(null);
+          if (pending) {
+            void handleBatchCreateMediaFiles(
+              pending.files,
+              pending.canvasX,
+              pending.canvasY,
+              pending.stickerId,
+              undefined,
+              comment
+            );
+          }
+        }}
+        onSkip={() => {
+          const pending = pendingCanvasUploadComment;
+          setPendingCanvasUploadComment(null);
+          if (pending) {
+            void handleBatchCreateMediaFiles(
+              pending.files,
+              pending.canvasX,
+              pending.canvasY,
+              pending.stickerId,
+              undefined,
+              null
+            );
+          }
+        }}
+      />
 
       {/* Toast Notification Banner */}
       {toastState && (

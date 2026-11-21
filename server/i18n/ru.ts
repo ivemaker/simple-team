@@ -230,6 +230,17 @@ export const ru: TranslationDict = {
   'attachment.type_video': 'Видео',
   'attachment.type_pdf': 'PDF документ',
   'attachment.type_file': 'Файл',
+  'attachment.desc_with_size': '{{kind}}, {{size}}',
+  'attachment.kind_3d': '3D-модель ({{ext}})',
+  'attachment.kind_archive': 'Архив ({{ext}})',
+  'attachment.kind_disk_image': 'Образ диска ({{ext}})',
+  'attachment.kind_app': 'Программа ({{ext}})',
+  'attachment.kind_file_ext': 'Файл ({{ext}})',
+  'attachment.kind_file': 'Файл',
+  'size.b': 'Б',
+  'size.kb': 'КБ',
+  'size.mb': 'МБ',
+  'size.gb': 'ГБ',
 
   // Checklist operations
   'checklist.target_not_found': 'Карточка для обновления чек-листа не найдена.',
@@ -320,6 +331,8 @@ export const ru: TranslationDict = {
   'sticker.moved_already_there': 'Все указанные карточки уже находятся в стикере «{{title}}».',
   'sticker.moved_already_canvas': 'Все указанные карточки уже находятся на холсте вне стикеров.',
   'sticker.move_failed': 'Не удалось переместить карточки: {{message}}',
+  'sticker.locked_target': 'стикер «{{title}}» закрыт замком.',
+  'sticker.locked_skipped': 'Пропущено ({{count}}): стикер {{titles}} закрыт замком.',
 
   // Move cards up
   'move_up.no_cards': 'Укажите карточки или стикер для переноса наверх.',

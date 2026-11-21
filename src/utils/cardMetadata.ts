@@ -133,3 +133,26 @@ export function isStaticImageFile(file: File): boolean {
   return type.startsWith('image/') || Boolean(name.match(/\.(png|jpe?g|webp|avif|bmp)$/));
 }
 
+/**
+ * Checks if an attachment is a PDF document
+ */
+export function isPdfAttachment(att: CardAttachment | null | undefined): boolean {
+  if (!att) return false;
+  const type = (att.type || '').toLowerCase().split(';')[0].trim();
+  if (type === 'application/pdf' || type.includes('pdf')) return true;
+  const name = (att.name || '').toLowerCase().trim();
+  return name.endsWith('.pdf');
+}
+
+/**
+ * Checks if an attachment is a 3D GLB model
+ */
+export function isGlbAttachment(att: CardAttachment | null | undefined): boolean {
+  if (!att) return false;
+  const type = (att.type || '').toLowerCase().split(';')[0].trim();
+  if (type === 'model/gltf-binary') return true;
+  const name = (att.name || '').toLowerCase().trim();
+  return name.endsWith('.glb');
+}
+
+
