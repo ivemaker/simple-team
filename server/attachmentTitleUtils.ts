@@ -8,7 +8,7 @@ const UUID_REGEX =
   /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
 
 const TRAILING_FILE_EXT_REGEX =
-  /\.(?:jpe?g|png|webp|gif|bmp|svg|heic|pdf|txt|md|mp3|wav|ogg|opus|webm|m4a|aac|flac|csv|xlsx?|docx?)$/i;
+  /\.(?:jpe?g|png|webp|gif|bmp|svg|heic|pdf|txt|md|mp3|wav|ogg|opus|webm|m4a|aac|flac|mp4|mov|m4v|mpe?g|avi|mkv|csv|xlsx?|docx?|glb|gltf|zip|rar|7z)$/i;
 
 export function isAutoOrTechnicalCardTitle(rawTitle: string | null | undefined): boolean {
   const trimmed = (rawTitle || '').trim();

@@ -25,10 +25,12 @@ import {
   computeFreeformStickerGrowth,
   computeFitStickerBounds,
   computeEffectiveLayout,
+  resolveFreeformTopClampAndCascade,
   sortColumnMembers,
   sortChecklistAwareMembers,
   STICKER_HEADER_HEIGHT,
   STICKER_PADDING,
+  FREEFORM_TOP_CLEARANCE,
   COLUMN_CARD_GAP,
   COLUMN_FOOTER_HEIGHT,
   COLUMN_MIN_WIDTH,
@@ -6378,8 +6380,13 @@ export const Canvas: React.FC<CanvasProps> = ({
         }
 
         const baseForEdited = oldRects.get(cardId);
+        const topLimit = sticker.pos_y + FREEFORM_TOP_CLEARANCE;
+        const isAboveTopLimit = Boolean(baseForEdited && baseForEdited.pos_y < topLimit);
+        const isLeftOfPadding = Boolean(baseForEdited && baseForEdited.pos_x < sticker.pos_x + STICKER_PADDING);
         if (
           baseForEdited &&
+          !isAboveTopLimit &&
+          !isLeftOfPadding &&
           newHeight <= baseForEdited.height &&
           newWidth <= baseForEdited.width
         ) {
@@ -9112,6 +9119,7 @@ export const Canvas: React.FC<CanvasProps> = ({
             if (op.sticker_id) targetStickerIds.add(op.sticker_id);
           });
 
+          const topClampAffectedIds: string[] = [];
           const expandedStickersMap = new Map<string, { pos_x: number; pos_y: number; width: number; height: number }>();
           targetStickerIds.forEach((stkId) => {
             const preSticker =
@@ -9143,6 +9151,40 @@ export const Canvas: React.FC<CanvasProps> = ({
                   }
                 : preSticker;
 
+              const { adjustedPositions } = resolveFreeformTopClampAndCascade(
+                stickerForBounds,
+                preDragEffCards,
+                finalPositions,
+                landingIds
+              );
+              adjustedPositions.forEach((adj, adjId) => {
+                finalPositions.set(adjId, adj);
+                topClampAffectedIds.push(adjId);
+                const exIdx = extractOps.findIndex((op) => op.cardId === adjId);
+                if (exIdx !== -1) {
+                  extractOps[exIdx] = {
+                    ...extractOps[exIdx],
+                    pos_x: adj.pos_x,
+                    pos_y: adj.pos_y,
+                  };
+                  return;
+                }
+                const nmIdx = normalMoves.findIndex((m) => m.id === adjId);
+                if (nmIdx !== -1) {
+                  normalMoves[nmIdx] = {
+                    ...normalMoves[nmIdx],
+                    pos_x: adj.pos_x,
+                    pos_y: adj.pos_y,
+                  };
+                } else {
+                  normalMoves.push({
+                    id: adjId,
+                    pos_x: adj.pos_x,
+                    pos_y: adj.pos_y,
+                  });
+                }
+              });
+
               const bounds = computeExpandedStickerBounds(stickerForBounds, preDragEffCards, finalPositions, landingIds);
               if (bounds.changed) {
                 expandedStickersMap.set(stkId, {
@@ -9151,6 +9193,7 @@ export const Canvas: React.FC<CanvasProps> = ({
                   width: bounds.width,
                   height: bounds.height,
                 });
+                topClampAffectedIds.push(stkId);
                 const existingIdx = normalMoves.findIndex((m) => m.id === stkId);
                 if (existingIdx !== -1) {
                   normalMoves[existingIdx] = {
@@ -9180,6 +9223,10 @@ export const Canvas: React.FC<CanvasProps> = ({
               normalMoves[idx] = { ...normalMoves[idx], ...exp };
             }
           });
+
+          if (topClampAffectedIds.length > 0) {
+            triggerCardPositionAnimation(topClampAffectedIds);
+          }
         }
 
         if (normalMoves.length === 0 && pinMoves.length === 0 && extractOps.length === 0) {
@@ -9716,6 +9763,25 @@ export const Canvas: React.FC<CanvasProps> = ({
       unselectedParentStickerIds.forEach((stkId) => {
         const sticker = effById.get(stkId);
         if (sticker && sticker.type === 'sticker' && sticker.sticker_layout !== 'column') {
+          const { adjustedPositions } = resolveFreeformTopClampAndCascade(sticker, effCards, finalPositionsMap);
+          adjustedPositions.forEach((adj, adjId) => {
+            finalPositionsMap.set(adjId, adj);
+            const mvIdx = moves.findIndex((m) => m.id === adjId);
+            if (mvIdx !== -1) {
+              moves[mvIdx] = {
+                ...moves[mvIdx],
+                pos_x: adj.pos_x,
+                pos_y: adj.pos_y,
+              };
+            } else {
+              moves.push({
+                id: adjId,
+                pos_x: adj.pos_x,
+                pos_y: adj.pos_y,
+              });
+            }
+          });
+
           const bounds = computeExpandedStickerBounds(sticker, effCards, finalPositionsMap);
           if (bounds.changed) {
             expandedStickersMap.set(stkId, {
@@ -12380,6 +12446,9 @@ export const Canvas: React.FC<CanvasProps> = ({
                 onNavigate={handleNavigateBreadcrumb}
                 canGoBack={roomHistory.length > 0 || (!!userRootRoomId && currentRoomId !== userRootRoomId)}
                 onGoBack={handleGoBack}
+                userId={userId}
+                isOfflineDemo={isOfflineDemo}
+                offlineCards={offlineCardsRef.current}
               />
             )}
 

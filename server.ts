@@ -10479,11 +10479,22 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
       else if (mimeType === 'application/x-apple-diskimage') ext = 'DMG';
       else if (mimeType === 'application/x-iso9660-image') ext = 'ISO';
       else if (mimeType === 'application/x-msdownload' || mimeType === 'application/vnd.microsoft.portable-executable') ext = 'EXE';
+      else if (mimeType === 'video/mp4' || mimeType === 'video/x-m4v') ext = 'MP4';
+      else if (mimeType === 'video/webm') ext = 'WEBM';
+      else if (mimeType === 'video/quicktime' || mimeType === 'video/mov') ext = 'MOV';
+      else if (mimeType === 'video/mpeg') ext = 'MPEG';
+      else if (mimeType === 'video/x-msvideo') ext = 'AVI';
+      else if (mimeType === 'video/x-matroska') ext = 'MKV';
     }
 
     const lowerExt = ext.toLowerCase();
     let kind: string;
-    if (['glb', 'gltf', 'obj', 'fbx', 'stl', 'usdz', 'dae', '3ds', 'ply', 'blend'].includes(lowerExt)) {
+    if (
+      mimeType.startsWith('video/') ||
+      ['mp4', 'mov', 'm4v', 'webm', 'mpeg', 'mpg', 'avi', 'mkv', 'wmv', 'flv', '3gp', 'ogv'].includes(lowerExt)
+    ) {
+      kind = ext ? st(lang, 'attachment.kind_video', { ext }) : st(lang, 'attachment.type_video');
+    } else if (['glb', 'gltf', 'obj', 'fbx', 'stl', 'usdz', 'dae', '3ds', 'ply', 'blend'].includes(lowerExt)) {
       kind = st(lang, 'attachment.kind_3d', { ext });
     } else if (['zip', 'rar', '7z', 'tar', 'gz', 'tgz', 'bz2', 'xz', 'zst'].includes(lowerExt)) {
       kind = st(lang, 'attachment.kind_archive', { ext });
@@ -10620,6 +10631,8 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
     else if (normalizedMime === 'audio/mp3') normalizedMime = 'audio/mpeg';
     else if (normalizedMime === 'audio/m4a' || normalizedMime === 'audio/x-m4a' || normalizedMime === 'audio/mp4a') normalizedMime = 'audio/mp4';
     else if (normalizedMime === 'audio/x-wav') normalizedMime = 'audio/wav';
+    else if (normalizedMime === 'video/x-m4v') normalizedMime = 'video/mp4';
+    else if (normalizedMime === 'video/mov') normalizedMime = 'video/quicktime';
 
     // If audio attachment, route directly to verbatim audio transcription (never truncated)
     if (normalizedMime.startsWith('audio/')) {
@@ -10631,9 +10644,17 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
       });
     }
 
+    const sizeBytes = logContext?.fileSize || Buffer.from(cleanBase64, 'base64').length;
+    const isSupportedInlineVideo =
+      (normalizedMime === 'video/mp4' ||
+        normalizedMime === 'video/webm' ||
+        normalizedMime === 'video/quicktime' ||
+        normalizedMime === 'video/mpeg') &&
+      sizeBytes <= 18 * 1024 * 1024;
+
     const titleDirective = includeTitle ? SMART_TITLE_PROMPT_SUFFIX : '';
     let prompt: string | null = null;
-    if (normalizedMime.startsWith('image/')) {
+    if (normalizedMime.startsWith('image/') || isSupportedInlineVideo) {
       prompt =
         `Опиши суть того, что изображено на этой картинке или скетче, для базы знаний команды. Если это диаграмма, схема или текст на изображении — передай главную суть содержания, а не оформление. ${conciseDescDirective}${userCommentDirective} ${langDirective}${titleDirective}`;
     } else if (normalizedMime === 'application/pdf') {
@@ -10716,8 +10737,65 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
       }
       return null;
     } else {
-      // Unsupported / binary files (glb, gltf, zip, rar, 7z, exe, dmg, iso, etc.) - do NOT call Gemini
-      const sizeBytes = logContext?.fileSize || Buffer.from(cleanBase64, 'base64').length;
+      // Unsupported / binary files (glb, gltf, zip, rar, 7z, exe, dmg, iso, >18MB video, etc.)
+      if (cleanUserComment) {
+        const displayName = fileName || st(attLang, 'attachment.kind_file');
+        const sizeStr = formatAttachmentSize(sizeBytes, attLang);
+        const typeLabel = normalizedMime || 'application/octet-stream';
+        const commentOnlyPrompt =
+          `Содержимое файла прочитать нельзя, доступны только его метаданные и комментарий пользователя. ` +
+          `Имя файла: «${displayName}». Тип: ${typeLabel}. Размер: ${sizeStr}. Комментарий пользователя: «${cleanUserComment}». ` +
+          `Сформулируй короткое описание карточки по смыслу комментария (не копируй комментарий дословно и не начинай со слов «Пользователь загрузил»). ` +
+          `${conciseDescDirective} ${langDirective}${titleDirective}`;
+        try {
+          const model = 'gemini-3.5-flash-lite';
+          const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+          const geminiData = await geminiPost(
+            endpoint,
+            {
+              contents: [
+                {
+                  role: 'user',
+                  parts: [{ text: commentOnlyPrompt }],
+                },
+              ],
+            },
+            'describeAttachment_comment_only'
+          );
+
+          const candidate = geminiData?.candidates?.[0];
+          const parts = candidate?.content?.parts || [];
+          const textParts = parts
+            .map((p: any) => (typeof p.text === 'string' ? p.text.trim() : ''))
+            .filter(Boolean);
+          const aiText = textParts.join('\n').trim();
+
+          if (aiText) {
+            if (logContext) {
+              logAiUsage({
+                userId: logContext.userId,
+                roomId: logContext.roomId,
+                actionType: 'describe_attachment',
+                model,
+                usageMetadata: geminiData?.usageMetadata,
+              });
+            }
+            const parsed = includeTitle
+              ? parseTitleAndDescriptionResponse(aiText)
+              : { title: null, description: aiText };
+            const truncatedDesc = truncateDescriptionAt300(parsed.description);
+            if (truncatedDesc) {
+              return {
+                title: parsed.title,
+                description: truncatedDesc,
+              };
+            }
+          }
+        } catch (commentErr: any) {
+          console.warn('Error in describeAttachment comment-only fallback:', commentErr?.message || commentErr);
+        }
+      }
+
       return {
         title: null,
         description: buildUnsupportedFileDescription(fileName, normalizedMime, sizeBytes, attLang, cleanUserComment),
@@ -10777,6 +10855,13 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
       } catch (descErr: any) {
         console.warn(`Error in describeAttachment with model ${model}:`, descErr?.message || descErr);
       }
+    }
+
+    if (isSupportedInlineVideo) {
+      return {
+        title: null,
+        description: buildUnsupportedFileDescription(fileName, normalizedMime, sizeBytes, attLang, cleanUserComment),
+      };
     }
 
     return null;

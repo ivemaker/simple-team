@@ -231,6 +231,7 @@ export const en: TranslationDict = {
   'attachment.type_pdf': 'PDF document',
   'attachment.type_file': 'File',
   'attachment.desc_with_size': '{{kind}}, {{size}}',
+  'attachment.kind_video': 'Video ({{ext}})',
   'attachment.kind_3d': '3D model ({{ext}})',
   'attachment.kind_archive': 'Archive ({{ext}})',
   'attachment.kind_disk_image': 'Disk image ({{ext}})',

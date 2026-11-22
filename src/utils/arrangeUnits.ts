@@ -289,8 +289,11 @@ export function buildArrangeUnits(
   return units;
 }
 
+export const FREEFORM_TOP_CLEARANCE = STICKER_HEADER_HEIGHT + 12; // 52px (40px header + 12px gap)
+
 /**
  * Computes expanded sticker bounds if cards inside it move/resize.
+ * Top edge (pos_y) of a freeform sticker never moves upward; only left, right, and bottom may expand.
  */
 export function computeExpandedStickerBounds(
   sticker: CardLike,
@@ -313,10 +316,10 @@ export function computeExpandedStickerBounds(
     return { pos_x: sticker.pos_x, pos_y: sticker.pos_y, width: curW, height: curH, changed: false };
   }
 
-  let minX = sticker.pos_x + 32;
-  let minY = sticker.pos_y + 72; // 40px header + 32px padding
-  let maxX = sticker.pos_x + curW - 32;
-  let maxY = sticker.pos_y + curH - 32;
+  const topLimit = sticker.pos_y + FREEFORM_TOP_CLEARANCE;
+  let minX = sticker.pos_x + STICKER_PADDING;
+  let maxX = sticker.pos_x + curW - STICKER_PADDING;
+  let maxY = sticker.pos_y + curH - STICKER_PADDING;
 
   memberCards.forEach((c) => {
     const pos = tempPositions.get(c.id) || { pos_x: c.pos_x, pos_y: c.pos_y, width: c.width || undefined, height: c.height || undefined };
@@ -324,24 +327,23 @@ export function computeExpandedStickerBounds(
     const py = pos.pos_y;
     const pw = pos.width || c.width || 240;
     const ph = pos.height || c.height || 160;
+    const effectivePy = Math.max(py, topLimit);
 
     if (px < minX) minX = px;
-    if (py < minY) minY = py;
     if (px + pw > maxX) maxX = px + pw;
-    if (py + ph > maxY) maxY = py + ph;
+    if (effectivePy + ph > maxY) maxY = effectivePy + ph;
   });
 
-  const reqLeft = Math.min(sticker.pos_x, minX - 32);
-  const reqTop = Math.min(sticker.pos_y, minY - 72);
-  const reqRight = Math.max(sticker.pos_x + curW, maxX + 32);
-  const reqBottom = Math.max(sticker.pos_y + curH, maxY + 32);
+  const reqLeft = Math.min(sticker.pos_x, minX - STICKER_PADDING);
+  const reqTop = sticker.pos_y;
+  const reqRight = Math.max(sticker.pos_x + curW, maxX + STICKER_PADDING);
+  const reqBottom = Math.max(sticker.pos_y + curH, maxY + STICKER_PADDING);
 
   const newW = Math.max(reqRight - reqLeft, 240);
   const newH = Math.max(reqBottom - reqTop, 120);
 
   const changed =
     reqLeft !== sticker.pos_x ||
-    reqTop !== sticker.pos_y ||
     newW !== curW ||
     newH !== curH;
 
@@ -380,8 +382,160 @@ function hasVerticalOverlap(a: RectBox, b: RectBox): boolean {
 }
 
 /**
+ * Clamps any card inside a freeform sticker whose top edge sits above
+ * sticker.pos_y + FREEFORM_TOP_CLEARANCE (header 40 + 12px) downward to that clearance line,
+ * and cascades overlapping cards below downward with FREEFORM_NEIGHBOR_MIN_GAP.
+ */
+export function resolveFreeformTopClampAndCascade(
+  sticker: CardLike,
+  allCards: CardLike[],
+  proposedPositions: Map<string, { pos_x: number; pos_y: number; width?: number; height?: number }>,
+  landingCardIds: string[] = []
+): {
+  adjustedPositions: Map<string, RectBox>;
+  shiftedNeighborIds: string[];
+} {
+  const adjustedPositions = new Map<string, RectBox>();
+  if (sticker.sticker_layout === 'column') {
+    return { adjustedPositions, shiftedNeighborIds: [] };
+  }
+
+  const landingSet = new Set(landingCardIds);
+  const seen = new Set<string>();
+  const members: CardLike[] = [];
+  for (const c of allCards) {
+    if (c.type !== 'sticker' && !c.deleted_at && (c.sticker_id === sticker.id || landingSet.has(c.id))) {
+      if (!seen.has(c.id)) {
+        seen.add(c.id);
+        members.push(c);
+      }
+    }
+  }
+
+  if (members.length === 0) {
+    return { adjustedPositions, shiftedNeighborIds: [] };
+  }
+
+  const topLimit = Math.round(sticker.pos_y + FREEFORM_TOP_CLEARANCE);
+  const preClampRects = new Map<string, RectBox>();
+  const curRects = new Map<string, RectBox>();
+  const clampedIds = new Set<string>();
+
+  for (const m of members) {
+    const ov = proposedPositions.get(m.id);
+    const px = ov ? ov.pos_x : m.pos_x;
+    const py = ov ? ov.pos_y : m.pos_y;
+    const defaultH = m.type === 'task' ? 110 : 80;
+    const pw = ov?.width && ov.width > 0 ? ov.width : m.width && m.width > 0 ? m.width : 240;
+    const ph = ov?.height && ov.height > 0 ? ov.height : m.height && m.height > 0 ? m.height : defaultH;
+
+    preClampRects.set(m.id, { pos_x: px, pos_y: py, width: pw, height: ph });
+    const clampedY = py < topLimit ? topLimit : py;
+    if (clampedY > py) {
+      clampedIds.add(m.id);
+    }
+    curRects.set(m.id, { pos_x: px, pos_y: clampedY, width: pw, height: ph });
+  }
+
+  if (clampedIds.size === 0) {
+    return { adjustedPositions, shiftedNeighborIds: [] };
+  }
+
+  const queue: string[] = Array.from(clampedIds).sort((a, b) => {
+    const ya = preClampRects.get(a)?.pos_y ?? 0;
+    const yb = preClampRects.get(b)?.pos_y ?? 0;
+    if (ya !== yb) return ya - yb;
+    const xa = preClampRects.get(a)?.pos_x ?? 0;
+    const xb = preClampRects.get(b)?.pos_x ?? 0;
+    if (xa !== xb) return xa - xb;
+    return a.localeCompare(b);
+  });
+  const inQueue = new Set<string>(queue);
+  const ancestors = new Map<string, Set<string>>();
+
+  while (queue.length > 0) {
+    const pusherId = queue.shift()!;
+    inQueue.delete(pusherId);
+
+    const pPre = preClampRects.get(pusherId);
+    const pCur = curRects.get(pusherId);
+    if (!pPre || !pCur) continue;
+
+    const pCurBottom = pCur.pos_y + pCur.height;
+    const pIsClamped = clampedIds.has(pusherId);
+    const pAncestors = ancestors.get(pusherId);
+
+    for (const neighbor of members) {
+      if (neighbor.id === pusherId) continue;
+      if (pAncestors?.has(neighbor.id)) continue;
+
+      const nPre = preClampRects.get(neighbor.id);
+      const nCur = curRects.get(neighbor.id);
+      if (!nPre || !nCur) continue;
+
+      if (nPre.pos_y < pPre.pos_y || (nPre.pos_y === pPre.pos_y && neighbor.id.localeCompare(pusherId) < 0)) {
+        continue;
+      }
+
+      if (!hasHorizontalOverlap(pCur, nCur)) continue;
+      if (pCurBottom <= nCur.pos_y) continue;
+
+      const wasAlreadyOverlapping =
+        !pIsClamped &&
+        hasHorizontalOverlap(pPre, nPre) &&
+        hasVerticalOverlap(pPre, nPre);
+      if (wasAlreadyOverlapping) continue;
+
+      const oldGap = nPre.pos_y - (pPre.pos_y + pPre.height);
+      const desiredGap = Math.max(FREEFORM_NEIGHBOR_MIN_GAP, oldGap);
+      const targetY = Math.round(pCurBottom + desiredGap);
+
+      if (targetY > nCur.pos_y) {
+        nCur.pos_y = targetY;
+
+        let nAnc = ancestors.get(neighbor.id);
+        if (!nAnc) {
+          nAnc = new Set<string>();
+          ancestors.set(neighbor.id, nAnc);
+        }
+        nAnc.add(pusherId);
+        if (pAncestors) {
+          pAncestors.forEach((aid) => nAnc!.add(aid));
+        }
+
+        if (!inQueue.has(neighbor.id)) {
+          queue.push(neighbor.id);
+          inQueue.add(neighbor.id);
+        }
+      }
+    }
+  }
+
+  const shiftedNeighborIds: string[] = [];
+  for (const m of members) {
+    const pre = preClampRects.get(m.id)!;
+    const cur = curRects.get(m.id)!;
+    const roundedY = Math.round(cur.pos_y);
+    if (roundedY !== Math.round(pre.pos_y)) {
+      adjustedPositions.set(m.id, {
+        pos_x: Math.round(cur.pos_x),
+        pos_y: roundedY,
+        width: cur.width,
+        height: cur.height,
+      });
+      if (!proposedPositions.has(m.id)) {
+        shiftedNeighborIds.push(m.id);
+      }
+    }
+  }
+
+  return { adjustedPositions, shiftedNeighborIds };
+}
+
+/**
  * Computes cascading downward neighbor shifts inside a freeform sticker when one or more
- * member cards grow taller or wider, plus sticker down/right expansion if content overflows.
+ * member cards grow taller or wider, plus sticker left/right/down expansion if content overflows.
+ * Top edge (pos_y) of the sticker never moves upward; cards above header+12px are pushed down.
  * Does not shrink the sticker and does not affect column stickers.
  */
 export function computeFreeformStickerGrowth(
@@ -406,8 +560,10 @@ export function computeFreeformStickerGrowth(
     height: m.height && m.height > 0 ? m.height : m.type === 'task' ? 110 : 80,
   });
 
+  const topLimit = Math.round(sticker.pos_y + FREEFORM_TOP_CLEARANCE);
   const baseRects = new Map<string, RectBox>();
   const curRects = new Map<string, RectBox>();
+  const clampedIds = new Set<string>();
 
   for (const m of members) {
     const base = oldRects.get(m.id) || getFallbackRect(m);
@@ -415,18 +571,33 @@ export function computeFreeformStickerGrowth(
     baseRects.set(m.id, oldCopy);
 
     const newSize = dirtyCardIds.has(m.id) ? newSizes.get(m.id) : undefined;
+    const clampedY = base.pos_y < topLimit ? topLimit : base.pos_y;
+    if (clampedY > base.pos_y) {
+      clampedIds.add(m.id);
+    }
     curRects.set(m.id, {
       pos_x: base.pos_x,
-      pos_y: base.pos_y,
+      pos_y: clampedY,
       width: newSize ? newSize.width : base.width,
       height: newSize ? newSize.height : base.height,
     });
   }
 
   const ancestors = new Map<string, Set<string>>();
-  const queue: string[] = Array.from(dirtyCardIds)
-    .filter((id) => curRects.has(id))
-    .sort((a, b) => (baseRects.get(a)?.pos_y ?? 0) - (baseRects.get(b)?.pos_y ?? 0));
+  const initialSeeds = new Set<string>();
+  dirtyCardIds.forEach((id) => {
+    if (curRects.has(id)) initialSeeds.add(id);
+  });
+  clampedIds.forEach((id) => {
+    if (curRects.has(id)) initialSeeds.add(id);
+  });
+
+  const queue: string[] = Array.from(initialSeeds).sort((a, b) => {
+    const ya = baseRects.get(a)?.pos_y ?? 0;
+    const yb = baseRects.get(b)?.pos_y ?? 0;
+    if (ya !== yb) return ya - yb;
+    return a.localeCompare(b);
+  });
   const inQueue = new Set<string>(queue);
 
   while (queue.length > 0) {
@@ -437,16 +608,17 @@ export function computeFreeformStickerGrowth(
     const pCur = curRects.get(pusherId);
     if (!pOld || !pCur) continue;
 
-    // Only push if this card actually expanded downward/shifted or widened compared to baseline
+    // Only push if this card actually expanded downward/shifted/clamped or widened compared to baseline
     const pOldBottom = pOld.pos_y + pOld.height;
     const pCurBottom = pCur.pos_y + pCur.height;
-    if (pCurBottom <= pOldBottom && pCur.width <= pOld.width) continue;
+    if (pCurBottom <= pOldBottom && pCur.width <= pOld.width && pCur.pos_y <= pOld.pos_y) continue;
 
+    const pIsClamped = clampedIds.has(pusherId);
     const pAncestors = ancestors.get(pusherId);
 
     for (const neighbor of members) {
       if (neighbor.id === pusherId) continue;
-      if (dirtyCardIds.has(neighbor.id)) continue;
+      if (!pIsClamped && dirtyCardIds.has(neighbor.id)) continue;
       if (pAncestors?.has(neighbor.id)) continue;
 
       const nOld = baseRects.get(neighbor.id);
@@ -454,7 +626,9 @@ export function computeFreeformStickerGrowth(
       if (!nOld || !nCur) continue;
 
       // Neighbor must sit below pusher in pre-shift order
-      if (nOld.pos_y < pOld.pos_y) continue;
+      if (nOld.pos_y < pOld.pos_y || (nOld.pos_y === pOld.pos_y && neighbor.id.localeCompare(pusherId) < 0)) {
+        continue;
+      }
 
       // Must horizontally intersect NOW
       if (!hasHorizontalOverlap(pCur, nCur)) continue;
@@ -462,9 +636,11 @@ export function computeFreeformStickerGrowth(
       // Must vertically intersect NOW (pusher bottom intrudes past neighbor top)
       if (pCurBottom <= nCur.pos_y) continue;
 
-      // Only push neighbors it STARTED overlapping (ignore pairs that already overlapped prior to edit)
+      // Only push neighbors it STARTED overlapping (unless pusher was pushed down by top clamp)
       const wasAlreadyOverlapping =
-        hasHorizontalOverlap(pOld, nOld) && hasVerticalOverlap(pOld, nOld);
+        !pIsClamped &&
+        hasHorizontalOverlap(pOld, nOld) &&
+        hasVerticalOverlap(pOld, nOld);
       if (wasAlreadyOverlapping) continue;
 
       const oldGap = nOld.pos_y - pOldBottom;
@@ -508,26 +684,32 @@ export function computeFreeformStickerGrowth(
     }
   }
 
-  // Step b: Expand freeform sticker down/right if content extends past right/bottom bounds (never shrink)
+  // Step b: Expand freeform sticker left/right/down if content extends past bounds (never shrink, never move top up)
+  let minLeft = Infinity;
   let maxRight = -Infinity;
   let maxBottom = -Infinity;
   for (const m of members) {
     const cur = curRects.get(m.id)!;
+    minLeft = Math.min(minLeft, cur.pos_x);
     maxRight = Math.max(maxRight, cur.pos_x + cur.width);
     maxBottom = Math.max(maxBottom, cur.pos_y + cur.height);
   }
 
+  const curX = Math.round(sticker.pos_x);
+  const curY = Math.round(sticker.pos_y);
   const curW = sticker.width || 480;
   const curH = sticker.height || 320;
-  const newW = Math.max(curW, Math.round(maxRight + STICKER_PADDING - sticker.pos_x));
-  const newH = Math.max(curH, Math.round(maxBottom + STICKER_PADDING - sticker.pos_y));
-  const stickerExpanded = newW > curW || newH > curH;
+  const newLeft = Math.min(curX, Math.round(minLeft - STICKER_PADDING));
+  const reqRight = Math.max(curX + curW, Math.round(maxRight + STICKER_PADDING));
+  const newW = Math.max(curW, reqRight - newLeft);
+  const newH = Math.max(curH, Math.round(maxBottom + STICKER_PADDING - curY));
+  const stickerExpanded = newLeft < curX || newW > curW || newH > curH;
 
   if (stickerExpanded) {
     moves.push({
       id: sticker.id,
-      pos_x: Math.round(sticker.pos_x),
-      pos_y: Math.round(sticker.pos_y),
+      pos_x: newLeft,
+      pos_y: curY,
       width: newW,
       height: newH,
     });
@@ -539,7 +721,8 @@ export function computeFreeformStickerGrowth(
 /**
  * Computes exact tight bounds for a freeform sticker around its live member cards:
  * 32px left/right/bottom padding and 40px header + 32px top padding (72px above top card).
- * Can both shrink and shift (pos_x, pos_y, width, height); returns null for empty or column stickers.
+ * Top edge may move downward toward content, but never upward above current sticker.pos_y.
+ * Returns null for empty or column stickers.
  */
 export function computeFitStickerBounds(
   sticker: CardLike,
@@ -564,7 +747,8 @@ export function computeFitStickerBounds(
   }
 
   const pos_x = Math.round(minX - STICKER_PADDING);
-  const pos_y = Math.round(minY - STICKER_HEADER_HEIGHT - STICKER_PADDING);
+  const idealTop = Math.round(minY - STICKER_HEADER_HEIGHT - STICKER_PADDING);
+  const pos_y = Math.max(Math.round(sticker.pos_y), idealTop);
   const width = Math.max(240, Math.round(maxX + STICKER_PADDING - pos_x));
   const height = Math.max(120, Math.round(maxY + STICKER_PADDING - pos_y));
 
