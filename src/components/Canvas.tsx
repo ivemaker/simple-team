@@ -9,7 +9,7 @@ import { MediaPreviewModal } from './MediaPreviewModal';
 import { FloatingSelectionMenu } from './FloatingSelectionMenu';
 import { Breadcrumbs } from './Breadcrumbs';
 import { Minimap } from './Minimap';
-import { MyTasksView } from './MyTasksView';
+import { TasksView, TaskDateUpdateRequest } from './TasksView';
 import { AiUsageDashboard } from './AiUsageDashboard';
 import { AgentChatPanel } from './AgentChatPanel';
 import { ShareRoomModal } from './ShareRoomModal';
@@ -852,6 +852,7 @@ export const Canvas: React.FC<CanvasProps> = ({
 
   // "My Tasks" full screen state
   const [showMyTasks, setShowMyTasks] = useState(false);
+  const [tasksRefreshSignal, setTasksRefreshSignal] = useState(0);
   const pendingCardFocusRef = useRef<Card | null>(null);
   const pendingMultiCardFocusRef = useRef<{
     roomId: string;
@@ -3739,14 +3740,16 @@ export const Canvas: React.FC<CanvasProps> = ({
       actionType: 'create' | 'move' | 'resize' | 'update' | 'delete' | 'attachment_delete' | 'cover_replace',
       cardId: string,
       stateBefore: any,
-      stateAfter: any
+      stateAfter: any,
+      roomIdOverride?: string
     ) => {
-      if (isOfflineDemo || !currentRoomId) return;
+      const targetRoomId = roomIdOverride || currentRoomId;
+      if (isOfflineDemo || !targetRoomId) return;
       const supabase = getSupabase();
       if (!supabase) return;
       try {
-        const { data, error } = await supabase.rpc('log_action', {
-          target_room_id: currentRoomId,
+        const { error } = await supabase.rpc('log_action', {
+          target_room_id: targetRoomId,
           p_action_type: actionType,
           target_card_id: cardId,
           p_before_state: stateBefore ?? null,
@@ -3762,7 +3765,7 @@ export const Canvas: React.FC<CanvasProps> = ({
         checkActionLogState();
       }
     },
-    [currentRoomId, isOfflineDemo, checkActionLogState]
+    [currentRoomId, isOfflineDemo, checkActionLogState, userId]
   );
 
   // ----------------------------------------------------
@@ -4504,6 +4507,117 @@ export const Canvas: React.FC<CanvasProps> = ({
       }
     },
     [isOfflineDemo, logCardAction, showToast]
+  );
+
+  // Update task/card dates from TasksView (Gantt drag/resize or No-Dates picker) with Undo logging & error reporting
+  const handleUpdateTaskDatesFromTasksView = useCallback(
+    async (req: TaskDateUpdateRequest): Promise<{ ok: boolean; errorMessage?: string }> => {
+      const { targetCardId, roomId, after, before, subtaskMeta } = req;
+      const nowIso = new Date().toISOString();
+
+      const applyLocalDates = (list: Card[]): Card[] =>
+        list.map((c) => {
+          let nextCard = c;
+          if (c.id === targetCardId) {
+            nextCard = {
+              ...nextCard,
+              start_at: after.start_at,
+              due_at: after.due_at,
+              has_start_time: after.has_start_time,
+              has_due_time: after.has_due_time,
+              updated_at: nowIso,
+            };
+          }
+          if (subtaskMeta && c.id === subtaskMeta.parentCardId && c.checklist) {
+            const norm = normalizeChecklist(c.checklist);
+            const nextChecklist = norm.map((group) => ({
+              ...group,
+              items: Array.isArray(group.items)
+                ? group.items.map((item) =>
+                    item.id === subtaskMeta.itemId || item.card_id === targetCardId
+                      ? {
+                          ...item,
+                          start_at: after.start_at,
+                          due_at: after.due_at,
+                          has_start_time: after.has_start_time,
+                          has_due_time: after.has_due_time,
+                        }
+                      : item
+                  )
+                : group.items,
+            }));
+            nextCard = {
+              ...nextCard,
+              checklist: nextChecklist,
+              updated_at: nowIso,
+            };
+          }
+          return nextCard;
+        });
+
+      if (isOfflineDemo) {
+        offlineCardsRef.current = applyLocalDates(offlineCardsRef.current);
+        setCards((prev) => applyLocalDates(prev));
+        return { ok: true };
+      }
+
+      const supabase = getSupabase();
+      if (!supabase) {
+        return { ok: false, errorMessage: t('tasks.updateDatesError') };
+      }
+
+      setSyncStatus('saving');
+      try {
+        const { error } = await supabase
+          .from('cards')
+          .update({
+            start_at: after.start_at,
+            due_at: after.due_at,
+            has_start_time: after.has_start_time,
+            has_due_time: after.has_due_time,
+            updated_at: nowIso,
+          })
+          .eq('id', targetCardId);
+
+        if (error) {
+          console.error('Error updating task dates from TasksView:', error);
+          setSyncStatus('error');
+          return {
+            ok: false,
+            errorMessage: translateDbError(error) || t('tasks.updateDatesError'),
+          };
+        }
+
+        localCardEditAtRef.current.set(targetCardId, Date.now());
+        setCards((prev) => applyLocalDates(prev));
+        setSharedPins((prev) =>
+          prev.map((p) =>
+            p.source_card_id === targetCardId || p.id === targetCardId
+              ? {
+                  ...p,
+                  start_at: after.start_at,
+                  due_at: after.due_at,
+                  has_start_time: after.has_start_time,
+                  has_due_time: after.has_due_time,
+                  updated_at: nowIso,
+                }
+              : p
+          )
+        );
+
+        setSyncStatus('synced');
+        await logCardAction('update', targetCardId, before, after, roomId || currentRoomId);
+        return { ok: true };
+      } catch (err: any) {
+        console.error('Exception updating task dates from TasksView:', err);
+        setSyncStatus('error');
+        return {
+          ok: false,
+          errorMessage: translateDbError(err) || t('tasks.updateDatesError'),
+        };
+      }
+    },
+    [isOfflineDemo, currentRoomId, logCardAction, t]
   );
 
   // Shared Room Pin Resize End
@@ -5757,6 +5871,8 @@ export const Canvas: React.FC<CanvasProps> = ({
         showToast(t(mode === 'undo' ? 'toasts.nothingToUndo' : 'toasts.nothingToRedo'));
         return;
       }
+
+      setTasksRefreshSignal((n) => n + 1);
 
       const activeRoomId = currentRoomIdRef.current;
       const actionType = typeof result === 'object' ? result.action_type : null;
@@ -12658,20 +12774,20 @@ export const Canvas: React.FC<CanvasProps> = ({
       {/* Right Edge: Vertical Quick Action Panel (My tasks, Chat, Memory map) */}
       {!isSnapshotMode && (
         <div className="fixed right-4 top-1/2 -translate-y-1/2 z-40 flex flex-col items-center gap-1 bg-white/90 backdrop-blur-xs p-1 rounded-xl border border-neutral-200/80 shadow-[0_2px_8px_rgba(0,0,0,0.04)] pointer-events-auto">
-          {/* My tasks */}
+          {/* Tasks */}
           <div className="relative group flex items-center">
             <button
               type="button"
               id="btn-open-my-tasks"
               onClick={() => setShowMyTasks(true)}
-              title={t('canvas.myTasks')}
-              aria-label={t('canvas.myTasks')}
+              title={t('canvas.tasks')}
+              aria-label={t('canvas.tasks')}
               className="p-2 rounded-lg text-neutral-600 hover:text-neutral-950 hover:bg-neutral-100 transition-colors cursor-pointer flex items-center justify-center"
             >
               <CheckSquare className="w-4 h-4" />
             </button>
             <span className="absolute right-full mr-2.5 top-1/2 -translate-y-1/2 px-2.5 py-1 bg-neutral-900 text-white text-[11px] font-medium rounded shadow-md pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity whitespace-nowrap z-50">
-              {t('canvas.myTasks')}
+              {t('canvas.tasks')}
             </span>
           </div>
 
@@ -12972,10 +13088,15 @@ export const Canvas: React.FC<CanvasProps> = ({
         </div>
       )}
 
-      {/* Full-screen "My tasks" View */}
+      {/* Full-screen "Tasks" View */}
       {showMyTasks && (
-        <MyTasksView
+        <TasksView
           userId={userId}
+          currentRoomId={currentRoomId}
+          currentRoomTitle={currentRoomTitle}
+          canEditRoom={canEditRoom}
+          refreshSignal={tasksRefreshSignal}
+          roomsMembers={roomsMembers}
           isOfflineDemo={isOfflineDemo}
           offlineCards={offlineCardsRef.current}
           offlineRooms={offlineRoomsRef.current}
@@ -12985,6 +13106,7 @@ export const Canvas: React.FC<CanvasProps> = ({
           onUpdateTaskStatus={(cardId, nextStatus) =>
             handleUpdateCardFields(cardId, { status: nextStatus })
           }
+          onUpdateTaskDates={handleUpdateTaskDatesFromTasksView}
         />
       )}
 

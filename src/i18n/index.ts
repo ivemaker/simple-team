@@ -103,7 +103,7 @@ export async function initUserLanguageAfterLogin(): Promise<void> {
  * Returns current Intl locale identifier ('en-US' or 'ru-RU')
  */
 export function getLocale(): 'en-US' | 'ru-RU' {
-  return i18n.language === 'ru' ? 'ru-RU' : 'en-US';
+  return i18n.language?.toLowerCase().startsWith('ru') ? 'ru-RU' : 'en-US';
 }
 
 export { default } from 'i18next';
