@@ -3,7 +3,7 @@ import i18n, { translateDbError } from "../i18n";
 import React, { useState, useRef, useEffect, useLayoutEffect, useMemo, useCallback } from 'react';
 import { createPortal } from 'react-dom';
 import { Card, Profile, CardAttachment, ChecklistItem, ChecklistGroup, TaskStatus, Label, RoomPreview, RoomMemberInfo } from '../types';
-import { UserAvatar } from '../utils/userColor';
+import { UserAvatar, getPersonLabel, getPersonTooltip } from '../utils/userColor';
 import {
   X,
   ArrowUpRight,
@@ -48,6 +48,7 @@ import {
   FolderPlus,
   Table,
   Box,
+  MessageSquare,
 } from 'lucide-react';
 import { ConfirmDialog } from './ConfirmDialog';
 import { UploadCommentDialog } from './UploadCommentDialog';
@@ -303,6 +304,8 @@ interface CardItemProps {
   onLocalCardEdit?: (cardId: string) => void;
   isStickerCaptureHighlighted?: boolean;
   isParentStickerLocked?: boolean;
+  openCommentsCount?: number;
+  onOpenComments?: (cardId: string) => void;
 }
 
 const MAX_FILE_SIZE = 50 * 1024 * 1024; // 50MB
@@ -376,6 +379,8 @@ const CardItemComponent: React.FC<CardItemProps> = ({
   onLocalCardEdit,
   isStickerCaptureHighlighted,
   isParentStickerLocked = false,
+  openCommentsCount = 0,
+  onOpenComments,
 }) => {
   const { t, i18n: i18nInstance } = useTranslation();
   const effectiveScale = scaleRef?.current ?? scale ?? 1;
@@ -648,10 +653,10 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
         if (m.is_owner || m.role === "owner") roleLabel = t("common.owner");
         else if (m.role === "viewer") roleLabel = t("common.viewer");
         else if (m.role === "editor") roleLabel = t("common.editor");
-        return `${m.email || t("common.member")} (${roleLabel})`;
+        return `${getPersonTooltip(m, t("common.member"))} (${roleLabel})`;
       })
       .join('\n');
-  }, [otherMembers]);
+  }, [otherMembers, t]);
 
   // Date picker & upper limit states
   const [isDatePickerOpen, setIsDatePickerOpen] = useState(false);
@@ -812,27 +817,39 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
       if (!assigneeId) return null;
       const found = assigneeOptions.find((p) => p.id === assigneeId);
       if (found) {
-        const name = found.name || (found.email ? found.email.split('@')[0] : null);
         return {
-          name: name || t("common.member", "Member"),
-          avatarUrl: found.avatar_url || null,
+          id: found.id,
+          name: getPersonLabel(found, t("common.member", "Member")),
+          tooltip: getPersonTooltip(found, t("common.member", "Member")),
+          display_name: found.display_name ?? found.name ?? null,
+          nickname: found.nickname ?? null,
+          avatar_url: found.avatar_url || null,
           email: found.email || null,
         };
       }
       if (fallbackEmail) {
+        const fallbackPerson = { id: assigneeId, email: fallbackEmail };
         return {
-          name: fallbackEmail.split('@')[0],
-          avatarUrl: null,
+          id: assigneeId,
+          name: getPersonLabel(fallbackPerson, t("common.member", "Member")),
+          tooltip: getPersonTooltip(fallbackPerson, t("common.member", "Member")),
+          display_name: null,
+          nickname: null,
+          avatar_url: null,
           email: fallbackEmail,
         };
       }
       return {
+        id: assigneeId,
         name: t("common.member", "Member"),
-        avatarUrl: null,
+        tooltip: t("common.member", "Member"),
+        display_name: null,
+        nickname: null,
+        avatar_url: null,
         email: null,
       };
     },
-    [assigneeOptions]
+    [assigneeOptions, t]
   );
 
   const isMediaTable = Boolean(
@@ -4205,6 +4222,27 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
           </div>
 
           <div className="flex items-center gap-1 shrink-0 relative">
+            {/* Open comments badge */}
+            {openCommentsCount > 0 && (
+              <button
+                type="button"
+                id={`card-comments-badge-${card.id}`}
+                data-drag-ignore="true"
+                onPointerDown={(e) => e.stopPropagation()}
+                onDoubleClick={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenComments?.(card.id);
+                }}
+                title={t('comments.openCardComments')}
+                aria-label={t('comments.openCardComments')}
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-neutral-100 hover:bg-neutral-200 text-neutral-700 hover:text-neutral-950 border border-neutral-200/80 text-[10px] font-semibold leading-none transition-colors cursor-pointer shrink-0 select-none"
+              >
+                <MessageSquare className="w-3 h-3 shrink-0" />
+                <span className="tabular-nums">{openCommentsCount > 99 ? '99+' : openCommentsCount}</span>
+              </button>
+            )}
+
             {/* Member avatars stack for child rooms and shared pins */}
             {otherMembers.length > 0 && (
               <div
@@ -4215,8 +4253,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                 {otherMembers.slice(0, 3).map((m) => (
                   <UserAvatar
                     key={m.user_id}
-                    userId={m.user_id}
-                    email={m.email}
+                    person={m}
                     size={18}
                     title={membersTooltip}
                     className="border border-white shadow-2xs"
@@ -4976,18 +5013,16 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                   return (
                     <div
                       className="flex items-center gap-1.5 px-2 py-0.5 rounded border border-neutral-200/80 bg-neutral-50 text-neutral-800 text-[11px] font-medium select-none max-w-[130px] shrink-0"
-                      title={t("card.assigneeTooltip", { name: disp?.email || disp?.name || t("common.member") })}
+                      title={t("card.assigneeTooltip", { name: disp?.tooltip || disp?.name || t("common.member") })}
                     >
-                      <UserAvatar userId={card.assignee_id} email={disp?.email || disp?.name} size={15} />
-                      <span className="truncate">{disp?.name || disp?.email?.split('@')[0] || t("common.member")}</span>
+                      <UserAvatar person={disp} userId={card.assignee_id} size={15} />
+                      <span className="truncate">{disp?.name || t("common.member")}</span>
                     </div>
                   );
                 })()
               ) : null
             ) : (() => {
-              const currentAssigned = assigneeOptions.find((p) => p.id === card.assignee_id);
-              const assignedEmail = currentAssigned?.email || card.assignee_email || null;
-              const assignedName = assignedEmail ? assignedEmail.split('@')[0] : null;
+              const disp = card.assignee_id ? getAssigneeDisplay(card.assignee_id, card.assignee_email) : null;
 
               return (
                 <div className="relative">
@@ -5008,16 +5043,16 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                         ? 'p-0.5 rounded-full border'
                         : 'px-1.5 py-0.5 rounded border max-w-[120px]'
                     }`}
-                    title={assignedEmail ? t("card.assigneeTooltip", { name: assignedEmail }) : t("card.assignTooltip")}
+                    title={disp ? t("card.assigneeTooltip", { name: disp.tooltip }) : t("card.assignTooltip")}
                   >
                     {card.assignee_id ? (
-                      <UserAvatar userId={card.assignee_id} email={assignedEmail} size={effectiveWidth < 380 ? 16 : 14} />
+                      <UserAvatar person={disp} userId={card.assignee_id} size={effectiveWidth < 380 ? 16 : 14} />
                     ) : (
                       <User className={`${effectiveWidth < 380 ? 'w-3.5 h-3.5 m-0.5' : 'w-3 h-3'} text-neutral-400 shrink-0`} />
                     )}
                     {effectiveWidth >= 380 && (
                       <span className="text-[11px] font-medium truncate">
-                        {assignedName || t("card.assignTooltip")}
+                        {disp?.name || t("card.assignTooltip")}
                       </span>
                     )}
                   </button>
@@ -5055,7 +5090,8 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                       </button>
                       {assigneeOptions.map((p) => {
                         const isSelected = card.assignee_id === p.id;
-                        const email = p.email || p.id;
+                        const label = getPersonLabel(p, t("common.member"));
+                        const tip = getPersonTooltip(p, t("common.member"));
                         return (
                           <button
                             key={p.id}
@@ -5068,13 +5104,14 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                               );
                               setIsCardAssigneeMenuOpen(false);
                             }}
+                            title={tip}
                             className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-left transition-colors cursor-pointer ${
                               isSelected ? 'bg-neutral-100 font-semibold text-neutral-900' : 'text-neutral-700 hover:bg-neutral-50'
                             }`}
                           >
                             <div className="flex items-center gap-2 min-w-0">
-                              <UserAvatar userId={p.id} email={email} size={16} />
-                              <span className="truncate">{p.name || email.split('@')[0]}</span>
+                              <UserAvatar person={p} userId={p.id} size={16} />
+                              <span className="truncate">{label}</span>
                             </div>
                             {isSelected && <Check className="w-3.5 h-3.5 text-neutral-800 shrink-0" />}
                           </button>

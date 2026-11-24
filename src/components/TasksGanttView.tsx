@@ -9,7 +9,7 @@ import React, {
 import { useTranslation } from 'react-i18next';
 import { RoomMemberInfo, TaskStatus } from '../types';
 import { formatCardDateRange, isTaskOverdue } from '../lib/dateUtils';
-import { UserAvatar } from '../utils/userColor';
+import { UserAvatar, getPersonTooltip } from '../utils/userColor';
 import { DateTimePickerPopover } from './DateTimePickerPopover';
 import { RoomPathDisplay } from './RoomPathDisplay';
 import { NEXT_STATUS_MAP, STATUS_CONFIG } from './TaskStatusPill';
@@ -927,15 +927,11 @@ export const TasksGanttView: React.FC<TasksGanttViewProps> = ({
   const renderAssigneeAvatar = (task: TaskItem, size = 16) => {
     if (!task.assignee_id) return null;
     const member = findMember(task.room_id, task.assignee_id);
-    const email = member?.email || null;
-    const fallbackLabel = email
-      ? email.split('@')[0]
-      : isOfflineDemo && task.assignee_id === 'demo-user'
-      ? 'demo'
-      : t('common.member');
+    const fallbackLabel = isOfflineDemo && task.assignee_id === 'demo-user' ? 'demo' : t('common.member');
+    const tooltip = getPersonTooltip(member, fallbackLabel);
     return (
-      <span className="shrink-0" title={email || fallbackLabel}>
-        <UserAvatar userId={task.assignee_id} email={email || fallbackLabel} size={size} />
+      <span className="shrink-0" title={tooltip}>
+        <UserAvatar person={member} userId={task.assignee_id} size={size} />
       </span>
     );
   };

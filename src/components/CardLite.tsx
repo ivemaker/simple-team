@@ -49,6 +49,7 @@ export interface CardLiteProps {
   onCardPointerDown?: (e: React.PointerEvent, cardId: string) => void;
   onSelect?: (id: string, isShift?: boolean) => void;
   onOpenRoom?: (card: Card, cardDomRect: DOMRect | null) => void;
+  openCommentsCount?: number;
 }
 
 const CardLiteComponent: React.FC<CardLiteProps> = ({
@@ -70,6 +71,7 @@ const CardLiteComponent: React.FC<CardLiteProps> = ({
   onCardPointerDown,
   onSelect,
   onOpenRoom,
+  openCommentsCount = 0,
 }) => {
   const { t, i18n } = useTranslation();
   const uiLang: TextLang = i18n.language === 'ru' ? 'ru' : 'en';
@@ -286,13 +288,23 @@ const CardLiteComponent: React.FC<CardLiteProps> = ({
             <span className="text-neutral-400 font-normal italic">{t('common.untitled')}</span>
           )}
         </div>
-        {isTask && (
-          <span
-            className={`inline-flex items-center justify-center p-0.5 mt-0.5 rounded-full border shrink-0 ${statusConfig.baseClass}`}
-            title={t(statusConfig.labelKey, statusConfig.defaultLabel)}
-          >
-            <StatusIcon className="w-3 h-3" />
-          </span>
+        {(openCommentsCount > 0 || isTask) && (
+          <div className="flex items-center gap-1 shrink-0 mt-0.5">
+            {openCommentsCount > 0 && (
+              <span
+                className="w-2 h-2 rounded-full bg-neutral-800 shrink-0"
+                title={t('comments.openCardComments')}
+              />
+            )}
+            {isTask && (
+              <span
+                className={`inline-flex items-center justify-center p-0.5 rounded-full border shrink-0 ${statusConfig.baseClass}`}
+                title={t(statusConfig.labelKey, statusConfig.defaultLabel)}
+              >
+                <StatusIcon className="w-3 h-3" />
+              </span>
+            )}
+          </div>
         )}
       </div>
 

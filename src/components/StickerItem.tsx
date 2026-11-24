@@ -1,7 +1,7 @@
 import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Card, StickerLayout } from '../types';
-import { Palette, ListTodo, Settings2, Check, Plus, Minimize2, Lock, LockOpen } from 'lucide-react';
+import { Palette, ListTodo, Settings2, Check, Plus, Minimize2, Lock, LockOpen, MessageSquare } from 'lucide-react';
 import { CardPopover } from './CardPopover';
 import { STICKER_HEADER_HEIGHT, STICKER_PADDING } from '../utils/arrangeUnits';
 import { CardTranslationButton } from './CardTranslationButton';
@@ -72,6 +72,8 @@ interface StickerItemProps {
   isColumnEndDropActive?: boolean;
   externalEditNonce?: number;
   onFitToContent?: (stickerId: string) => void;
+  openCommentsCount?: number;
+  onOpenComments?: (cardId: string) => void;
 }
 
 const PALETTE_COLORS = [
@@ -156,6 +158,8 @@ const StickerItemComponent: React.FC<StickerItemProps> = ({
   isColumnEndDropActive = false,
   externalEditNonce = 0,
   onFitToContent,
+  openCommentsCount = 0,
+  onOpenComments,
 }) => {
   const { t, i18n } = useTranslation();
   const uiLang: TextLang = i18n.language === 'ru' ? 'ru' : 'en';
@@ -582,11 +586,33 @@ const StickerItemComponent: React.FC<StickerItemProps> = ({
             )}
           </div>
 
-          {/* Header Right Controls: Translate Button, Lock Toggle & Layout Mode Switcher */}
+          {/* Header Right Controls: Comments Badge, Translate Button, Lock Toggle & Layout Mode Switcher */}
           {(effectiveCanEdit ||
             isLocked ||
+            openCommentsCount > 0 ||
             (!isOfflineDemo && (aggregateTranslationState.hasForeignText || isTranslationRunning))) && (
             <div className="flex items-center gap-1 shrink-0 ml-2">
+              {openCommentsCount > 0 && (
+                <button
+                  type="button"
+                  id={`sticker-comments-badge-${card.id}`}
+                  data-drag-ignore="true"
+                  data-no-rename="true"
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onDoubleClick={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onOpenComments?.(card.id);
+                  }}
+                  title={t('comments.openStickerComments')}
+                  aria-label={t('comments.openStickerComments')}
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-white/85 hover:bg-white text-neutral-700 hover:text-neutral-950 border border-black/10 shadow-2xs text-[10px] font-semibold leading-none transition-colors cursor-pointer shrink-0 select-none"
+                >
+                  <MessageSquare className="w-3 h-3 shrink-0" />
+                  <span className="tabular-nums">{openCommentsCount > 99 ? '99+' : openCommentsCount}</span>
+                </button>
+              )}
+
               {!isOfflineDemo && (
                 <CardTranslationButton
                   cardId={card.id}

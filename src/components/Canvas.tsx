@@ -2,17 +2,58 @@ import { useTranslation } from "react-i18next";
 import i18n, { translateDbError } from "../i18n";
 import { LanguageSwitch } from "./LanguageSwitch";
 import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
-import { Card, Room, BreadcrumbItem, CanvasTransform, Profile, SharedPinCard, CardAttachment, Label, TaskStatus, RoomPreview, RoomMemberInfo, ChecklistItem, ChecklistGroup, StickerLayout } from '../types';
+import { Card, Room, BreadcrumbItem, CanvasTransform, Profile, SharedPinCard, CardAttachment, Label, TaskStatus, RoomPreview, RoomMemberInfo, ChecklistItem, ChecklistGroup, StickerLayout, HashedTranslationsMap } from '../types';
 import { CardItem } from './CardItem';
 import { CardLite } from './CardLite';
 import { MediaPreviewModal } from './MediaPreviewModal';
 import { FloatingSelectionMenu } from './FloatingSelectionMenu';
 import { Breadcrumbs } from './Breadcrumbs';
 import { Minimap } from './Minimap';
-import { TasksView, TaskDateUpdateRequest } from './TasksView';
+import { TasksView, TaskDateUpdateRequest, TaskItem, TasksTab, TasksViewMode } from './TasksView';
 import { AiUsageDashboard } from './AiUsageDashboard';
 import { AgentChatPanel } from './AgentChatPanel';
+import { CommentsPanel } from './CommentsPanel';
+import { NotificationsMenu, NotificationsTab } from './NotificationsMenu';
 import { ShareRoomModal } from './ShareRoomModal';
+import { ProfileModal } from './ProfileModal';
+import { UserAvatar, getPersonLabel, getPersonTooltip } from '../utils/userColor';
+import {
+  addRoomComment,
+  buildCommentThreads,
+  deleteRoomComment,
+  editRoomComment,
+  fetchRoomComments,
+  resolveRoomComment,
+} from '../lib/commentsService';
+import {
+  fetchMyNotifications,
+  markNotificationsRead,
+  normalizeNotificationRow,
+} from '../lib/notificationsService';
+import {
+  areOverdueKeyListsEqual,
+  type DeadlineEntry,
+  fetchMyDeadlineTasks,
+  filterAndGroupDeadlineTasks,
+  getDailyDigestStorageKey,
+  getLocalCalendarDateKey,
+  getOverdueEntryKey,
+  markOverdueEntriesSeen,
+  pruneSeenOverdueKeys,
+  readSeenOverdueKeys,
+  writeSeenOverdueKeys,
+} from '../lib/deadlinesService';
+import type { PathCardData } from '../utils/taskDisplayUtils';
+import type { AppNotification, RoomComment, FavoriteItem } from '../types';
+import {
+  deleteFavoriteById,
+  deleteFavoriteByTarget,
+  fetchMyFavorites,
+  insertFavorite,
+  sortFavoritesList,
+  updateFavoriteSortOrder,
+} from '../lib/favoritesService';
+import { FavoritesPanel } from './FavoritesPanel';
 import { resolveRoomBreadcrumbs } from '../utils/roomHierarchy';
 import { displayRootTitle } from '../utils/displayRootTitle';
 import { calculateHomeView } from '../utils/canvasMath';
@@ -77,7 +118,7 @@ import { SKETCH_ASPECT_RATIO } from './AppleDrawingModal';
 import { StickerItem } from './StickerItem';
 import { ConfirmDialog } from './ConfirmDialog';
 import { UploadCommentDialog } from './UploadCommentDialog';
-import { Minus, Plus, RotateCcw, RotateCw, LogOut, CheckSquare, Bot, UserPlus, Users, BarChart3, Network, Shield, Camera, X, Loader2, ChevronDown, Layers, Upload, Check, AlertCircle, HelpCircle, Keyboard, MousePointer, Zap } from 'lucide-react';
+import { Minus, Plus, RotateCcw, RotateCw, LogOut, CheckSquare, Bot, UserPlus, Users, BarChart3, Network, Shield, Camera, X, Loader2, ChevronDown, Layers, Upload, Check, AlertCircle, HelpCircle, Keyboard, MousePointer, Zap, MessageSquare, User, Star } from 'lucide-react';
 import { APP_VERSION } from '../version';
 import {
   isCardTranslationRunning,
@@ -852,8 +893,14 @@ export const Canvas: React.FC<CanvasProps> = ({
 
   // "My Tasks" full screen state
   const [showMyTasks, setShowMyTasks] = useState(false);
+  const [tasksInitialOverride, setTasksInitialOverride] = useState<{
+    tab?: TasksTab;
+    view?: TasksViewMode;
+    nonce?: number;
+  } | null>(null);
   const [tasksRefreshSignal, setTasksRefreshSignal] = useState(0);
   const pendingCardFocusRef = useRef<Card | null>(null);
+  const pendingHighlightCardIdRef = useRef<string | null>(null);
   const pendingMultiCardFocusRef = useRef<{
     roomId: string;
     cardIds: string[];
@@ -1079,7 +1126,9 @@ export const Canvas: React.FC<CanvasProps> = ({
   const [showShortcutsModal, setShowShortcutsModal] = useState(false);
   const [randomHintKey, setRandomHintKey] = useState<string>("doubleClick");
   const [currentUserRole, setCurrentUserRole] = useState<string | null>(null);
+  const [myProfile, setMyProfile] = useState<Profile | null>(null);
   const [showProfileMenu, setShowProfileMenu] = useState(false);
+  const [showProfileModal, setShowProfileModal] = useState(false);
   const [hasSavedDropChoice, setHasSavedDropChoice] = useState(false);
   const profileMenuRef = useRef<HTMLDivElement | null>(null);
 
@@ -1123,15 +1172,26 @@ export const Canvas: React.FC<CanvasProps> = ({
     if (!supabase) return;
     supabase
       .from('profiles')
-      .select('role')
+      .select('id, email, display_name, nickname, avatar_url, role')
       .eq('id', userId)
       .maybeSingle()
       .then(({ data }) => {
-        if (data?.role) {
-          setCurrentUserRole(data.role);
+        if (data) {
+          setMyProfile({
+            id: data.id,
+            email: data.email || userEmail || null,
+            display_name: data.display_name || null,
+            nickname: data.nickname || null,
+            avatar_url: data.avatar_url || null,
+            role: data.role || null,
+            name: data.display_name || null,
+          });
+          if (data.role) {
+            setCurrentUserRole(data.role);
+          }
         }
       });
-  }, [userId, isOfflineDemo]);
+  }, [userId, userEmail, isOfflineDemo]);
 
   // Load labels: system labels (owner_id is null) + user custom labels (owner_id = userId)
   const loadLabels = useCallback(async () => {
@@ -1241,6 +1301,345 @@ export const Canvas: React.FC<CanvasProps> = ({
   // Room AI Agent side chat panel state
   const [showAgentChat, setShowAgentChat] = useState(false);
 
+  // Room Comments side panel state, data & Realtime
+  const [showCommentsPanel, setShowCommentsPanel] = useState(false);
+  const [commentFocusCardId, setCommentFocusCardId] = useState<string | null>(null);
+  const [scrollToCommentRequest, setScrollToCommentRequest] = useState<{
+    commentId: string;
+    nonce: number;
+  } | null>(null);
+  const pendingCommentNavigationRef = useRef<{
+    roomId: string;
+    cardId: string | null;
+    commentId: string | null;
+  } | null>(null);
+  const [roomComments, setRoomComments] = useState<RoomComment[]>([]);
+  const roomCommentsRef = useRef<RoomComment[]>(roomComments);
+  roomCommentsRef.current = roomComments;
+  const [isLoadingRoomComments, setIsLoadingRoomComments] = useState(false);
+  const commentsReloadTimerRef = useRef<number | null>(null);
+  const offlineCommentsByRoomRef = useRef<Record<string, RoomComment[]>>({});
+
+  // Personal Favorites side panel state & data
+  const [showFavoritesPanel, setShowFavoritesPanel] = useState(false);
+  const [favorites, setFavorites] = useState<FavoriteItem[]>([]);
+  const favoritesRef = useRef<FavoriteItem[]>(favorites);
+  favoritesRef.current = favorites;
+  const [isLoadingFavorites, setIsLoadingFavorites] = useState(false);
+  const [favoritesLoadedOnce, setFavoritesLoadedOnce] = useState(false);
+  const favoritesRequestSeqRef = useRef(0);
+
+  const { favoriteRoomIds, favoriteCardIds } = useMemo(() => {
+    const roomIds = new Set<string>();
+    const cardIds = new Set<string>();
+    for (const fav of favorites) {
+      if (fav.card_id) {
+        cardIds.add(fav.card_id);
+      } else if (fav.room_id) {
+        roomIds.add(fav.room_id);
+      }
+    }
+    return { favoriteRoomIds: roomIds, favoriteCardIds: cardIds };
+  }, [favorites]);
+
+  // User Notifications bell, dropdown state & Realtime
+  const [showNotificationsMenu, setShowNotificationsMenu] = useState(false);
+  const showNotificationsMenuRef = useRef(showNotificationsMenu);
+  showNotificationsMenuRef.current = showNotificationsMenu;
+  const [notificationsTab, setNotificationsTab] = useState<NotificationsTab>('notifications');
+  const notificationsTabRef = useRef<NotificationsTab>(notificationsTab);
+  notificationsTabRef.current = notificationsTab;
+  const [notifications, setNotifications] = useState<AppNotification[]>([]);
+  const notificationsRef = useRef<AppNotification[]>(notifications);
+  notificationsRef.current = notifications;
+  const [isLoadingNotifications, setIsLoadingNotifications] = useState(false);
+  const [bellHighlighted, setBellHighlighted] = useState(false);
+  const bellHighlightTimerRef = useRef<number | null>(null);
+  const notificationsRefreshTimerRef = useRef<number | null>(null);
+  const roomsMembersRef = useRef<Record<string, RoomMemberInfo[]>>({});
+
+  // Deadlines tab inside Bell dropdown + overdue indicator + daily digest
+  const [deadlineTasks, setDeadlineTasks] = useState<TaskItem[]>([]);
+  const deadlineTasksRef = useRef<TaskItem[]>(deadlineTasks);
+  deadlineTasksRef.current = deadlineTasks;
+  const [deadlinesLoading, setDeadlinesLoading] = useState(false);
+  const [deadlinesLoadedOnce, setDeadlinesLoadedOnce] = useState(false);
+  const [deadlinesLoadedUserId, setDeadlinesLoadedUserId] = useState<string | null>(null);
+  const [deadlineRoomTrails, setDeadlineRoomTrails] = useState<Record<string, BreadcrumbItem[]>>({});
+  const [deadlinePathCardsMap, setDeadlinePathCardsMap] = useState<Record<string, PathCardData>>({});
+  const [deadlineNowTick, setDeadlineNowTick] = useState(0);
+  const [seenOverdueKeys, setSeenOverdueKeys] = useState<string[]>(() =>
+    userId && !isOfflineDemo ? readSeenOverdueKeys(userId) : []
+  );
+  const seenOverdueKeysRef = useRef<string[]>(seenOverdueKeys);
+  seenOverdueKeysRef.current = seenOverdueKeys;
+  const deadlinesRequestSeqRef = useRef(0);
+  const dailyDigestCheckedRef = useRef<string | null>(null);
+
+  const groupedDeadlines = useMemo(
+    () => filterAndGroupDeadlineTasks(deadlineTasks, new Date()),
+    [deadlineTasks, deadlineNowTick]
+  );
+  const groupedDeadlinesRef = useRef(groupedDeadlines);
+  groupedDeadlinesRef.current = groupedDeadlines;
+
+  const hasUnseenOverdue = useMemo(() => {
+    if (groupedDeadlines.overdue.length === 0) return false;
+    const seenSet = new Set(seenOverdueKeys);
+    return groupedDeadlines.overdue.some(
+      (entry) => !seenSet.has(getOverdueEntryKey(entry))
+    );
+  }, [groupedDeadlines.overdue, seenOverdueKeys]);
+
+  const loadMyNotifications = useCallback(
+    async (silent = false) => {
+      if (!userId || isOfflineDemo) return;
+      if (!silent) {
+        setIsLoadingNotifications(true);
+      }
+      try {
+        const rows = await fetchMyNotifications(50);
+        setNotifications(rows);
+      } catch (err) {
+        console.error('Error loading notifications:', err);
+      } finally {
+        setIsLoadingNotifications(false);
+      }
+    },
+    [userId, isOfflineDemo]
+  );
+
+  useEffect(() => {
+    if (!userId || isOfflineDemo) {
+      setNotifications([]);
+      setIsLoadingNotifications(false);
+      return;
+    }
+
+    void loadMyNotifications(false);
+
+    const supabase = getSupabase();
+    if (!supabase) return;
+
+    const channel = supabase
+      .channel(`public:notifications:${userId}`)
+      .on(
+        'postgres_changes',
+        {
+          event: 'INSERT',
+          schema: 'public',
+          table: 'notifications',
+          filter: `user_id=eq.${userId}`,
+        },
+        (payload) => {
+          const rawNew = (payload as any)?.new;
+          if (!rawNew || !rawNew.id) return;
+          const normalized = normalizeNotificationRow(rawNew);
+
+          // Best-effort local enrichment for instant render while RPC hydrates
+          if (normalized.actor_id && !normalized.actor_email && !normalized.actor_name) {
+            const membersMap = roomsMembersRef.current;
+            const roomList = normalized.room_id ? membersMap[normalized.room_id] : undefined;
+            const candidate =
+              roomList?.find((m) => m.user_id === normalized.actor_id) ||
+              Object.values(membersMap)
+                .flat()
+                .find((m) => m.user_id === normalized.actor_id);
+            if (candidate) {
+              normalized.actor_email = candidate.email;
+              normalized.actor_name = candidate.display_name ?? null;
+              normalized.actor_nickname = candidate.nickname ?? null;
+              normalized.actor_avatar_url = candidate.avatar_url ?? null;
+            }
+          }
+          if (normalized.room_id && !normalized.room_title) {
+            const cachedRoom = roomsCacheRef.current[normalized.room_id];
+            if (cachedRoom) {
+              normalized.room_title = cachedRoom.title;
+              normalized.room_door_card_id = cachedRoom.parent_card_id;
+            }
+          }
+
+          setNotifications((prev) => [
+            normalized,
+            ...prev.filter((item) => item.id !== normalized.id),
+          ]);
+
+          setBellHighlighted(true);
+          if (bellHighlightTimerRef.current) {
+            window.clearTimeout(bellHighlightTimerRef.current);
+          }
+          bellHighlightTimerRef.current = window.setTimeout(() => {
+            setBellHighlighted(false);
+            bellHighlightTimerRef.current = null;
+          }, 1800);
+
+          if (notificationsRefreshTimerRef.current) {
+            window.clearTimeout(notificationsRefreshTimerRef.current);
+          }
+          notificationsRefreshTimerRef.current = window.setTimeout(() => {
+            notificationsRefreshTimerRef.current = null;
+            void loadMyNotifications(true);
+          }, 180);
+        }
+      )
+      .subscribe();
+
+    return () => {
+      if (bellHighlightTimerRef.current) {
+        window.clearTimeout(bellHighlightTimerRef.current);
+        bellHighlightTimerRef.current = null;
+      }
+      if (notificationsRefreshTimerRef.current) {
+        window.clearTimeout(notificationsRefreshTimerRef.current);
+        notificationsRefreshTimerRef.current = null;
+      }
+      supabase.removeChannel(channel);
+    };
+  }, [userId, isOfflineDemo, loadMyNotifications]);
+
+  const handleMarkAllNotificationsRead = useCallback(async () => {
+    const prev = notificationsRef.current;
+    const nowIso = new Date().toISOString();
+    setNotifications((curr) =>
+      curr.map((item) => (item.read_at ? item : { ...item, read_at: nowIso }))
+    );
+    if (isOfflineDemo) return;
+    try {
+      await markNotificationsRead(null);
+    } catch (err) {
+      setNotifications(prev);
+      showToast(translateDbError(err));
+    }
+  }, [isOfflineDemo, showToast]);
+
+  const { openCommentsCount, openCommentsByCardId } = useMemo(() => {
+    const { activeThreads } = buildCommentThreads(roomComments);
+    const byCard = new Map<string, number>();
+    for (const thread of activeThreads) {
+      const cid = thread.root.card_id;
+      if (cid) {
+        byCard.set(cid, (byCard.get(cid) || 0) + 1);
+      }
+    }
+    return {
+      openCommentsCount: activeThreads.length,
+      openCommentsByCardId: byCard,
+    };
+  }, [roomComments]);
+
+  const handleOpenCardComments = useCallback((cardId: string) => {
+    setCommentFocusCardId(cardId);
+    setShowAgentChat(false);
+    setShowFavoritesPanel(false);
+    setShowCommentsPanel(true);
+  }, []);
+
+  const loadRoomComments = useCallback(
+    async (targetRoomId: string, silent = false) => {
+      if (!targetRoomId || isOfflineDemo) return;
+      if (!silent) {
+        setIsLoadingRoomComments(true);
+      }
+      try {
+        const rows = await fetchRoomComments(targetRoomId);
+        if (currentRoomIdRef.current === targetRoomId) {
+          setRoomComments(rows);
+        }
+      } catch (err) {
+        console.error('Error loading room comments:', err);
+      } finally {
+        if (currentRoomIdRef.current === targetRoomId) {
+          setIsLoadingRoomComments(false);
+        }
+      }
+    },
+    [isOfflineDemo]
+  );
+
+  useEffect(() => {
+    if (!currentRoomId) return;
+    const targetRoomId = currentRoomId;
+
+    const pendingNav = pendingCommentNavigationRef.current;
+    if (pendingNav && pendingNav.roomId === targetRoomId) {
+      pendingCommentNavigationRef.current = null;
+      setCommentFocusCardId(pendingNav.cardId);
+      setShowAgentChat(false);
+      setShowFavoritesPanel(false);
+      setShowCommentsPanel(true);
+      if (pendingNav.commentId) {
+        setScrollToCommentRequest({
+          commentId: pendingNav.commentId,
+          nonce: Date.now(),
+        });
+      }
+    } else {
+      setCommentFocusCardId(null);
+    }
+
+    if (commentsReloadTimerRef.current) {
+      window.clearTimeout(commentsReloadTimerRef.current);
+      commentsReloadTimerRef.current = null;
+    }
+
+    if (isOfflineDemo) {
+      setRoomComments(offlineCommentsByRoomRef.current[targetRoomId] || []);
+      setIsLoadingRoomComments(false);
+      return;
+    }
+
+    setRoomComments([]);
+    void loadRoomComments(targetRoomId, false);
+
+    const supabase = getSupabase();
+    if (!supabase) return;
+
+    const scheduleReload = () => {
+      if (commentsReloadTimerRef.current) {
+        window.clearTimeout(commentsReloadTimerRef.current);
+      }
+      commentsReloadTimerRef.current = window.setTimeout(() => {
+        commentsReloadTimerRef.current = null;
+        if (currentRoomIdRef.current === targetRoomId) {
+          void loadRoomComments(targetRoomId, true);
+        }
+      }, 300);
+    };
+
+    const channel = supabase
+      .channel(`public:room_comments:${targetRoomId}`)
+      .on(
+        'postgres_changes',
+        {
+          event: 'INSERT',
+          schema: 'public',
+          table: 'room_comments',
+          filter: `room_id=eq.${targetRoomId}`,
+        },
+        scheduleReload
+      )
+      .on(
+        'postgres_changes',
+        {
+          event: 'UPDATE',
+          schema: 'public',
+          table: 'room_comments',
+          filter: `room_id=eq.${targetRoomId}`,
+        },
+        scheduleReload
+      )
+      .subscribe();
+
+    return () => {
+      if (commentsReloadTimerRef.current) {
+        window.clearTimeout(commentsReloadTimerRef.current);
+        commentsReloadTimerRef.current = null;
+      }
+      supabase.removeChannel(channel);
+    };
+  }, [currentRoomId, isOfflineDemo, loadRoomComments]);
+
   // Cards pulse highlight when used by agent
   const [highlightedCardIds, setHighlightedCardIds] = useState<Set<string>>(new Set());
   const highlightTimerRef = useRef<number | null>(null);
@@ -1275,6 +1674,7 @@ export const Canvas: React.FC<CanvasProps> = ({
   // Child room previews and media preview modal state
   const [roomPreviews, setRoomPreviews] = useState<Record<string, RoomPreview>>({});
   const [roomsMembers, setRoomsMembers] = useState<Record<string, RoomMemberInfo[]>>({});
+  roomsMembersRef.current = roomsMembers;
   const [previewAttachment, setPreviewAttachment] = useState<CardAttachment | null>(null);
 
   // Room Snapshot for Sketch Background state
@@ -2588,9 +2988,9 @@ export const Canvas: React.FC<CanvasProps> = ({
       });
       setIsRoomLoading(false);
       setRoomMembers([
-        { id: userId || 'demo-user', email: userEmail || 'demo@simpleteam.io' },
-        { id: 'colleague-1', email: 'alex@simpleteam.io' },
-        { id: 'colleague-2', email: 'maria@simpleteam.io' },
+        { id: userId || 'demo-user', email: userEmail || 'demo@simpleteam.io', display_name: 'Demo User', nickname: 'demo' },
+        { id: 'colleague-1', email: 'alex@simpleteam.io', display_name: 'Alex', nickname: 'alex' },
+        { id: 'colleague-2', email: 'maria@simpleteam.io', display_name: 'Maria', nickname: 'maria' },
       ]);
       if (pendingMultiCardFocusRef.current && pendingMultiCardFocusRef.current.roomId === targetRoomId) {
         const focusReq = pendingMultiCardFocusRef.current;
@@ -2616,9 +3016,24 @@ export const Canvas: React.FC<CanvasProps> = ({
       } else if (pendingCardFocusRef.current) {
         const target = pendingCardFocusRef.current;
         pendingCardFocusRef.current = null;
+        const shouldHighlight = pendingHighlightCardIdRef.current === target.id;
+        if (shouldHighlight) {
+          pendingHighlightCardIdRef.current = null;
+          setSelectedCardIds(new Set([target.id]));
+        }
         setSelectedCardId(target.id);
         setTimeout(() => {
           handleFocusOnCard(target);
+          if (shouldHighlight) {
+            setHighlightedCardIds(new Set([target.id]));
+            if (highlightTimerRef.current) {
+              window.clearTimeout(highlightTimerRef.current);
+            }
+            highlightTimerRef.current = window.setTimeout(() => {
+              setHighlightedCardIds(new Set());
+              highlightTimerRef.current = null;
+            }, 1500);
+          }
         }, 80);
       } else if (!loadSavedCamera(targetRoomId)) {
         setCameraTransform(calculateHomeView(computeEffectiveLayout(roomCards, measuredHeightsRef.current)), { commitNow: true });
@@ -2772,10 +3187,25 @@ export const Canvas: React.FC<CanvasProps> = ({
           } else if (pendingCardFocusRef.current) {
             const target = pendingCardFocusRef.current;
             pendingCardFocusRef.current = null;
+            const shouldHighlight = pendingHighlightCardIdRef.current === target.id;
+            if (shouldHighlight) {
+              pendingHighlightCardIdRef.current = null;
+              setSelectedCardIds(new Set([target.id]));
+            }
             setSelectedCardId(target.id);
             setTimeout(() => {
               const effectiveTarget = effectiveCardsRef.current.find((c) => c.id === target.id) || target;
               handleFocusOnCard(effectiveTarget);
+              if (shouldHighlight) {
+                setHighlightedCardIds(new Set([target.id]));
+                if (highlightTimerRef.current) {
+                  window.clearTimeout(highlightTimerRef.current);
+                }
+                highlightTimerRef.current = window.setTimeout(() => {
+                  setHighlightedCardIds(new Set());
+                  highlightTimerRef.current = null;
+                }, 1500);
+              }
             }, 80);
           } else if (!loadSavedCamera(targetRoomId)) {
             setCameraTransform(calculateHomeView(computeEffectiveLayout(data, measuredHeightsRef.current)), { commitNow: true });
@@ -3090,6 +3520,10 @@ export const Canvas: React.FC<CanvasProps> = ({
         const membersList: Profile[] = data.map((m: any) => ({
           id: m.id || m.user_id,
           email: m.email || null,
+          display_name: m.display_name ?? null,
+          nickname: m.nickname ?? null,
+          avatar_url: m.avatar_url ?? null,
+          name: m.display_name || null,
         }));
         setRoomMembers(membersList);
       }
@@ -3675,6 +4109,10 @@ export const Canvas: React.FC<CanvasProps> = ({
           data.map((m: any) => ({
             id: m.id || m.user_id,
             email: m.email || null,
+            display_name: m.display_name ?? null,
+            nickname: m.nickname ?? null,
+            avatar_url: m.avatar_url ?? null,
+            name: m.display_name || null,
           }))
         );
       }
@@ -5228,6 +5666,261 @@ export const Canvas: React.FC<CanvasProps> = ({
     [effectiveCards, handleFocusOnCard]
   );
 
+  // Focus camera on a comment-linked card/sticker: close panel, center without reserve, select, highlight 1.5s
+  const handleFocusCommentCard = useCallback(
+    (cardId: string) => {
+      const targetCard = effectiveCards.find((c) => c.id === cardId);
+      if (!targetCard) return;
+
+      setShowCommentsPanel(false);
+      setCommentFocusCardId(null);
+
+      const cardWidth = targetCard.width || 240;
+      const cardHeight = targetCard.height || 160;
+      const cardCenterX = targetCard.pos_x + cardWidth / 2;
+      const cardCenterY = targetCard.pos_y + cardHeight / 2;
+
+      const viewportW = window.innerWidth;
+      const viewportH = window.innerHeight;
+      const visibleCenterX = viewportW / 2;
+      const fitScale = Math.min(
+        1.15,
+        Math.max(0.35, (viewportW - 80) / Math.max(cardWidth, 1)),
+        Math.max(0.35, (viewportH - 120) / Math.max(cardHeight, 1))
+      );
+      const targetScale = targetCard.type === 'sticker' ? fitScale : 1.15;
+
+      animateCameraTo({
+        x: visibleCenterX - cardCenterX * targetScale,
+        y: viewportH / 2 - cardCenterY * targetScale,
+        scale: targetScale,
+      });
+
+      setSelectedCardIds(new Set([cardId]));
+      setSelectedCardId(cardId);
+
+      setHighlightedCardIds(new Set([cardId]));
+      if (highlightTimerRef.current) {
+        window.clearTimeout(highlightTimerRef.current);
+      }
+      highlightTimerRef.current = window.setTimeout(() => {
+        setHighlightedCardIds(new Set());
+        highlightTimerRef.current = null;
+      }, 1500);
+    },
+    [effectiveCards, animateCameraTo]
+  );
+
+  const handleApplyCommentTranslations = useCallback(
+    (
+      targetRoomId: string,
+      targetLang: TextLang,
+      translations: Record<string, { h: string; t: string }>
+    ) => {
+      if (currentRoomIdRef.current !== targetRoomId) return;
+      setRoomComments((prev) =>
+        prev.map((c) => {
+          const patch = translations[c.id];
+          if (!patch) return c;
+          return {
+            ...c,
+            body_translations: {
+              ...(c.body_translations || {}),
+              [targetLang]: patch,
+            },
+          };
+        })
+      );
+    },
+    []
+  );
+
+  // Room Comments optimistic handlers
+  const handleAddRoomComment = useCallback(
+    async (
+      body: string,
+      parentId: string | null = null,
+      cardId: string | null = null
+    ): Promise<boolean> => {
+      const targetRoomId = currentRoomIdRef.current;
+      if (!targetRoomId) return false;
+
+      const prevComments = roomCommentsRef.current;
+      const parentComment = parentId ? prevComments.find((c) => c.id === parentId) : null;
+      const effectiveParentId = parentComment?.parent_id || parentId || null;
+      const effectiveCardId = effectiveParentId ? null : cardId || null;
+      const tempId = `temp-comment-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+
+      const optimistic: RoomComment = {
+        id: tempId,
+        room_id: targetRoomId,
+        card_id: effectiveCardId,
+        parent_id: effectiveParentId,
+        author_id: userId || null,
+        author_email: myProfile?.email || userEmail || null,
+        author_name: myProfile?.display_name ?? null,
+        author_nickname: myProfile?.nickname ?? null,
+        author_avatar_url: myProfile?.avatar_url ?? null,
+        body,
+        created_at: new Date().toISOString(),
+        edited_at: null,
+        resolved_at: null,
+        resolved_by: null,
+        deleted: false,
+      };
+
+      const nextList = prevComments
+        .map((c) =>
+          effectiveParentId && c.id === effectiveParentId
+            ? { ...c, resolved_at: null, resolved_by: null }
+            : c
+        )
+        .concat(optimistic);
+
+      setRoomComments(nextList);
+
+      if (isOfflineDemo) {
+        offlineCommentsByRoomRef.current[targetRoomId] = nextList;
+        return true;
+      }
+
+      try {
+        const realId = await addRoomComment({
+          roomId: targetRoomId,
+          body,
+          cardId: effectiveCardId,
+          parentId: effectiveParentId,
+        });
+        if (currentRoomIdRef.current === targetRoomId && realId) {
+          setRoomComments((curr) =>
+            curr.map((c) => (c.id === tempId ? { ...c, id: realId } : c))
+          );
+        }
+        return true;
+      } catch (err) {
+        if (currentRoomIdRef.current === targetRoomId) {
+          setRoomComments(prevComments);
+        }
+        showToast(translateDbError(err));
+        return false;
+      }
+    },
+    [userId, userEmail, isOfflineDemo, showToast]
+  );
+
+  const handleEditRoomComment = useCallback(
+    async (commentId: string, body: string): Promise<boolean> => {
+      const targetRoomId = currentRoomIdRef.current;
+      if (!targetRoomId) return false;
+
+      const prevComments = roomCommentsRef.current;
+      const nextList = prevComments.map((c) =>
+        c.id === commentId ? { ...c, body, edited_at: new Date().toISOString() } : c
+      );
+      setRoomComments(nextList);
+
+      if (isOfflineDemo) {
+        offlineCommentsByRoomRef.current[targetRoomId] = nextList;
+        return true;
+      }
+
+      try {
+        await editRoomComment(commentId, body);
+        return true;
+      } catch (err) {
+        if (currentRoomIdRef.current === targetRoomId) {
+          setRoomComments(prevComments);
+        }
+        showToast(translateDbError(err));
+        return false;
+      }
+    },
+    [isOfflineDemo, showToast]
+  );
+
+  const handleDeleteRoomCommentRequest = useCallback(
+    (comment: RoomComment, hasLiveReplies: boolean) => {
+      const targetRoomId = currentRoomIdRef.current;
+      if (!targetRoomId) return;
+
+      const isRoot = !comment.parent_id;
+      const message = isRoot
+        ? hasLiveReplies
+          ? t('comments.deleteRootWithRepliesConfirmMessage')
+          : t('comments.deleteThreadConfirmMessage')
+        : t('comments.deleteReplyConfirmMessage');
+
+      setConfirmDialog({
+        isOpen: true,
+        title: t('comments.deleteConfirmTitle'),
+        message,
+        confirmLabel: t('comments.delete'),
+        cancelLabel: t('comments.cancel'),
+        isDestructive: true,
+        onConfirm: async () => {
+          setConfirmDialog(null);
+          const prevComments = roomCommentsRef.current;
+          const nextList =
+            isRoot && hasLiveReplies
+              ? prevComments.map((c) =>
+                  c.id === comment.id ? { ...c, deleted: true, body: '' } : c
+                )
+              : prevComments.filter((c) => c.id !== comment.id);
+          setRoomComments(nextList);
+
+          if (isOfflineDemo) {
+            offlineCommentsByRoomRef.current[targetRoomId] = nextList;
+            return;
+          }
+
+          try {
+            await deleteRoomComment(comment.id);
+          } catch (err) {
+            if (currentRoomIdRef.current === targetRoomId) {
+              setRoomComments(prevComments);
+            }
+            showToast(translateDbError(err));
+          }
+        },
+      });
+    },
+    [isOfflineDemo, showToast, t]
+  );
+
+  const handleResolveRoomCommentThread = useCallback(
+    async (rootId: string, resolved: boolean): Promise<void> => {
+      const targetRoomId = currentRoomIdRef.current;
+      if (!targetRoomId) return;
+
+      const prevComments = roomCommentsRef.current;
+      const nextList = prevComments.map((c) =>
+        c.id === rootId
+          ? {
+              ...c,
+              resolved_at: resolved ? new Date().toISOString() : null,
+              resolved_by: resolved ? userId || null : null,
+            }
+          : c
+      );
+      setRoomComments(nextList);
+
+      if (isOfflineDemo) {
+        offlineCommentsByRoomRef.current[targetRoomId] = nextList;
+        return;
+      }
+
+      try {
+        await resolveRoomComment(rootId, resolved);
+      } catch (err) {
+        if (currentRoomIdRef.current === targetRoomId) {
+          setRoomComments(prevComments);
+        }
+        showToast(translateDbError(err));
+      }
+    },
+    [userId, isOfflineDemo, showToast]
+  );
+
   // Effective selected card IDs in current room (excluding shared pins; includes stickers)
   const effectiveSelectedCardIds = useMemo(() => {
     const ids = new Set<string>();
@@ -5416,6 +6109,976 @@ export const Canvas: React.FC<CanvasProps> = ({
       }
     },
     [isOfflineDemo, roomsCache, handleFocusOnCard, switchToRoom, saveCurrentCameraNow, userId]
+  );
+
+  // Navigate from Notifications dropdown to comment, card/subtask, or room
+  const handleClickNotification = useCallback(
+    async (notification: AppNotification) => {
+      setShowNotificationsMenu(false);
+
+      if (!notification.read_at) {
+        const nowIso = new Date().toISOString();
+        setNotifications((curr) =>
+          curr.map((item) =>
+            item.id === notification.id ? { ...item, read_at: nowIso } : item
+          )
+        );
+        if (!isOfflineDemo) {
+          markNotificationsRead([notification.id]).catch((err) => {
+            console.error('Error marking notification read:', err);
+          });
+        }
+      }
+
+      if (isOfflineDemo) return;
+      const supabase = getSupabase();
+      if (!supabase) return;
+
+      const navigateToRoomIfNeeded = async (targetRoomId: string) => {
+        if (currentRoomIdRef.current === targetRoomId) return;
+        const trail = await resolveRoomBreadcrumbs(
+          targetRoomId,
+          false,
+          offlineRoomsRef.current,
+          offlineCardsRef.current,
+          roomsCache,
+          (room) => setRoomsCache((prev) => ({ ...prev, [room.id]: room }))
+        );
+        setBreadcrumbs(trail);
+        setRoomHistory(trail.slice(0, -1).map((item) => item.roomId));
+        saveCurrentCameraNow();
+        switchToRoom(targetRoomId, false);
+      };
+
+      const triggerHighlightPulse = (cardId: string) => {
+        setHighlightedCardIds(new Set([cardId]));
+        if (highlightTimerRef.current) {
+          window.clearTimeout(highlightTimerRef.current);
+        }
+        highlightTimerRef.current = window.setTimeout(() => {
+          setHighlightedCardIds(new Set());
+          highlightTimerRef.current = null;
+        }, 1500);
+      };
+
+      try {
+        if (
+          notification.kind === 'mention' ||
+          notification.kind === 'reply' ||
+          notification.kind === 'card_comment'
+        ) {
+          const targetRoomId = notification.room_id;
+          if (!targetRoomId) {
+            showToast(t('notifications.objectDeleted'));
+            return;
+          }
+
+          const { data: roomRow, error: roomErr } = await supabase
+            .from('rooms')
+            .select('id')
+            .eq('id', targetRoomId)
+            .maybeSingle();
+          if (roomErr || !roomRow) {
+            showToast(t('notifications.objectDeleted'));
+            return;
+          }
+
+          if (notification.card_id) {
+            const { data: cardRow, error: cardErr } = await supabase
+              .from('cards')
+              .select('id, deleted_at')
+              .eq('id', notification.card_id)
+              .maybeSingle();
+            if (cardErr || !cardRow || cardRow.deleted_at) {
+              showToast(t('notifications.objectDeleted'));
+              return;
+            }
+          }
+
+          if (notification.comment_id) {
+            const { data: commentRow, error: commentErr } = await supabase
+              .from('room_comments')
+              .select('id, deleted_at')
+              .eq('id', notification.comment_id)
+              .maybeSingle();
+            if (commentErr || !commentRow || commentRow.deleted_at) {
+              showToast(t('notifications.objectDeleted'));
+              return;
+            }
+          }
+
+          setShowMyTasks(false);
+
+          if (currentRoomIdRef.current === targetRoomId) {
+            setCommentFocusCardId(notification.card_id || null);
+            setShowAgentChat(false);
+            setShowFavoritesPanel(false);
+            setShowCommentsPanel(true);
+            if (notification.comment_id) {
+              if (!roomCommentsRef.current.some((c) => c.id === notification.comment_id)) {
+                void loadRoomComments(targetRoomId, true);
+              }
+              setScrollToCommentRequest({
+                commentId: notification.comment_id,
+                nonce: Date.now(),
+              });
+            }
+          } else {
+            pendingCommentNavigationRef.current = {
+              roomId: targetRoomId,
+              cardId: notification.card_id || null,
+              commentId: notification.comment_id || null,
+            };
+            await navigateToRoomIfNeeded(targetRoomId);
+          }
+          return;
+        }
+
+        if (notification.kind === 'assigned') {
+          const targetRoomId = notification.room_id;
+          const focusCardId = notification.payload?.parent_card_id || notification.card_id;
+          if (!targetRoomId || !focusCardId) {
+            showToast(t('notifications.objectDeleted'));
+            return;
+          }
+
+          const { data: roomRow, error: roomErr } = await supabase
+            .from('rooms')
+            .select('id')
+            .eq('id', targetRoomId)
+            .maybeSingle();
+          if (roomErr || !roomRow) {
+            showToast(t('notifications.objectDeleted'));
+            return;
+          }
+
+          const { data: cardRow, error: cardErr } = await supabase
+            .from('cards')
+            .select(CARD_COLUMNS_WITH_LABEL)
+            .eq('id', focusCardId)
+            .maybeSingle<Card>();
+          if (cardErr || !cardRow || cardRow.deleted_at) {
+            showToast(t('notifications.objectDeleted'));
+            return;
+          }
+
+          let subtaskTarget: { listId: string; itemId: string } | null = null;
+          if (notification.payload?.parent_card_id && notification.card_id) {
+            const groups = normalizeChecklist(cardRow.checklist);
+            for (const g of groups) {
+              const foundItem = (g.items || []).find(
+                (it: any) =>
+                  it.id === notification.card_id || it.card_id === notification.card_id
+              );
+              if (foundItem) {
+                subtaskTarget = { listId: g.id, itemId: foundItem.id };
+                break;
+              }
+            }
+            if (!subtaskTarget) {
+              showToast(t('notifications.objectDeleted'));
+              return;
+            }
+            const tGroup = groups.find((g) => g.id === subtaskTarget!.listId);
+            const vis = (tGroup?.items || []).filter((it: any) => !it.hidden);
+            const visIdx = vis.findIndex((it: any) => it.id === subtaskTarget!.itemId);
+            if (visIdx >= LONG_CHECKLIST_LIMIT || (visIdx === -1 && vis.length > LONG_CHECKLIST_LIMIT)) {
+              setChecklistExpandedLocal(userId, subtaskTarget.listId, true);
+            }
+          }
+
+          const triggerSubtaskHighlight = (delay: number) => {
+            if (!subtaskTarget) return;
+            const st = subtaskTarget;
+            window.setTimeout(() => {
+              window.dispatchEvent(
+                new CustomEvent('expand-checklist-group', {
+                  detail: { cardId: cardRow.id, listId: st.listId, itemId: st.itemId },
+                })
+              );
+              window.dispatchEvent(
+                new CustomEvent('highlight-checklist-item', {
+                  detail: { cardId: cardRow.id, itemId: st.itemId },
+                })
+              );
+            }, delay);
+          };
+
+          setShowMyTasks(false);
+
+          if (currentRoomIdRef.current === targetRoomId) {
+            const effectiveCard =
+              effectiveCardsRef.current.find((c) => c.id === cardRow.id) || cardRow;
+            setSelectedCardIds(new Set([cardRow.id]));
+            setSelectedCardId(cardRow.id);
+            handleFocusOnCard(effectiveCard);
+            triggerHighlightPulse(cardRow.id);
+            triggerSubtaskHighlight(120);
+          } else {
+            pendingCardFocusRef.current = cardRow;
+            pendingHighlightCardIdRef.current = cardRow.id;
+            await navigateToRoomIfNeeded(targetRoomId);
+            triggerSubtaskHighlight(350);
+          }
+          return;
+        }
+
+        if (notification.kind === 'access_granted') {
+          const targetRoomId = notification.room_id;
+          if (!targetRoomId) {
+            showToast(t('notifications.objectDeleted'));
+            return;
+          }
+          const { data: roomRow, error: roomErr } = await supabase
+            .from('rooms')
+            .select('id')
+            .eq('id', targetRoomId)
+            .maybeSingle();
+          if (roomErr || !roomRow) {
+            showToast(t('notifications.objectDeleted'));
+            return;
+          }
+          setShowMyTasks(false);
+          await navigateToRoomIfNeeded(targetRoomId);
+          return;
+        }
+
+        // Fallback (e.g. 'ping')
+        if (notification.room_id) {
+          const { data: roomRow } = await supabase
+            .from('rooms')
+            .select('id')
+            .eq('id', notification.room_id)
+            .maybeSingle();
+          if (!roomRow) {
+            showToast(t('notifications.objectDeleted'));
+            return;
+          }
+          setShowMyTasks(false);
+          if (notification.card_id) {
+            const { data: cardRow } = await supabase
+              .from('cards')
+              .select(CARD_COLUMNS_WITH_LABEL)
+              .eq('id', notification.card_id)
+              .maybeSingle<Card>();
+            if (!cardRow || cardRow.deleted_at) {
+              showToast(t('notifications.objectDeleted'));
+              return;
+            }
+            if (currentRoomIdRef.current === notification.room_id) {
+              const effectiveCard =
+                effectiveCardsRef.current.find((c) => c.id === cardRow.id) || cardRow;
+              setSelectedCardIds(new Set([cardRow.id]));
+              setSelectedCardId(cardRow.id);
+              handleFocusOnCard(effectiveCard);
+              triggerHighlightPulse(cardRow.id);
+            } else {
+              pendingCardFocusRef.current = cardRow;
+              pendingHighlightCardIdRef.current = cardRow.id;
+              await navigateToRoomIfNeeded(notification.room_id);
+            }
+          } else {
+            await navigateToRoomIfNeeded(notification.room_id);
+          }
+        }
+      } catch (err) {
+        console.error('Error navigating from notification:', err);
+        showToast(t('notifications.objectDeleted'));
+      }
+    },
+    [
+      isOfflineDemo,
+      roomsCache,
+      saveCurrentCameraNow,
+      switchToRoom,
+      showToast,
+      t,
+      loadRoomComments,
+      handleFocusOnCard,
+      userId,
+    ]
+  );
+
+  const markDeadlinesSeenNow = useCallback(
+    (entries: DeadlineEntry[]) => {
+      if (!userId || isOfflineDemo) return;
+      const next = markOverdueEntriesSeen(seenOverdueKeysRef.current, entries);
+      if (!areOverdueKeyListsEqual(seenOverdueKeysRef.current, next)) {
+        seenOverdueKeysRef.current = next;
+        writeSeenOverdueKeys(userId, next);
+        setSeenOverdueKeys(next);
+      }
+    },
+    [userId, isOfflineDemo]
+  );
+
+  const loadMyDeadlines = useCallback(
+    async (opts?: { resolvePaths?: boolean; silent?: boolean; checkDailyDigest?: boolean }) => {
+      if (!userId || isOfflineDemo) {
+        setDeadlineTasks([]);
+        setDeadlinesLoadedOnce(false);
+        setDeadlinesLoadedUserId(null);
+        setDeadlinesLoading(false);
+        return;
+      }
+
+      const resolvePaths = Boolean(opts?.resolvePaths);
+      const silent = Boolean(opts?.silent);
+      const checkDailyDigest = Boolean(opts?.checkDailyDigest);
+      const reqId = ++deadlinesRequestSeqRef.current;
+
+      if (!silent) {
+        setDeadlinesLoading(true);
+      }
+
+      try {
+        const tasks = await fetchMyDeadlineTasks(userId, isOfflineDemo, offlineCardsRef.current);
+        if (deadlinesRequestSeqRef.current !== reqId) return;
+
+        setDeadlineTasks(tasks);
+        setDeadlinesLoadedOnce(true);
+        setDeadlinesLoadedUserId(userId);
+
+        if (checkDailyDigest) {
+          const todayKey = getLocalCalendarDateKey(new Date());
+          const guardKey = `${userId}:${todayKey}`;
+          if (dailyDigestCheckedRef.current !== guardKey) {
+            dailyDigestCheckedRef.current = guardKey;
+            const storageKey = getDailyDigestStorageKey(userId);
+            let storedDay: string | null = null;
+            try {
+              storedDay = window.localStorage.getItem(storageKey);
+            } catch {
+              storedDay = null;
+            }
+            if (storedDay !== todayKey) {
+              try {
+                window.localStorage.setItem(storageKey, todayKey);
+              } catch {
+                // Ignore storage quota errors
+              }
+              const digestGroups = filterAndGroupDeadlineTasks(tasks, new Date());
+              const overdueCount = digestGroups.overdue.length;
+              const todayCount = digestGroups.today.length;
+              if (overdueCount > 0 || todayCount > 0) {
+                showToast(
+                  t('notifications.dailyDigestToast', {
+                    overdue: overdueCount,
+                    today: todayCount,
+                  }),
+                  () => {
+                    setShowProfileMenu(false);
+                    setNotificationsTab('deadlines');
+                    setShowNotificationsMenu(true);
+                    markDeadlinesSeenNow(
+                      groupedDeadlinesRef.current.overdue.length > 0
+                        ? groupedDeadlinesRef.current.overdue
+                        : digestGroups.overdue
+                    );
+                    void loadMyDeadlines({
+                      resolvePaths: true,
+                      silent: deadlineTasksRef.current.length > 0,
+                    });
+                  },
+                  t('notifications.viewAction')
+                );
+              }
+            }
+          }
+        }
+
+        if (resolvePaths) {
+          const uniqueRoomIds = Array.from(
+            new Set(tasks.map((item) => item.room_id).filter(Boolean))
+          );
+          const trailsMap: Record<string, BreadcrumbItem[]> = {};
+
+          await Promise.all(
+            uniqueRoomIds.map(async (roomId) => {
+              const trail = await resolveRoomBreadcrumbs(
+                roomId,
+                false,
+                offlineRoomsRef.current,
+                offlineCardsRef.current,
+                roomsCacheRef.current,
+                (room) => setRoomsCache((prev) => ({ ...prev, [room.id]: room }))
+              );
+              trailsMap[roomId] = trail;
+            })
+          );
+
+          if (deadlinesRequestSeqRef.current !== reqId) return;
+          setDeadlineRoomTrails(trailsMap);
+
+          const parentCardIds = Array.from(
+            new Set(
+              Object.values(trailsMap)
+                .flat()
+                .map((item) => item.parentCardId)
+                .filter((id): id is string => typeof id === 'string' && id.length > 0)
+            )
+          );
+
+          if (parentCardIds.length > 0) {
+            const supabase = getSupabase();
+            if (supabase) {
+              const { data: pathCards } = await supabase
+                .from('cards')
+                .select('id, title, title_translations')
+                .in('id', parentCardIds)
+                .is('deleted_at', null);
+
+              if (
+                deadlinesRequestSeqRef.current === reqId &&
+                Array.isArray(pathCards) &&
+                pathCards.length > 0
+              ) {
+                setDeadlinePathCardsMap((prev) => {
+                  const next = { ...prev };
+                  for (const row of pathCards) {
+                    if (row?.id) {
+                      next[row.id] = {
+                        id: row.id,
+                        title: row.title ?? null,
+                        title_translations:
+                          (row.title_translations as HashedTranslationsMap | null | undefined) ??
+                          null,
+                      };
+                    }
+                  }
+                  return next;
+                });
+              }
+            }
+          }
+        }
+      } catch (err) {
+        console.error('Error loading deadline tasks:', err);
+      } finally {
+        if (deadlinesRequestSeqRef.current === reqId) {
+          setDeadlinesLoading(false);
+        }
+      }
+    },
+    [userId, isOfflineDemo, showToast, t, markDeadlinesSeenNow]
+  );
+
+  // Overdue indicator & daily digest on sign-in + 10-minute lightweight refresh + 1-min local clock tick
+  useEffect(() => {
+    if (!userId || isOfflineDemo) {
+      setDeadlineTasks([]);
+      setDeadlinesLoadedOnce(false);
+      setDeadlinesLoadedUserId(null);
+      setDeadlinesLoading(false);
+      seenOverdueKeysRef.current = [];
+      setSeenOverdueKeys([]);
+      return;
+    }
+
+    setDeadlinesLoadedUserId(null);
+    const initialSeen = readSeenOverdueKeys(userId);
+    seenOverdueKeysRef.current = initialSeen;
+    setSeenOverdueKeys(initialSeen);
+
+    void loadMyDeadlines({
+      resolvePaths: false,
+      silent: false,
+      checkDailyDigest: true,
+    });
+
+    const pollInterval = window.setInterval(() => {
+      const shouldResolvePaths =
+        showNotificationsMenuRef.current && notificationsTabRef.current === 'deadlines';
+      void loadMyDeadlines({
+        resolvePaths: shouldResolvePaths,
+        silent: true,
+      });
+    }, 10 * 60 * 1000);
+
+    const tickInterval = window.setInterval(() => {
+      setDeadlineNowTick((n) => n + 1);
+    }, 60 * 1000);
+
+    return () => {
+      window.clearInterval(pollInterval);
+      window.clearInterval(tickInterval);
+    };
+  }, [userId, isOfflineDemo, loadMyDeadlines]);
+
+  // Sync/prune seen overdue keys whenever overdue tasks recalculate or Deadlines tab is viewed
+  useEffect(() => {
+    if (!userId || isOfflineDemo || deadlinesLoadedUserId !== userId) return;
+
+    const currentOverdue = groupedDeadlines.overdue;
+    const isViewingDeadlines = showNotificationsMenu && notificationsTab === 'deadlines';
+    const next = isViewingDeadlines
+      ? markOverdueEntriesSeen(seenOverdueKeysRef.current, currentOverdue)
+      : pruneSeenOverdueKeys(seenOverdueKeysRef.current, currentOverdue);
+
+    if (!areOverdueKeyListsEqual(seenOverdueKeysRef.current, next)) {
+      seenOverdueKeysRef.current = next;
+      writeSeenOverdueKeys(userId, next);
+      setSeenOverdueKeys(next);
+    }
+  }, [
+    userId,
+    isOfflineDemo,
+    deadlinesLoadedUserId,
+    groupedDeadlines.overdue,
+    showNotificationsMenu,
+    notificationsTab,
+  ]);
+
+  const handleToggleNotificationsMenu = useCallback(() => {
+    setShowNotificationsMenu((prev) => {
+      const next = !prev;
+      if (next) {
+        setShowProfileMenu(false);
+        if (notificationsTabRef.current === 'deadlines') {
+          markDeadlinesSeenNow(groupedDeadlinesRef.current.overdue);
+        }
+        void loadMyNotifications(notificationsRef.current.length > 0);
+        void loadMyDeadlines({
+          resolvePaths: true,
+          silent: deadlineTasksRef.current.length > 0,
+        });
+      }
+      return next;
+    });
+  }, [loadMyNotifications, loadMyDeadlines, markDeadlinesSeenNow]);
+
+  const handleSelectNotificationsTab = useCallback(
+    (tab: NotificationsTab) => {
+      setNotificationsTab(tab);
+      if (tab === 'deadlines') {
+        markDeadlinesSeenNow(groupedDeadlinesRef.current.overdue);
+        void loadMyDeadlines({
+          resolvePaths: true,
+          silent: deadlineTasksRef.current.length > 0,
+        });
+      }
+    },
+    [loadMyDeadlines, markDeadlinesSeenNow]
+  );
+
+  const handleClickDeadlineTask = useCallback(
+    async (task: TaskItem) => {
+      setShowNotificationsMenu(false);
+
+      let targetCard: Card | null = null;
+      if (isOfflineDemo) {
+        targetCard = offlineCardsRef.current.find((c) => c.id === task.card_id) || null;
+      } else {
+        const supabase = getSupabase();
+        if (supabase) {
+          const { data } = await supabase
+            .from('cards')
+            .select(CARD_COLUMNS)
+            .eq('id', task.card_id)
+            .maybeSingle();
+          targetCard = (data as Card) || null;
+        }
+      }
+
+      if (!targetCard) {
+        targetCard = {
+          id: task.card_id,
+          room_id: task.room_id,
+          title: task.card_title || t('tasks.defaultCard'),
+          type: 'task',
+          pos_x: 0,
+          pos_y: 0,
+          width: 280,
+          height: 180,
+        } as Card;
+      }
+
+      if (task.kind === 'subtask' && task.item_id) {
+        void handleNavigateFromTaskToCard(targetCard, {
+          listId: task.list_id,
+          itemId: task.item_id,
+        });
+      } else {
+        void handleNavigateFromTaskToCard(targetCard);
+      }
+    },
+    [isOfflineDemo, handleNavigateFromTaskToCard, t]
+  );
+
+  const handleOpenDeadlinesInGantt = useCallback(() => {
+    setShowNotificationsMenu(false);
+    setTasksInitialOverride({
+      tab: 'my',
+      view: 'gantt',
+      nonce: Date.now(),
+    });
+    setShowMyTasks(true);
+  }, []);
+
+  const loadMyFavorites = useCallback(
+    async (silent = false) => {
+      if (!userId || isOfflineDemo) {
+        if (!userId) {
+          setFavorites([]);
+          setFavoritesLoadedOnce(false);
+        }
+        setIsLoadingFavorites(false);
+        return;
+      }
+      const reqId = ++favoritesRequestSeqRef.current;
+      if (!silent) {
+        setIsLoadingFavorites(true);
+      }
+      try {
+        const rows = await fetchMyFavorites();
+        if (favoritesRequestSeqRef.current !== reqId) return;
+        setFavorites(rows);
+        setFavoritesLoadedOnce(true);
+      } catch (err) {
+        console.error('Error loading favorites:', err);
+      } finally {
+        if (favoritesRequestSeqRef.current === reqId) {
+          setIsLoadingFavorites(false);
+        }
+      }
+    },
+    [userId, isOfflineDemo]
+  );
+
+  useEffect(() => {
+    if (!userId || isOfflineDemo) {
+      if (!userId) {
+        setFavorites([]);
+        setFavoritesLoadedOnce(false);
+      }
+      setIsLoadingFavorites(false);
+      return;
+    }
+    void loadMyFavorites(false);
+  }, [userId, isOfflineDemo, loadMyFavorites]);
+
+  const handleToggleRoomFavorite = useCallback(
+    async (roomId: string) => {
+      if (!roomId) return;
+      const prev = favoritesRef.current;
+      const existing = prev.find((f) => !f.card_id && f.room_id === roomId);
+
+      if (existing) {
+        setFavorites(prev.filter((f) => f.id !== existing.id));
+        if (isOfflineDemo) return;
+        try {
+          if (existing.id.startsWith('temp-')) {
+            await deleteFavoriteByTarget(roomId, null);
+          } else {
+            await deleteFavoriteById(existing.id);
+          }
+          await loadMyFavorites(true);
+        } catch (err) {
+          setFavorites(prev);
+          showToast(translateDbError(err) || t('favorites.removeError'));
+        }
+        return;
+      }
+
+      const cachedRoom = roomsCacheRef.current[roomId];
+      const crumbIdx = breadcrumbs.findIndex((b) => b.roomId === roomId);
+      const crumb = crumbIdx >= 0 ? breadcrumbs[crumbIdx] : undefined;
+      const pathCrumbs = crumbIdx > 0 ? breadcrumbs.slice(1, crumbIdx + 1) : [];
+      const maxSort = prev.reduce((m, item) => Math.max(m, item.sort_order), 0);
+
+      const optimisticItem: FavoriteItem = {
+        id: `temp-room-${roomId}-${Date.now()}`,
+        room_id: roomId,
+        card_id: null,
+        sort_order: maxSort + 1,
+        created_at: new Date().toISOString(),
+        has_access: true,
+        card_deleted: false,
+        card_title: null,
+        card_type: null,
+        card_title_translations: null,
+        room_title:
+          crumb?.title ??
+          cachedRoom?.title ??
+          breadcrumbs[breadcrumbs.length - 1]?.title ??
+          null,
+        room_door_card_id:
+          crumb?.parentCardId ?? cachedRoom?.parent_card_id ?? null,
+        room_title_translations: null,
+        path_titles: pathCrumbs.map((b) => b.title || ''),
+        path_card_ids: pathCrumbs
+          .map((b) => b.parentCardId)
+          .filter((id): id is string => typeof id === 'string' && id.length > 0),
+      };
+
+      setFavorites(sortFavoritesList([...prev, optimisticItem]));
+      if (isOfflineDemo) {
+        setFavoritesLoadedOnce(true);
+        return;
+      }
+
+      try {
+        const res = await insertFavorite(roomId, null);
+        if (res.duplicate) {
+          showToast(t('favorites.alreadyInFavorites'));
+        }
+        await loadMyFavorites(true);
+      } catch (err) {
+        setFavorites(prev);
+        showToast(translateDbError(err) || t('favorites.saveError'));
+      }
+    },
+    [breadcrumbs, isOfflineDemo, loadMyFavorites, showToast, t]
+  );
+
+  const handleToggleCardFavorite = useCallback(
+    async (card: Card) => {
+      if (!card?.id) return;
+      const targetRoomId = card.room_id || currentRoomIdRef.current || '';
+      if (!targetRoomId) return;
+
+      const prev = favoritesRef.current;
+      const existing = prev.find((f) => f.card_id === card.id);
+
+      if (existing) {
+        setFavorites(prev.filter((f) => f.id !== existing.id));
+        if (isOfflineDemo) return;
+        try {
+          if (existing.id.startsWith('temp-')) {
+            await deleteFavoriteByTarget(existing.room_id, card.id);
+          } else {
+            await deleteFavoriteById(existing.id);
+          }
+          await loadMyFavorites(true);
+        } catch (err) {
+          setFavorites(prev);
+          showToast(translateDbError(err) || t('favorites.removeError'));
+        }
+        return;
+      }
+
+      const cachedRoom = roomsCacheRef.current[targetRoomId];
+      const crumbIdx = breadcrumbs.findIndex((b) => b.roomId === targetRoomId);
+      const pathCrumbs = crumbIdx > 0 ? breadcrumbs.slice(1, crumbIdx + 1) : [];
+      const maxSort = prev.reduce((m, item) => Math.max(m, item.sort_order), 0);
+
+      const optimisticItem: FavoriteItem = {
+        id: `temp-card-${card.id}-${Date.now()}`,
+        room_id: targetRoomId,
+        card_id: card.id,
+        sort_order: maxSort + 1,
+        created_at: new Date().toISOString(),
+        has_access: true,
+        card_deleted: false,
+        card_title: card.title || null,
+        card_type: card.type || 'note',
+        card_title_translations: card.title_translations || null,
+        room_title:
+          cachedRoom?.title ??
+          breadcrumbs[breadcrumbs.length - 1]?.title ??
+          null,
+        room_door_card_id: cachedRoom?.parent_card_id ?? null,
+        room_title_translations: null,
+        path_titles: pathCrumbs.map((b) => b.title || ''),
+        path_card_ids: pathCrumbs
+          .map((b) => b.parentCardId)
+          .filter((id): id is string => typeof id === 'string' && id.length > 0),
+      };
+
+      setFavorites(sortFavoritesList([...prev, optimisticItem]));
+      if (isOfflineDemo) {
+        setFavoritesLoadedOnce(true);
+        return;
+      }
+
+      try {
+        const res = await insertFavorite(targetRoomId, card.id);
+        if (res.duplicate) {
+          showToast(t('favorites.alreadyInFavorites'));
+        }
+        await loadMyFavorites(true);
+      } catch (err) {
+        setFavorites(prev);
+        showToast(translateDbError(err) || t('favorites.saveError'));
+      }
+    },
+    [breadcrumbs, isOfflineDemo, loadMyFavorites, showToast, t]
+  );
+
+  const handleRemoveFavorite = useCallback(
+    async (item: FavoriteItem) => {
+      const prev = favoritesRef.current;
+      setFavorites(prev.filter((f) => f.id !== item.id));
+      if (isOfflineDemo) return;
+      try {
+        if (item.id.startsWith('temp-')) {
+          await deleteFavoriteByTarget(item.room_id, item.card_id);
+        } else {
+          await deleteFavoriteById(item.id);
+        }
+        await loadMyFavorites(true);
+      } catch (err) {
+        setFavorites(prev);
+        showToast(translateDbError(err) || t('favorites.removeError'));
+      }
+    },
+    [isOfflineDemo, loadMyFavorites, showToast, t]
+  );
+
+  const handleReorderFavorite = useCallback(
+    async (item: FavoriteItem, newSortOrder: number) => {
+      const prev = favoritesRef.current;
+      const updated = sortFavoritesList(
+        prev.map((f) => (f.id === item.id ? { ...f, sort_order: newSortOrder } : f))
+      );
+      setFavorites(updated);
+      if (isOfflineDemo || item.id.startsWith('temp-')) return;
+      try {
+        await updateFavoriteSortOrder(item.id, newSortOrder);
+      } catch (err) {
+        setFavorites(prev);
+        showToast(translateDbError(err) || t('favorites.reorderError'));
+      }
+    },
+    [isOfflineDemo, showToast, t]
+  );
+
+  const handleNavigateFavorite = useCallback(
+    async (item: FavoriteItem) => {
+      if (!item.has_access || item.card_deleted) return;
+
+      const targetRoomId = item.room_id;
+      if (!targetRoomId) return;
+
+      // Room favorite
+      if (!item.card_id) {
+        if (currentRoomIdRef.current === targetRoomId) {
+          return;
+        }
+        const trail = await resolveRoomBreadcrumbs(
+          targetRoomId,
+          isOfflineDemo,
+          offlineRoomsRef.current,
+          offlineCardsRef.current,
+          roomsCacheRef.current,
+          (room) => setRoomsCache((prev) => ({ ...prev, [room.id]: room }))
+        );
+        setBreadcrumbs(trail);
+        setRoomHistory(trail.slice(0, -1).map((b) => b.roomId));
+        saveCurrentCameraNow();
+        switchToRoom(targetRoomId, false);
+        return;
+      }
+
+      // Card favorite in current room: no reload, focus camera, select & highlight 1.5s
+      if (currentRoomIdRef.current === targetRoomId) {
+        let targetCard =
+          effectiveCardsRef.current.find((c) => c.id === item.card_id) || null;
+        if (!targetCard && !isOfflineDemo) {
+          const supabase = getSupabase();
+          if (supabase) {
+            const { data } = await supabase
+              .from('cards')
+              .select(CARD_COLUMNS_WITH_LABEL)
+              .eq('id', item.card_id)
+              .maybeSingle<Card>();
+            if (data && !data.deleted_at) {
+              targetCard = data;
+            }
+          }
+        }
+        if (!targetCard || targetCard.deleted_at) {
+          showToast(t('favorites.deleted'));
+          void loadMyFavorites(true);
+          return;
+        }
+
+        const cardWidth = targetCard.width || 240;
+        const cardHeight = targetCard.height || 160;
+        const cardCenterX = targetCard.pos_x + cardWidth / 2;
+        const cardCenterY = targetCard.pos_y + cardHeight / 2;
+        const viewportW = window.innerWidth;
+        const viewportH = window.innerHeight;
+        const drawerReserve = viewportW > 720 ? 360 : 0;
+        const visibleW = Math.max(320, viewportW - drawerReserve);
+        const visibleCenterX = visibleW / 2;
+        const fitScale = Math.min(
+          1.15,
+          Math.max(0.35, (visibleW - 80) / Math.max(cardWidth, 1)),
+          Math.max(0.35, (viewportH - 120) / Math.max(cardHeight, 1))
+        );
+        const targetScale = targetCard.type === 'sticker' ? fitScale : 1.15;
+
+        animateCameraTo({
+          x: visibleCenterX - cardCenterX * targetScale,
+          y: viewportH / 2 - cardCenterY * targetScale,
+          scale: targetScale,
+        });
+
+        setSelectedCardIds(new Set([targetCard.id]));
+        setSelectedCardId(targetCard.id);
+        setHighlightedCardIds(new Set([targetCard.id]));
+        if (highlightTimerRef.current) {
+          window.clearTimeout(highlightTimerRef.current);
+        }
+        highlightTimerRef.current = window.setTimeout(() => {
+          setHighlightedCardIds(new Set());
+          highlightTimerRef.current = null;
+        }, 1500);
+        return;
+      }
+
+      // Card favorite in another room: switch room, focus camera, select & highlight 1.5s
+      let targetCard: Card | null = null;
+      if (isOfflineDemo) {
+        targetCard =
+          offlineCardsRef.current.find((c) => c.id === item.card_id && !c.deleted_at) ||
+          null;
+      } else {
+        const supabase = getSupabase();
+        if (supabase) {
+          const { data } = await supabase
+            .from('cards')
+            .select(CARD_COLUMNS_WITH_LABEL)
+            .eq('id', item.card_id)
+            .maybeSingle<Card>();
+          if (data && !data.deleted_at) {
+            targetCard = data;
+          }
+        }
+      }
+
+      if (!targetCard) {
+        showToast(t('favorites.deleted'));
+        void loadMyFavorites(true);
+        return;
+      }
+
+      pendingCardFocusRef.current = targetCard;
+      pendingHighlightCardIdRef.current = targetCard.id;
+
+      const trail = await resolveRoomBreadcrumbs(
+        targetRoomId,
+        isOfflineDemo,
+        offlineRoomsRef.current,
+        offlineCardsRef.current,
+        roomsCacheRef.current,
+        (room) => setRoomsCache((prev) => ({ ...prev, [room.id]: room }))
+      );
+      setBreadcrumbs(trail);
+      setRoomHistory(trail.slice(0, -1).map((b) => b.roomId));
+      saveCurrentCameraNow();
+      switchToRoom(targetRoomId, false);
+    },
+    [
+      animateCameraTo,
+      isOfflineDemo,
+      loadMyFavorites,
+      saveCurrentCameraNow,
+      showToast,
+      switchToRoom,
+      t,
+    ]
   );
 
   // Focus initial card / room target if specified from external screens (e.g. Memory Map)
@@ -12038,6 +13701,8 @@ export const Canvas: React.FC<CanvasProps> = ({
                   isColumnEndDropActive={Boolean(
                     columnDropIndicator?.isEndOfColumn && columnDropIndicator.stickerId === sticker.id
                   )}
+                  openCommentsCount={openCommentsByCardId.get(sticker.id) || 0}
+                  onOpenComments={handleOpenCardComments}
                 />
               </div>
             );
@@ -12141,6 +13806,7 @@ export const Canvas: React.FC<CanvasProps> = ({
                       isStickerCaptureHighlighted={stickerCaptureHighlightIds.has(card.id)}
                       onCardPointerDown={handleCardPointerDown}
                       onOpenRoom={handleOpenRoom}
+                      openCommentsCount={openCommentsByCardId.get(card.id) || 0}
                     />
                   ) : (
                     <CardItem
@@ -12197,6 +13863,8 @@ export const Canvas: React.FC<CanvasProps> = ({
                     onAttachmentsLoaded={handleAttachmentsLoaded}
                     isStickerCaptureHighlighted={stickerCaptureHighlightIds.has(card.id)}
                     isParentStickerLocked={Boolean(parentSticker?.sticker_locked)}
+                    openCommentsCount={openCommentsByCardId.get(card.id) || 0}
+                    onOpenComments={handleOpenCardComments}
                   />
                 )}
               </div>
@@ -12352,7 +14020,6 @@ export const Canvas: React.FC<CanvasProps> = ({
 
           {/* Floating Selection Menu: 1+ cards and/or stickers, or single shared pin on personal root */}
           {!isSnapshotMode &&
-            canEditRoom &&
             (() => {
               const selectedPins = sharedPins.filter(
                 (p) =>
@@ -12367,8 +14034,13 @@ export const Canvas: React.FC<CanvasProps> = ({
               const selectedNormalCards = selectedActionCards.filter((c) => c.type !== 'sticker');
               const isStickerSelected = selectedActionCards.some((c) => c.type === 'sticker');
 
-              // Exactly one shared pin on personal root: show leave room menu
-              if (isPersonalRoot && selectedPins.length === 1 && selectedActionCards.length === 0) {
+              // Exactly one shared pin on personal root: show leave room menu (editors only)
+              if (
+                canEditRoom &&
+                isPersonalRoot &&
+                selectedPins.length === 1 &&
+                selectedActionCards.length === 0
+              ) {
                 const singlePin = selectedPins[0];
                 return (
                   <FloatingSelectionMenu
@@ -12391,6 +14063,7 @@ export const Canvas: React.FC<CanvasProps> = ({
 
               if (selectedActionCards.length === 0) return null;
               if (selectedPins.length > 0 && selectedNormalCards.length === 1 && !isStickerSelected) return null;
+              if (!canEditRoom && selectedActionCards.length !== 1) return null;
 
               return (
                 <FloatingSelectionMenu
@@ -12399,6 +14072,13 @@ export const Canvas: React.FC<CanvasProps> = ({
                   labels={labels}
                   profiles={roomMembers}
                   userId={userId}
+                  canEdit={canEditRoom}
+                  onCommentCard={handleOpenCardComments}
+                  isSingleFavorite={
+                    selectedActionCards.length === 1 &&
+                    favoriteCardIds.has(selectedActionCards[0].id)
+                  }
+                  onToggleFavorite={(card) => void handleToggleCardFavorite(card)}
                   onSelectLabel={handleBulkSetLabel}
                   onCreateLabel={handleCreateLabel}
                   onDeleteLabel={handleDeleteLabel}
@@ -12537,7 +14217,7 @@ export const Canvas: React.FC<CanvasProps> = ({
 
       {/* Top Header Bar with Breadcrumbs, SimpleTeam & Navigation Actions */}
       {!isSnapshotMode && (
-        <div className={`absolute top-4 left-5 right-5 flex items-center justify-between pointer-events-none ${showProfileMenu ? 'z-[60]' : 'z-40'}`}>
+        <div className={`absolute top-4 left-5 right-5 flex items-center justify-between pointer-events-none ${showProfileMenu || showNotificationsMenu ? 'z-[60]' : 'z-40'}`}>
           {/* Left: SimpleTeam, Breadcrumbs & Share */}
           <div className="flex items-center gap-2.5 bg-white/90 backdrop-blur-xs px-3.5 py-2 rounded-lg border border-neutral-200/80 shadow-[0_1px_3px_rgba(0,0,0,0.02)] pointer-events-auto">
             <button
@@ -12565,6 +14245,12 @@ export const Canvas: React.FC<CanvasProps> = ({
                 userId={userId}
                 isOfflineDemo={isOfflineDemo}
                 offlineCards={offlineCardsRef.current}
+                isCurrentRoomFavorite={
+                  Boolean(currentRoomId) && favoriteRoomIds.has(currentRoomId!)
+                }
+                onToggleCurrentRoomFavorite={(roomId) =>
+                  void handleToggleRoomFavorite(roomId)
+                }
               />
             )}
 
@@ -12603,21 +14289,78 @@ export const Canvas: React.FC<CanvasProps> = ({
             )}
           </div>
 
-          {/* Right: User Profile */}
+          {/* Right: Notifications Bell & User Profile */}
           <div className="flex items-center gap-2 pointer-events-auto">
+            {!isOfflineDemo && userId && (
+              <NotificationsMenu
+                isOpen={showNotificationsMenu}
+                onToggle={handleToggleNotificationsMenu}
+                onClose={() => setShowNotificationsMenu(false)}
+                activeTab={notificationsTab}
+                onSelectTab={handleSelectNotificationsTab}
+                notifications={notifications}
+                isLoading={isLoadingNotifications}
+                bellHighlighted={bellHighlighted}
+                userId={userId}
+                onClickNotification={(item) => void handleClickNotification(item)}
+                onMarkAllRead={() => void handleMarkAllNotificationsRead()}
+                groupedDeadlines={groupedDeadlines}
+                hasUnseenOverdue={hasUnseenOverdue}
+                deadlinesLoading={deadlinesLoading}
+                deadlinesLoadedOnce={deadlinesLoadedOnce}
+                deadlineRoomTrails={deadlineRoomTrails}
+                deadlinePathCardsMap={deadlinePathCardsMap}
+                onClickDeadlineTask={(task) => void handleClickDeadlineTask(task)}
+                onOpenInGantt={handleOpenDeadlinesInGantt}
+              />
+            )}
+
             {/* Top Right: User Profile */}
-            {(userEmail || onSignOut) && (
+            {(userEmail || onSignOut) && (() => {
+              const currentPerson = {
+                id: userId,
+                email: myProfile?.email || userEmail,
+                display_name: myProfile?.display_name,
+                nickname: myProfile?.nickname,
+                avatar_url: myProfile?.avatar_url,
+              };
+              const currentLabel = getPersonLabel(currentPerson, userEmail || t('canvas.profile'));
+              const currentTooltip = getPersonTooltip(currentPerson, userEmail || t('canvas.profile'));
+
+              return (
               <div ref={profileMenuRef} className="relative z-50">
-                <div className="flex items-center gap-1.5 bg-white/90 backdrop-blur-xs px-2.5 py-1.5 rounded-lg border border-neutral-200/80 shadow-[0_1px_3px_rgba(0,0,0,0.02)]">
+                <div className="flex items-center gap-1.5 bg-white/90 backdrop-blur-xs px-2 py-1 rounded-lg border border-neutral-200/80 shadow-[0_1px_3px_rgba(0,0,0,0.02)]">
+                  {!isOfflineDemo && userId && (
+                    <button
+                      type="button"
+                      id="btn-user-profile-avatar"
+                      onClick={() => {
+                        setShowProfileMenu(false);
+                        setShowNotificationsMenu(false);
+                        setShowProfileModal(true);
+                      }}
+                      className="rounded-full hover:ring-2 hover:ring-neutral-300 transition-all cursor-pointer shrink-0"
+                      title={t('canvas.profile')}
+                    >
+                      <UserAvatar
+                        person={currentPerson}
+                        size={22}
+                        title={currentTooltip}
+                      />
+                    </button>
+                  )}
                   <button
                     type="button"
                     id="btn-user-profile-menu"
-                    onClick={() => setShowProfileMenu((prev) => !prev)}
-                    className="flex items-center gap-1.5 text-xs text-neutral-700 hover:text-neutral-950 transition-colors cursor-pointer select-none"
-                    title={t('canvas.profileMenu')}
+                    onClick={() => {
+                      setShowNotificationsMenu(false);
+                      setShowProfileMenu((prev) => !prev);
+                    }}
+                    className="flex items-center gap-1.5 text-xs text-neutral-700 hover:text-neutral-950 transition-colors cursor-pointer select-none px-0.5"
+                    title={currentTooltip || t('canvas.profileMenu')}
                   >
-                    {userEmail && (
-                      <span className="max-w-[170px] truncate font-medium">{userEmail}</span>
+                    {currentLabel && (
+                      <span className="max-w-[170px] truncate font-medium">{currentLabel}</span>
                     )}
                     <ChevronDown className={`w-3.5 h-3.5 text-neutral-400 transition-transform ${showProfileMenu ? 'rotate-180' : ''}`} />
                   </button>
@@ -12654,14 +14397,46 @@ export const Canvas: React.FC<CanvasProps> = ({
                     data-drag-ignore="true"
                     className="absolute right-0 top-full mt-1.5 w-64 bg-white rounded-xl shadow-[0_12px_36px_rgba(0,0,0,0.18)] border border-neutral-200/90 py-1.5 z-50 animate-in fade-in slide-in-from-top-1 duration-150 select-none"
                   >
-                    <div className="px-3 py-2 border-b border-neutral-100">
-                      <div className="text-xs font-semibold text-neutral-900 truncate">{userEmail}</div>
-                      {currentUserRole && (
-                        <div className="text-[10px] text-neutral-400 uppercase tracking-wider mt-0.5">
-                          {currentUserRole === 'owner' ? t('labels.roleOwner', { defaultValue: 'Owner' }) : t('labels.roleMember', { defaultValue: 'Member' })}
+                    <div className="px-3 py-2 border-b border-neutral-100 flex items-center gap-2.5">
+                      <UserAvatar person={currentPerson} size={28} className="shrink-0" />
+                      <div className="min-w-0 flex-1">
+                        <div className="text-xs font-semibold text-neutral-900 truncate">
+                          {currentLabel}
                         </div>
-                      )}
+                        {myProfile?.nickname && myProfile?.display_name && (
+                          <div className="text-[11px] text-neutral-500 truncate">
+                            @{myProfile.nickname}
+                          </div>
+                        )}
+                        {userEmail && (
+                          <div className="text-[10px] text-neutral-400 truncate">
+                            {userEmail}
+                          </div>
+                        )}
+                        {currentUserRole && (
+                          <div className="text-[10px] text-neutral-400 uppercase tracking-wider mt-0.5">
+                            {currentUserRole === 'owner' ? t('labels.roleOwner', { defaultValue: 'Owner' }) : t('labels.roleMember', { defaultValue: 'Member' })}
+                          </div>
+                        )}
+                      </div>
                     </div>
+
+                    {!isOfflineDemo && userId && (
+                      <div className="py-1 border-b border-neutral-100">
+                        <button
+                          type="button"
+                          id="btn-open-profile-modal"
+                          onClick={() => {
+                            setShowProfileMenu(false);
+                            setShowProfileModal(true);
+                          }}
+                          className="w-full flex items-center gap-2 px-3 py-2 text-xs text-neutral-700 hover:text-neutral-950 hover:bg-neutral-50 transition-colors cursor-pointer text-left font-medium"
+                        >
+                          <User className="w-3.5 h-3.5 text-neutral-400 shrink-0" />
+                          <span>{t('canvas.profile')}</span>
+                        </button>
+                      </div>
+                    )}
 
                     <div className="px-3 py-2 border-b border-neutral-100 flex items-center justify-between">
                       <span className="text-xs text-neutral-600">{t('canvas.language')}</span>
@@ -12736,36 +14511,126 @@ export const Canvas: React.FC<CanvasProps> = ({
                   </div>
                 )}
               </div>
-            )}
+              );
+            })()}
           </div>
         </div>
       )}
 
-      {/* Left Edge: Vertical Tool Panel (Sticker) */}
-      {!isSnapshotMode && canEditRoom && (
+      {/* Left Edge: Vertical Tool Panel (Sticker & Comments) */}
+      {!isSnapshotMode && (
         <div className="fixed left-4 top-1/2 -translate-y-1/2 z-40 flex flex-col items-center gap-1 bg-white/90 backdrop-blur-xs p-1 rounded-xl border border-neutral-200/80 shadow-[0_2px_8px_rgba(0,0,0,0.04)] pointer-events-auto">
           {/* Sticker */}
+          {canEditRoom && (
+            <div className="relative group flex items-center">
+              <button
+                type="button"
+                id="btn-tool-sticker"
+                onClick={() => {
+                  setActiveTool((prev) => (prev === 'sticker' ? 'select' : 'sticker'));
+                  setSelectedCardIds(new Set());
+                  setSelectedCardId(null);
+                }}
+                title={t('canvas.stickerTool')}
+                aria-label={t('canvas.stickerTool')}
+                className={`p-2 rounded-lg transition-colors cursor-pointer flex items-center justify-center ${
+                  activeTool === 'sticker'
+                    ? 'bg-neutral-900 text-white shadow-xs'
+                    : 'text-neutral-600 hover:text-neutral-950 hover:bg-neutral-100'
+                }`}
+              >
+                <Layers className="w-4 h-4" />
+              </button>
+              <span className="absolute left-full ml-2.5 top-1/2 -translate-y-1/2 px-2.5 py-1 bg-neutral-900 text-white text-[11px] font-medium rounded shadow-md pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity whitespace-nowrap z-50">
+                {t('canvas.stickerTool')}
+              </span>
+            </div>
+          )}
+
+          {/* Comments */}
           <div className="relative group flex items-center">
             <button
               type="button"
-              id="btn-tool-sticker"
+              id="btn-open-comments-panel"
               onClick={() => {
-                setActiveTool((prev) => (prev === 'sticker' ? 'select' : 'sticker'));
-                setSelectedCardIds(new Set());
-                setSelectedCardId(null);
+                if (showCommentsPanel) {
+                  setShowCommentsPanel(false);
+                  setCommentFocusCardId(null);
+                } else {
+                  setCommentFocusCardId(null);
+                  setShowAgentChat(false);
+                  setShowFavoritesPanel(false);
+                  setShowCommentsPanel(true);
+                }
               }}
-              title={t('canvas.stickerTool')}
-              aria-label={t('canvas.stickerTool')}
-              className={`p-2 rounded-lg transition-colors cursor-pointer flex items-center justify-center ${
-                activeTool === 'sticker'
+              title={
+                openCommentsCount > 0
+                  ? t('canvas.commentsWithCount', { count: openCommentsCount })
+                  : t('canvas.comments')
+              }
+              aria-label={
+                openCommentsCount > 0
+                  ? t('canvas.commentsWithCount', { count: openCommentsCount })
+                  : t('canvas.comments')
+              }
+              className={`relative p-2 rounded-lg transition-colors cursor-pointer flex items-center justify-center ${
+                showCommentsPanel
                   ? 'bg-neutral-900 text-white shadow-xs'
                   : 'text-neutral-600 hover:text-neutral-950 hover:bg-neutral-100'
               }`}
             >
-              <Layers className="w-4 h-4" />
+              <MessageSquare className="w-4 h-4" />
+              {openCommentsCount > 0 && (
+                <span
+                  className={`absolute -top-1 -right-1 min-w-[16px] h-[16px] px-1 rounded-full text-[9px] font-semibold flex items-center justify-center leading-none border ${
+                    showCommentsPanel
+                      ? 'bg-white text-neutral-900 border-neutral-900'
+                      : 'bg-neutral-900 text-white border-white'
+                  }`}
+                >
+                  {openCommentsCount > 99 ? '99+' : openCommentsCount}
+                </span>
+              )}
             </button>
             <span className="absolute left-full ml-2.5 top-1/2 -translate-y-1/2 px-2.5 py-1 bg-neutral-900 text-white text-[11px] font-medium rounded shadow-md pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity whitespace-nowrap z-50">
-              {t('canvas.stickerTool')}
+              {openCommentsCount > 0
+                ? t('canvas.commentsWithCount', { count: openCommentsCount })
+                : t('canvas.comments')}
+            </span>
+          </div>
+
+          {/* Favorites */}
+          <div className="relative group flex items-center">
+            <button
+              type="button"
+              id="btn-open-favorites-panel"
+              onClick={() => {
+                if (showFavoritesPanel) {
+                  setShowFavoritesPanel(false);
+                } else {
+                  setShowAgentChat(false);
+                  setShowCommentsPanel(false);
+                  setCommentFocusCardId(null);
+                  setShowFavoritesPanel(true);
+                  void loadMyFavorites(favoritesLoadedOnce);
+                }
+              }}
+              title={t('favorites.title')}
+              aria-label={t('favorites.title')}
+              className={`p-2 rounded-lg transition-colors cursor-pointer flex items-center justify-center ${
+                showFavoritesPanel
+                  ? 'bg-neutral-900 text-white shadow-xs'
+                  : 'text-neutral-600 hover:text-neutral-950 hover:bg-neutral-100'
+              }`}
+            >
+              <Star
+                className={`w-4 h-4 ${
+                  showFavoritesPanel ? 'fill-amber-400 text-amber-400' : ''
+                }`}
+              />
+            </button>
+            <span className="absolute left-full ml-2.5 top-1/2 -translate-y-1/2 px-2.5 py-1 bg-neutral-900 text-white text-[11px] font-medium rounded shadow-md pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity whitespace-nowrap z-50">
+              {t('favorites.title')}
             </span>
           </div>
         </div>
@@ -12796,7 +14661,16 @@ export const Canvas: React.FC<CanvasProps> = ({
             <button
               type="button"
               id="btn-open-agent-chat"
-              onClick={() => setShowAgentChat((prev) => !prev)}
+              onClick={() => {
+                setShowAgentChat((prev) => {
+                  const next = !prev;
+                  if (next) {
+                    setShowCommentsPanel(false);
+                    setShowFavoritesPanel(false);
+                  }
+                  return next;
+                });
+              }}
               title={t('canvas.agentChat')}
               aria-label={t('canvas.agentChat')}
               className={`p-2 rounded-lg transition-colors cursor-pointer flex items-center justify-center ${
@@ -13101,7 +14975,11 @@ export const Canvas: React.FC<CanvasProps> = ({
           offlineCards={offlineCardsRef.current}
           offlineRooms={offlineRoomsRef.current}
           roomsCache={roomsCache}
-          onClose={() => setShowMyTasks(false)}
+          initialTabOverride={tasksInitialOverride}
+          onClose={() => {
+            setShowMyTasks(false);
+            setTasksInitialOverride(null);
+          }}
           onNavigateToCard={handleNavigateFromTaskToCard}
           onUpdateTaskStatus={(cardId, nextStatus) =>
             handleUpdateCardFields(cardId, { status: nextStatus })
@@ -13135,7 +15013,142 @@ export const Canvas: React.FC<CanvasProps> = ({
         onAgentUsedCards={handleAgentUsedCards}
         selectedCardIds={effectiveSelectedCardIds}
         onApplyClientActions={handleApplyClientActions}
+        roomMembers={currentRoomId ? roomsMembers[currentRoomId] || [] : []}
       />
+
+      {/* Side Comments Panel (~360px drawer, mutually exclusive with AgentChatPanel) */}
+      <CommentsPanel
+        isOpen={showCommentsPanel}
+        onClose={() => {
+          setShowCommentsPanel(false);
+          setCommentFocusCardId(null);
+        }}
+        currentRoomId={currentRoomId || ''}
+        currentRoomTitle={currentRoomTitle}
+        userId={userId}
+        userEmail={userEmail}
+        canEditRoom={canEditRoom}
+        isOfflineDemo={isOfflineDemo}
+        comments={roomComments}
+        isLoading={isLoadingRoomComments}
+        roomMembers={currentRoomId ? roomsMembers[currentRoomId] || [] : []}
+        currentRoomCards={effectiveCards}
+        onAddComment={handleAddRoomComment}
+        onEditComment={handleEditRoomComment}
+        onDeleteComment={handleDeleteRoomCommentRequest}
+        onResolveThread={handleResolveRoomCommentThread}
+        onFocusCard={handleFocusCommentCard}
+        focusCardId={commentFocusCardId}
+        onSelectFocusCard={(cardId) => setCommentFocusCardId(cardId)}
+        onClearFocusCard={() => setCommentFocusCardId(null)}
+        onApplyCommentTranslations={handleApplyCommentTranslations}
+        onShowToast={showToast}
+        scrollToCommentRequest={scrollToCommentRequest}
+      />
+
+      {/* Side Favorites Panel (~360px drawer, mutually exclusive with AgentChatPanel & CommentsPanel) */}
+      <FavoritesPanel
+        isOpen={showFavoritesPanel}
+        onClose={() => setShowFavoritesPanel(false)}
+        favorites={favorites}
+        isLoading={isLoadingFavorites}
+        loadedOnce={favoritesLoadedOnce}
+        currentRoomId={currentRoomId}
+        userId={userId}
+        isOfflineDemo={isOfflineDemo}
+        offlineCards={offlineCardsRef.current}
+        onNavigateFavorite={(item) => void handleNavigateFavorite(item)}
+        onRemoveFavorite={(item) => void handleRemoveFavorite(item)}
+        onReorderFavorite={(item, newSortOrder) =>
+          void handleReorderFavorite(item, newSortOrder)
+        }
+      />
+
+      {/* Profile Settings Modal */}
+      {!isOfflineDemo && (
+        <ProfileModal
+          isOpen={showProfileModal}
+          onClose={() => setShowProfileModal(false)}
+          profile={myProfile}
+          userId={userId}
+          userEmail={userEmail}
+          onShowToast={showToast}
+          onProfileUpdated={(updated) => {
+            setMyProfile((prev) => ({
+              id: prev?.id || userId || '',
+              email: prev?.email || userEmail || null,
+              role: prev?.role ?? currentUserRole ?? null,
+              ...prev,
+              ...updated,
+              name:
+                updated.display_name !== undefined
+                  ? updated.display_name || null
+                  : prev?.name ?? prev?.display_name ?? null,
+            }));
+            if (userId) {
+              setRoomMembers((prev) =>
+                prev.map((m) =>
+                  m.id === userId
+                    ? {
+                        ...m,
+                        ...updated,
+                        name:
+                          updated.display_name !== undefined
+                            ? updated.display_name || null
+                            : m.name,
+                      }
+                    : m
+                )
+              );
+              setRoomsMembers((prev) => {
+                const next: Record<string, RoomMemberInfo[]> = {};
+                let changed = false;
+                for (const [rId, list] of Object.entries(prev)) {
+                  const updatedList = list.map((m) => {
+                    if (m.user_id !== userId) return m;
+                    changed = true;
+                    return {
+                      ...m,
+                      display_name:
+                        updated.display_name !== undefined
+                          ? updated.display_name
+                          : m.display_name,
+                      nickname:
+                        updated.nickname !== undefined ? updated.nickname : m.nickname,
+                      avatar_url:
+                        updated.avatar_url !== undefined ? updated.avatar_url : m.avatar_url,
+                    };
+                  });
+                  next[rId] = updatedList;
+                }
+                return changed ? next : prev;
+              });
+              setRoomComments((prev) =>
+                prev.map((c) =>
+                  c.author_id === userId
+                    ? {
+                        ...c,
+                        author_name:
+                          updated.display_name !== undefined
+                            ? updated.display_name
+                            : c.author_name,
+                        author_nickname:
+                          updated.nickname !== undefined
+                            ? updated.nickname
+                            : c.author_nickname,
+                        author_avatar_url:
+                          updated.avatar_url !== undefined
+                            ? updated.avatar_url
+                            : c.author_avatar_url,
+                      }
+                    : c
+                )
+              );
+            }
+            void refreshCurrentRoomMembers();
+          }}
+        />
+      )}
 
       {/* Share Room Modal */}
       <ShareRoomModal

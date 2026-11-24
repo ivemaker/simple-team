@@ -8,7 +8,7 @@ import * as XLSX from 'xlsx';
 import { computeArrangedPositions, ArrangeMode } from './src/utils/arrangeCards';
 import { validateAndParseGoogleSheetsUrl, fetchGoogleSheetData } from './src/utils/googleSheetsServer';
 import { TableSnapshot, parseBufferToTableSnapshot } from './src/utils/tableSnapshot';
-import { hashText } from './src/utils/textLang';
+import { detectTextLang, hashText } from './src/utils/textLang';
 import { inspectCardTranslationState } from './src/utils/cardTranslationPieces';
 import {
   isAutoOrTechnicalCardTitle,
@@ -2695,13 +2695,35 @@ ${sourceTexts}
           });
         }
 
-        // Fetch current user email from profiles or auth user
+        // Fetch current user profile from profiles or auth user
         const { data: userProfile } = await supabase
           .from('profiles')
-          .select('email')
+          .select('email, display_name, nickname')
           .eq('id', user.id)
           .maybeSingle();
         const currentUserEmail = userProfile?.email || user.email || '';
+
+        type AgentPerson = {
+          id: string;
+          email?: string | null;
+          display_name?: string | null;
+          nickname?: string | null;
+        };
+
+        const formatAgentPerson = (
+          p: Partial<AgentPerson> | null | undefined,
+          fallback = 'участник'
+        ): string => {
+          if (!p) return fallback;
+          const name = (p.display_name || '').trim();
+          const nick = (p.nickname || '').trim();
+          const email = (p.email || '').trim();
+          if (name && nick) return `${name} (@${nick})`;
+          if (name) return name;
+          if (nick) return `@${nick}`;
+          if (email) return email;
+          return fallback;
+        };
 
         const {
           roomId,
@@ -2722,6 +2744,52 @@ ${sourceTexts}
         if (visibleRoomChain.length === 0) {
           return res.status(403).json({ error: st(userLang, 'error.forbidden_room') });
         }
+
+        // Load room members once (including display_name & nickname)
+        const roomMemberProfiles: AgentPerson[] = [];
+        const roomMemberById = new Map<string, AgentPerson>();
+        try {
+          const { data: membersData, error: memErr } = await supabase.rpc('get_room_members', {
+            target_room_id: roomId,
+          });
+          if (memErr) {
+            console.warn('get_room_members RPC error in /api/agent:', memErr);
+          } else if (Array.isArray(membersData)) {
+            for (const m of membersData) {
+              const uid = m.id || m.user_id;
+              if (!uid) continue;
+              const person: AgentPerson = {
+                id: uid,
+                email: m.email || null,
+                display_name: m.display_name ?? null,
+                nickname: m.nickname ?? null,
+              };
+              if (!roomMemberById.has(uid)) {
+                roomMemberById.set(uid, person);
+                roomMemberProfiles.push(person);
+              }
+            }
+          }
+        } catch (mEx) {
+          console.warn('Failed to load room members in /api/agent:', mEx);
+        }
+
+        const currentPerson: AgentPerson = {
+          id: user.id,
+          email: currentUserEmail || null,
+          display_name: userProfile?.display_name ?? roomMemberById.get(user.id)?.display_name ?? null,
+          nickname: userProfile?.nickname ?? roomMemberById.get(user.id)?.nickname ?? null,
+        };
+        if (!roomMemberById.has(user.id)) {
+          roomMemberById.set(user.id, currentPerson);
+          roomMemberProfiles.push(currentPerson);
+        } else {
+          const existingSelf = roomMemberById.get(user.id)!;
+          existingSelf.email = existingSelf.email || currentPerson.email;
+          existingSelf.display_name = existingSelf.display_name ?? currentPerson.display_name;
+          existingSelf.nickname = existingSelf.nickname ?? currentPerson.nickname;
+        }
+        const currentSenderLabel = formatAgentPerson(currentPerson, 'пользователь');
 
         const roomIdToTitle = new Map<string, string>();
         try {
@@ -3079,8 +3147,40 @@ ${sourceTexts}
           });
         }
 
-        // 2. Card context retrieval
+        // 2. Card context retrieval & room comments helpers
+        const truncateText = (text: string, maxLen = 400): string => {
+          const t = (text || '').trim();
+          if (t.length <= maxLen) return t;
+          return t.slice(0, maxLen).trimEnd() + '...';
+        };
+
+        const formatCommentDate = (isoStr: string | null | undefined): string => {
+          if (!isoStr) return '';
+          const d = new Date(isoStr);
+          if (isNaN(d.getTime())) return String(isoStr);
+          try {
+            return d
+              .toLocaleString('ru-RU', {
+                timeZone: 'Europe/Moscow',
+                day: '2-digit',
+                month: '2-digit',
+                year: 'numeric',
+                hour: '2-digit',
+                minute: '2-digit',
+              })
+              .replace(',', '');
+          } catch {
+            return d.toISOString().slice(0, 16).replace('T', ' ');
+          }
+        };
+
         let cardsContext = '';
+        let roomCommentsContextBlock = '';
+        const shownRoomThreadIds = new Set<string>();
+        const cardOpenThreadsMap = new Map<string, any[]>();
+        const allCommentRepliesByParent = new Map<string, any[]>();
+        const commentAuthorPersonMap = new Map<string, AgentPerson>(roomMemberById);
+
         try {
           let combinedCards: any[] = [];
 
@@ -3206,11 +3306,203 @@ ${sourceTexts}
             roomId: c.room_id || '',
           }));
 
-          const truncateText = (text: string, maxLen = 400): string => {
-            const t = (text || '').trim();
-            if (t.length <= maxLen) return t;
-            return t.slice(0, maxLen).trimEnd() + '...';
-          };
+          // Pre-assign Kn labels for context cards before building room discussions block
+          for (const c of combinedCards) {
+            if (c?.id) {
+              await getOrAssignCardLabel(c.id);
+            }
+          }
+
+          // Build Room Discussions block (up to 20 latest open threads) and per-card open comment counts
+          try {
+            const { data: roomCommentRows } = await supabase
+              .from('room_comments')
+              .select('id, room_id, card_id, parent_id, author_id, body, created_at, resolved_at, resolved_by')
+              .eq('room_id', roomId)
+              .is('deleted_at', null);
+
+            const parentRoomCardIds = combinedCards
+              .filter((c: any) => c.id && c.room_id && c.room_id !== roomId)
+              .map((c: any) => c.id);
+
+            let extraCardCommentRows: any[] = [];
+            if (parentRoomCardIds.length > 0) {
+              const { data: extraRows } = await supabase
+                .from('room_comments')
+                .select('id, room_id, card_id, parent_id, author_id, body, created_at, resolved_at, resolved_by')
+                .in('card_id', parentRoomCardIds)
+                .is('deleted_at', null);
+              if (Array.isArray(extraRows)) {
+                extraCardCommentRows = extraRows;
+              }
+            }
+
+            const currentRoomRows = Array.isArray(roomCommentRows) ? roomCommentRows : [];
+            const seenCommentIds = new Set<string>();
+            const allLoadedComments: any[] = [];
+            for (const row of [...currentRoomRows, ...extraCardCommentRows]) {
+              if (row?.id && !seenCommentIds.has(row.id)) {
+                seenCommentIds.add(row.id);
+                allLoadedComments.push(row);
+                if (row.parent_id) {
+                  const list = allCommentRepliesByParent.get(row.parent_id) || [];
+                  list.push(row);
+                  allCommentRepliesByParent.set(row.parent_id, list);
+                }
+              }
+            }
+
+            for (const [, repList] of allCommentRepliesByParent.entries()) {
+              repList.sort(
+                (a, b) => (new Date(a.created_at).getTime() || 0) - (new Date(b.created_at).getTime() || 0)
+              );
+            }
+
+            const getThreadLastActivityMs = (root: any): number => {
+              let maxMs = new Date(root.created_at).getTime() || 0;
+              const reps = allCommentRepliesByParent.get(root.id) || [];
+              for (const rep of reps) {
+                const t = new Date(rep.created_at).getTime() || 0;
+                if (t > maxMs) maxMs = t;
+              }
+              return maxMs;
+            };
+
+            const currentRoomRoots = currentRoomRows.filter((r: any) => !r.parent_id);
+            const openRoomRoots = currentRoomRoots.filter((r: any) => !r.resolved_at);
+            const resolvedRoomRoots = currentRoomRoots.filter((r: any) => Boolean(r.resolved_at));
+
+            openRoomRoots.sort((a, b) => getThreadLastActivityMs(b) - getThreadLastActivityMs(a));
+            const topOpenThreads = openRoomRoots.slice(0, 20);
+            for (const t of topOpenThreads) {
+              shownRoomThreadIds.add(t.id);
+            }
+
+            // Index open threads by card_id across combinedCards (both current room and parent rooms)
+            const allOpenRoots = allLoadedComments.filter((r: any) => !r.parent_id && !r.resolved_at && r.card_id);
+            for (const root of allOpenRoots) {
+              const list = cardOpenThreadsMap.get(root.card_id) || [];
+              list.push(root);
+              cardOpenThreadsMap.set(root.card_id, list);
+            }
+            for (const [, cThreads] of cardOpenThreadsMap.entries()) {
+              cThreads.sort((a, b) => getThreadLastActivityMs(b) - getThreadLastActivityMs(a));
+            }
+
+            // Collect author IDs and card IDs needed for formatting
+            const neededAuthorIds = new Set<string>();
+            const neededCardIds = new Set<string>();
+            for (const t of topOpenThreads) {
+              if (t.author_id) neededAuthorIds.add(t.author_id);
+              if (t.card_id) neededCardIds.add(t.card_id);
+              const lastReplies = (allCommentRepliesByParent.get(t.id) || []).slice(-3);
+              for (const rep of lastReplies) {
+                if (rep.author_id) neededAuthorIds.add(rep.author_id);
+              }
+            }
+            for (const c of combinedCards) {
+              const cOpen = (cardOpenThreadsMap.get(c.id) || []).filter((t: any) => !shownRoomThreadIds.has(t.id)).slice(0, 2);
+              for (const ut of cOpen) {
+                if (ut.author_id) neededAuthorIds.add(ut.author_id);
+              }
+            }
+
+            const missingCommentAuthorIds = Array.from(neededAuthorIds).filter(
+              (id) => !commentAuthorPersonMap.has(id)
+            );
+            if (missingCommentAuthorIds.length > 0) {
+              const { data: commentProfs } = await supabase
+                .from('profiles')
+                .select('id, email, display_name, nickname')
+                .in('id', missingCommentAuthorIds);
+              if (Array.isArray(commentProfs)) {
+                for (const p of commentProfs) {
+                  if (p.id) {
+                    commentAuthorPersonMap.set(p.id, {
+                      id: p.id,
+                      email: p.email || null,
+                      display_name: p.display_name ?? null,
+                      nickname: p.nickname ?? null,
+                    });
+                  }
+                }
+              }
+            }
+
+            const commentCardMetaMap = new Map<string, { id: string; title: string; type: string; room_id: string }>();
+            for (const c of combinedCards) {
+              if (c?.id) {
+                commentCardMetaMap.set(c.id, {
+                  id: c.id,
+                  title: (c.title || '').trim(),
+                  type: c.type || 'note',
+                  room_id: c.room_id || roomId,
+                });
+              }
+            }
+            const missingCommentCardIds = Array.from(neededCardIds).filter((id) => !commentCardMetaMap.has(id));
+            if (missingCommentCardIds.length > 0) {
+              const { data: cardMetaRows } = await supabase
+                .from('cards')
+                .select('id, title, type, room_id')
+                .in('id', missingCommentCardIds);
+              if (Array.isArray(cardMetaRows)) {
+                for (const row of cardMetaRows) {
+                  commentCardMetaMap.set(row.id, {
+                    id: row.id,
+                    title: (row.title || '').trim(),
+                    type: row.type || 'note',
+                    room_id: row.room_id || roomId,
+                  });
+                }
+              }
+            }
+
+            if (openRoomRoots.length > 0 || resolvedRoomRoots.length > 0) {
+              const sectionLines: string[] = [];
+              for (const t of topOpenThreads) {
+                let targetDesc = st('ru', 'comments.target_room');
+                if (t.card_id) {
+                  const meta = commentCardMetaMap.get(t.card_id);
+                  const cardTitle = meta?.title || st('ru', 'action.unnamed_card');
+                  if (meta?.type === 'sticker') {
+                    targetDesc = st('ru', 'comments.target_sticker', { title: cardTitle });
+                  } else {
+                    let knLabel = cardIdToLabel.get(t.card_id);
+                    if (!knLabel && meta && meta.room_id === roomId) {
+                      knLabel = await getOrAssignCardLabel(t.card_id);
+                    }
+                    targetDesc = knLabel
+                      ? st('ru', 'comments.target_card_label', { title: cardTitle, label: knLabel })
+                      : st('ru', 'comments.target_card_no_label', { title: cardTitle });
+                  }
+                }
+                const authorStr = t.author_id
+                  ? formatAgentPerson(commentAuthorPersonMap.get(t.author_id), st('ru', 'comments.unknown_author'))
+                  : st('ru', 'comments.unknown_author');
+                const dateStr = formatCommentDate(t.created_at);
+                sectionLines.push(`- [${targetDesc}] ${authorStr} (${dateStr}): ${truncateText(t.body || '', 300)}`);
+
+                const lastReplies = (allCommentRepliesByParent.get(t.id) || []).slice(-3);
+                for (const rep of lastReplies) {
+                  const repAuthor = rep.author_id
+                    ? formatAgentPerson(commentAuthorPersonMap.get(rep.author_id), st('ru', 'comments.unknown_author'))
+                    : st('ru', 'comments.unknown_author');
+                  const repDate = formatCommentDate(rep.created_at);
+                  sectionLines.push(`  ↳ ${repAuthor} (${repDate}): ${truncateText(rep.body || '', 300)}`);
+                }
+              }
+              sectionLines.push(
+                st('ru', 'comments.summary_line', {
+                  open: openRoomRoots.length,
+                  resolved: resolvedRoomRoots.length,
+                })
+              );
+              roomCommentsContextBlock = `${st('ru', 'comments.section_title')}:\n${sectionLines.join('\n')}`;
+            }
+          } catch (commentsCtxErr) {
+            console.warn('Failed to build room comments context:', commentsCtxErr);
+          }
 
           if (combinedCards.length > 0) {
             // Load label names for combinedCards
@@ -3301,17 +3593,25 @@ ${sourceTexts}
               }
             }
 
-            const assigneeEmailMap = new Map<string, string>();
-            if (allAssigneeIds.size > 0) {
+            const assigneePersonMap = new Map<string, AgentPerson>(roomMemberById);
+            const missingAssigneeIds = Array.from(allAssigneeIds).filter(
+              (id) => !assigneePersonMap.has(id)
+            );
+            if (missingAssigneeIds.length > 0) {
               try {
                 const { data: profs } = await supabase
                   .from('profiles')
-                  .select('id, email')
-                  .in('id', Array.from(allAssigneeIds));
+                  .select('id, email, display_name, nickname')
+                  .in('id', missingAssigneeIds);
                 if (profs) {
                   for (const p of profs) {
-                    if (p.id && p.email) {
-                      assigneeEmailMap.set(p.id, p.email);
+                    if (p.id) {
+                      assigneePersonMap.set(p.id, {
+                        id: p.id,
+                        email: p.email || null,
+                        display_name: p.display_name ?? null,
+                        nickname: p.nickname ?? null,
+                      });
                     }
                   }
                 }
@@ -3355,7 +3655,16 @@ ${sourceTexts}
               const mainText = t && b ? `${t}: ${b}` : (t || b);
 
               const metaParts: string[] = [];
-              const cardAssigneeEmail = c.assignee_email || (c.assignee_id ? assigneeEmailMap.get(c.assignee_id) : null);
+              const cardAssigneePerson = c.assignee_id ? assigneePersonMap.get(c.assignee_id) : null;
+              const cardAssigneeStr = cardAssigneePerson
+                ? formatAgentPerson(cardAssigneePerson)
+                : c.assignee_email
+                ? formatAgentPerson(
+                    roomMemberProfiles.find(
+                      (m) => (m.email || '').toLowerCase() === String(c.assignee_email).toLowerCase()
+                    ) || { id: '', email: c.assignee_email }
+                  )
+                : null;
               if (c.type === 'task') {
                 if (c.status) {
                   metaParts.push(`статус: ${c.status}`);
@@ -3364,8 +3673,8 @@ ${sourceTexts}
                   const dateStr = typeof c.due_date === 'string' ? c.due_date.split('T')[0] : String(c.due_date);
                   metaParts.push(`срок: ${dateStr}`);
                 }
-                if (cardAssigneeEmail) {
-                  metaParts.push(`исполнитель: ${cardAssigneeEmail}`);
+                if (cardAssigneeStr) {
+                  metaParts.push(`исполнитель: ${cardAssigneeStr}`);
                 }
               }
               const rawAttSummary = (c.attachments_summary || '').trim();
@@ -3416,8 +3725,17 @@ ${sourceTexts}
                           const itemText = (it.text || '').trim();
                           const details: string[] = [];
                           if (it.is_task) details.push('подзадача');
-                          const itEmail = it.assignee_email || (it.assignee_id ? assigneeEmailMap.get(it.assignee_id) : null);
-                          if (itEmail) details.push(`исполнитель ${itEmail}`);
+                          const itAssigneePerson = it.assignee_id ? assigneePersonMap.get(it.assignee_id) : null;
+                          const itAssigneeStr = itAssigneePerson
+                            ? formatAgentPerson(itAssigneePerson)
+                            : it.assignee_email
+                            ? formatAgentPerson(
+                                roomMemberProfiles.find(
+                                  (m) => (m.email || '').toLowerCase() === String(it.assignee_email).toLowerCase()
+                                ) || { id: '', email: it.assignee_email }
+                              )
+                            : null;
+                          if (itAssigneeStr) details.push(`исполнитель ${itAssigneeStr}`);
                           const due = it.due_at || it.due_date;
                           if (due) details.push(`срок ${formatChecklistDate(due)}`);
                           if (it.status && it.status !== (it.done ? 'done' : 'todo')) {
@@ -3472,7 +3790,23 @@ ${sourceTexts}
               }
 
               const roomLocStr = ` (${formatRoomLocation(c.room_id, roomId, visibleRoomChain, roomIdToTitle)})`;
-              renderedLines.push(`${label}${labelTag} ${mainText}${roomLocStr}${metaStr}${checklistBlock}`);
+              const cardOpenThreads = cardOpenThreadsMap.get(c.id) || [];
+              let commentsBlock = `\n  ${st('ru', 'comments.card_open_count', { count: cardOpenThreads.length })}`;
+              const unshownCardThreads = cardOpenThreads
+                .filter((t: any) => !shownRoomThreadIds.has(t.id))
+                .slice(0, 2);
+              if (unshownCardThreads.length > 0) {
+                for (const ut of unshownCardThreads) {
+                  const uAuthor = ut.author_id
+                    ? formatAgentPerson(commentAuthorPersonMap.get(ut.author_id), st('ru', 'comments.unknown_author'))
+                    : st('ru', 'comments.unknown_author');
+                  const uDate = formatCommentDate(ut.created_at);
+                  const uRepliesCount = (allCommentRepliesByParent.get(ut.id) || []).length;
+                  const repliesSuffix = uRepliesCount > 0 ? ` (+ответов: ${uRepliesCount})` : '';
+                  commentsBlock += `\n    • ${uAuthor} (${uDate})${repliesSuffix}: ${truncateText(ut.body || '', 200)}`;
+                }
+              }
+              renderedLines.push(`${label}${labelTag} ${mainText}${roomLocStr}${metaStr}${checklistBlock}${commentsBlock}`);
             }
             cardsContext = renderedLines.join('\n');
           }
@@ -3545,36 +3879,14 @@ ${sourceTexts}
 
         const chronologicalHistory = Array.isArray(rawTail) ? rawTail : [];
 
-        // Resolve sender emails for user messages in history
-        const senderEmailMap = new Map<string, string>();
-        if (user.id && currentUserEmail) {
-          senderEmailMap.set(user.id, currentUserEmail);
-        }
-
-        try {
-          const { data: membersData, error: memErr } = await supabase.rpc('get_room_members', {
-            target_room_id: roomId,
-          });
-          if (memErr) {
-            console.error('get_room_members RPC error in chat history:', memErr);
-          }
-          if (Array.isArray(membersData)) {
-            for (const m of membersData) {
-              const uid = m.id || m.user_id;
-              if (uid && m.email) {
-                senderEmailMap.set(uid, m.email);
-              }
-            }
-          }
-        } catch (e) {
-          console.warn('Failed to load room members for chat history emails:', e);
-        }
+        // Resolve sender labels (Имя (@ник)) for user messages in history
+        const senderPersonMap = new Map<string, AgentPerson>(roomMemberById);
 
         const missingUserIds = Array.from(
           new Set(
             chronologicalHistory
               .map((item: any) => item.user_id)
-              .filter((uid: string) => uid && !senderEmailMap.has(uid))
+              .filter((uid: string) => uid && !senderPersonMap.has(uid))
           )
         );
 
@@ -3582,17 +3894,22 @@ ${sourceTexts}
           try {
             const { data: profilesData } = await supabase
               .from('profiles')
-              .select('id, email')
+              .select('id, email, display_name, nickname')
               .in('id', missingUserIds);
             if (Array.isArray(profilesData)) {
               for (const p of profilesData) {
-                if (p.id && p.email) {
-                  senderEmailMap.set(p.id, p.email);
+                if (p.id) {
+                  senderPersonMap.set(p.id, {
+                    id: p.id,
+                    email: p.email || null,
+                    display_name: p.display_name ?? null,
+                    nickname: p.nickname ?? null,
+                  });
                 }
               }
             }
           } catch (pErr) {
-            console.warn('Failed to load profiles for chat history emails:', pErr);
+            console.warn('Failed to load profiles for chat history:', pErr);
           }
         }
 
@@ -3605,9 +3922,10 @@ ${sourceTexts}
           if (!itemText) continue;
 
           if (role === 'user') {
-            const sEmail = (item.user_id ? senderEmailMap.get(item.user_id) : null) || currentUserEmail || 'пользователь';
+            const sPerson = item.user_id ? senderPersonMap.get(item.user_id) : undefined;
+            const sLabel = sPerson ? formatAgentPerson(sPerson, 'пользователь') : currentSenderLabel;
             if (!itemText.startsWith('[')) {
-              itemText = `[${sEmail}]: ${itemText}`;
+              itemText = `[${sLabel}]: ${itemText}`;
             }
           }
 
@@ -3625,9 +3943,8 @@ ${sourceTexts}
         }
 
         // Append current user message
-        const currentSenderEmail = currentUserEmail || 'пользователь';
         const currentMsgRaw = message || '📎 [Вложение]';
-        const currentMsgText = `[${currentSenderEmail}]: ${currentMsgRaw}`;
+        const currentMsgText = `[${currentSenderLabel}]: ${currentMsgRaw}`;
         const prev = formattedContents[formattedContents.length - 1];
         if (prev && prev.role === 'user') {
           prev.parts[0].text += `\n${currentMsgText}`;
@@ -3731,7 +4048,7 @@ SimpleTeam — это бесконечный интерактивный холс
                 assignee_email: {
                   type: 'STRING',
                   description:
-                    'Email участника-исполнителя. Указывай только если пользователь явно назвал исполнителя. "Я", "мне", "на меня" — это email текущего пользователя. Если исполнитель не назван — не передавай поле.',
+                    'Исполнитель: можно указать @ник, имя или email участника. Указывай только если пользователь явно назвал исполнителя. "Я", "мне", "на меня" — текущий пользователь. Если исполнитель не назван — не передавай поле.',
                 },
                 checklist: {
                   type: 'ARRAY',
@@ -3844,7 +4161,7 @@ SimpleTeam — это бесконечный интерактивный холс
                 },
                 assignee_email: {
                   type: 'STRING',
-                  description: 'Email участника-исполнителя',
+                  description: 'Исполнитель: @ник, имя или email участника',
                 },
                 label_name: {
                   type: 'STRING',
@@ -3975,7 +4292,7 @@ SimpleTeam — это бесконечный интерактивный холс
                 },
                 assignee_email: {
                   type: 'STRING',
-                  description: 'Email участника-исполнителя',
+                  description: 'Исполнитель: @ник, имя или email участника',
                 },
                 start_at: {
                   type: 'STRING',
@@ -4064,7 +4381,7 @@ SimpleTeam — это бесконечный интерактивный холс
                 },
                 assignee_email: {
                   type: 'STRING',
-                  description: 'Email исполнителя подзадачи',
+                  description: 'Исполнитель подзадачи: @ник, имя или email участника',
                 },
                 start_at: {
                   type: 'STRING',
@@ -4116,7 +4433,7 @@ SimpleTeam — это бесконечный интерактивный холс
                             text: { type: 'STRING', description: 'Текст пункта' },
                             done: { type: 'BOOLEAN', description: 'true если пункт выполнен' },
                             is_task: { type: 'BOOLEAN', description: 'true если пункт является подзадачей' },
-                            assignee_email: { type: 'STRING', description: 'Email исполнителя подзадачи' },
+                            assignee_email: { type: 'STRING', description: 'Исполнитель подзадачи: @ник, имя или email' },
                             start_at: { type: 'STRING', description: 'Дата начала в формате YYYY-MM-DD или ISO' },
                             due_at: { type: 'STRING', description: 'Срок выполнения в формате YYYY-MM-DD или ISO' },
                           },
@@ -4153,7 +4470,7 @@ SimpleTeam — это бесконечный интерактивный холс
                     done: { type: 'BOOLEAN', description: 'Отметить выполненным (true) или снять отметку (false)' },
                     status: { type: 'STRING', enum: ['todo', 'doing', 'done'], description: 'Статус подзадачи' },
                     is_task: { type: 'BOOLEAN', description: 'Сделать пункт подзадачей (true) или обычным пунктом (false)' },
-                    assignee_email: { type: 'STRING', description: "Email исполнителя (или пустая строка '' чтобы снять исполнителя)" },
+                    assignee_email: { type: 'STRING', description: "Исполнитель (@ник, имя или email; или пустая строка '' чтобы снять)" },
                     start_at: { type: 'STRING', description: 'Дата начала в формате YYYY-MM-DD или ISO (или пустая строка чтобы снять)' },
                     due_at: { type: 'STRING', description: 'Срок выполнения в формате YYYY-MM-DD или ISO (или пустая строка чтобы снять)' },
                   },
@@ -4417,7 +4734,7 @@ SimpleTeam — это бесконечный интерактивный холс
                   enum: ['todo', 'doing', 'done'],
                   description: 'Статус задачи (todo, doing, done). Статуса "canceled" нет: если пользователь просит «отменить задачу» — это не статус, предложи удалить карточку или вернуть статус "todo".',
                 },
-                filter_assignee_email: { type: 'STRING', description: 'Email исполнителя карточки' },
+                filter_assignee_email: { type: 'STRING', description: 'Исполнитель карточки: @ник, имя или email' },
                 has_attachments: { type: 'BOOLEAN', description: 'true если есть вложения, false если нет вложений' },
                 include_subrooms: { type: 'BOOLEAN', description: 'Искать также во вложенных комнатах (по умолчанию false)' },
                 due_before: { type: 'STRING', description: 'Срок до указанной даты/времени (ISO 8601 или YYYY-MM-DD)' },
@@ -4673,7 +4990,7 @@ SimpleTeam — это бесконечный интерактивный холс
                 },
                 assignee_email: {
                   type: 'STRING',
-                  description: 'Email исполнителя карточки',
+                  description: 'Исполнитель карточки: @ник, имя или email',
                 },
                 due_before: {
                   type: 'STRING',
@@ -4771,6 +5088,29 @@ SimpleTeam — это бесконечный интерактивный холс
               required: ['url'],
             },
           },
+          {
+            name: 'list_comments',
+            description:
+              'Прочитать ветки комментариев в текущей комнате или по конкретной карточке. Использовать, когда спрашивают, что обсуждали, какие вопросы открыты, что сказал конкретный человек, о чём спорят по карточке.',
+            parameters: {
+              type: 'OBJECT',
+              properties: {
+                card_ref: {
+                  type: 'STRING',
+                  description: "Номер карточки (например, 'K1', 'K2') или название карточки (необязательно)",
+                },
+                include_resolved: {
+                  type: 'BOOLEAN',
+                  description: 'Включать ли решённые ветки (по умолчанию false — только открытые)',
+                },
+                limit: {
+                  type: 'INTEGER',
+                  description: 'Максимальное количество веток (по умолчанию 20, максимум 50)',
+                },
+              },
+              required: [],
+            },
+          },
         ];
 
         // Conditionally inject attach_file_to_card only if user attached a file to the message
@@ -4845,8 +5185,15 @@ SimpleTeam — это бесконечный интерактивный холс
           ? 'Эта комната расшарена другим участникам, и чат в ней общий. Комнаты выше неё недоступны в этом чате даже владельцу. Если спросят про них — объясни это и предложи задать вопрос в нерасшаренной комнате выше.'
           : 'Комнаты выше первой из них тебе недоступны — если спросят, отвечай, что у пользователя нет к ним доступа.';
 
-        const systemInstructionText = `Чат общий для участников комнаты. Сейчас тебе пишет ${currentUserEmail || 'пользователь'}. Слова "я", "мне", "меня" в сообщении относятся к автору ЭТОГО сообщения.
-Инструменты по-прежнему выполняются от имени текущего пользователя (${currentUserEmail || 'не указан'}). Если пользователь просит назначить задачу на себя/на меня/мне — используй именно email ${currentUserEmail || 'пользователя'} в поле assignee_email при вызове create_card или любых других инструментов, где есть это поле. Никогда не пиши в assignee_email слова вроде 'я'/'себя'/'меня' — только реальный email.
+        const roomMembersSummary = roomMemberProfiles
+          .map((m) => formatAgentPerson(m))
+          .filter(Boolean)
+          .join(', ');
+
+        const systemInstructionText = `Чат общий для участников комнаты. Сейчас тебе пишет ${currentSenderLabel}${currentUserEmail ? ` (${currentUserEmail})` : ''}. Слова "я", "мне", "меня" в сообщении относятся к автору ЭТОГО сообщения.
+Участники комнаты: ${roomMembersSummary || currentSenderLabel}.
+Называя участников в ответах пользователю, используй формат «Имя (@ник)» (или «@ник», если имя не заполнено).
+Инструменты выполняются от имени текущего пользователя (${currentSenderLabel}). Если пользователь просит назначить задачу по имени, @нику или email — передавай указанное имя, @ник или email в поле assignee_email (или filter_assignee_email). Если пользователь просит назначить задачу на себя/на меня/мне — передавай ${currentPerson.nickname ? `@${currentPerson.nickname}` : (currentUserEmail || currentSenderLabel)}. Никогда не пиши в assignee_email слова вроде 'я'/'себя'/'меня'.
 Сегодняшняя дата: ${todayDate}. Если пользователь просит установить срок словами вроде "завтра", "через неделю", "в пятницу" — вычисляй due_date в формате YYYY-MM-DD относительно этой даты, не выдумывай произвольную дату.
 
 Ты видишь содержимое комнат: ${visibleTitlesTopDown}.
@@ -4898,13 +5245,14 @@ ${knowledgeBaseBlock}
 Заполняй body реальным содержанием, если пользователь сказал что-то по существу задачи, кроме заголовка — не бойся использовать его формулировки. При создании карточки по голосовой команде пользователя (к сообщению прикреплена аудиозапись): если ты не формулируешь более подробное структурированное описание, в поле body карточки ОБЯЗАТЕЛЬНО передавай ПОЛНУЮ дословную расшифровку речи пользователя из аудиозаписи. Название карточки (title) формулируй кратко и ёмко по смыслу задачи. Не пиши шаблонных фраз вроде 'Связано с файлом: ...' и не выдумывай содержание, которого пользователь не называл. Оставляй body пустым только если, кроме заголовка, пользователь буквально ничего не сказал по содержанию.
 Если пользователь прислал файл и просит прикрепить его к существующей карточке — используй attach_file_to_card. Если создаёшь новую карточку в этом же сообщении — файл прикрепится автоматически.
 Если в сообщении пользователя ссылка на Google Таблицу и он просит её добавить/прикрепить — используй attach_table_link. Для вопросов по данным таблицы вызывай read_table, не придумывай значения.
+Комментарии участников — это обсуждения; ты можешь пересказывать и учитывать их (для деталей используй list_comments), но сам комментарии не пишешь и их статус не меняешь.
 ${fileContextBlock}
 ${compressedMemoryBlock}
 ${selectionContextLine}
 ${stickersContextLine ? stickersContextLine + '\n' : ''}Выделение на холсте — способ показать пользователю карточки и подготовить их к действию. Если пользователь просит что-то сделать с выделенными — используй use_selection, а не угадывай карточки заново.
 
 Контекст из карточек команды:
-${cardsContext ? cardsContext : 'Карточки в текущей комнате и иерархии комнат пока отсутствуют или не содержат информации по запросу.'}`;
+${cardsContext ? cardsContext : 'Карточки в текущей комнате и иерархии комнат пока отсутствуют или не содержат информации по запросу.'}${roomCommentsContextBlock ? '\n\n' + roomCommentsContextBlock : ''}`;
 
         // Helper to resolve one or more cards for tools (update_card, delete_card, duplicate_card, bulk_update_cards, arrange_cards, remove_card_attachment)
         const resolveCardsForTool = async (
@@ -5346,44 +5694,175 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
             return null;
           };
 
-          // Helper: resolve assignee email to user id via find_user_by_email RPC & profiles fallback
-          const resolveAssigneeEmail = async (
-            rawEmail: string | undefined | null
-          ): Promise<{ assigneeId: string | null; notFoundEmail?: string }> => {
-            if (!rawEmail || typeof rawEmail !== 'string') {
-              return { assigneeId: null };
-            }
-            const cleanEmail = rawEmail.trim().toLowerCase();
-            if (!cleanEmail) {
-              return { assigneeId: null };
-            }
+          type ResolveAssigneeResult = {
+            assigneeId: string | null;
+            email: string | null;
+            personLabel?: string | null;
+            notFoundInput?: string;
+            ambiguousMatches?: string[];
+          };
 
-            try {
-              const { data: rpcUser, error: rpcErr } = await supabase.rpc('find_user_by_email', {
-                target_email: cleanEmail,
+          const formatAssigneeResolveError = (rawInput: string, res: ResolveAssigneeResult): string => {
+            if (res.ambiguousMatches && res.ambiguousMatches.length > 0) {
+              return st(userLang, 'card.assignee_ambiguous', {
+                input: rawInput.trim(),
+                list: res.ambiguousMatches.join(', '),
               });
-              if (!rpcErr && rpcUser) {
-                if (typeof rpcUser === 'string') return { assigneeId: rpcUser };
-                if (typeof rpcUser === 'object' && rpcUser.id) return { assigneeId: rpcUser.id };
-              }
-            } catch (err) {
-              console.warn('find_user_by_email RPC error, trying direct profile select fallback:', err);
+            }
+            return st(userLang, 'card.assignee_not_found', { email: res.notFoundInput || rawInput.trim() });
+          };
+
+          // Helper: resolve assignee by email, @nickname, or display_name (including "Name (@nick)")
+          const resolveAssigneeEmail = async (
+            rawInput: string | undefined | null
+          ): Promise<ResolveAssigneeResult> => {
+            if (!rawInput || typeof rawInput !== 'string') {
+              return { assigneeId: null, email: null };
+            }
+            const trimmed = rawInput.trim();
+            if (!trimmed) {
+              return { assigneeId: null, email: null };
             }
 
-            try {
-              const { data: profile } = await supabase
-                .from('profiles')
-                .select('id')
-                .ilike('email', cleanEmail)
-                .limit(1)
-                .maybeSingle();
+            const lower = trimmed.toLowerCase();
 
-              if (profile?.id) {
-                return { assigneeId: profile.id };
+            // 0. If formatted as "Имя (@nick)", extract @nick first
+            const parenNickMatch = trimmed.match(/\(\s*@([a-z0-9_]{3,30})\s*\)\s*$/i);
+            const extractedNick = parenNickMatch ? parenNickMatch[1].toLowerCase() : null;
+
+            // 1. Exact email match among room members
+            if (lower.includes('@') && !trimmed.startsWith('@')) {
+              const memberByEmail = roomMemberProfiles.find(
+                (m) => (m.email || '').trim().toLowerCase() === lower
+              );
+              if (memberByEmail) {
+                return {
+                  assigneeId: memberByEmail.id,
+                  email: memberByEmail.email || null,
+                  personLabel: formatAgentPerson(memberByEmail),
+                };
               }
-            } catch {}
+            }
 
-            return { assigneeId: null, notFoundEmail: rawEmail.trim() };
+            // 2. Exact nickname match among room members (@nick or nick)
+            const candidateNick = extractedNick || (trimmed.startsWith('@') ? trimmed.slice(1).trim().toLowerCase() : (/^[a-z0-9_]{3,30}$/i.test(trimmed) ? lower : null));
+            if (candidateNick) {
+              const memberByNick = roomMemberProfiles.find(
+                (m) => (m.nickname || '').trim().toLowerCase() === candidateNick
+              );
+              if (memberByNick) {
+                return {
+                  assigneeId: memberByNick.id,
+                  email: memberByNick.email || null,
+                  personLabel: formatAgentPerson(memberByNick),
+                };
+              }
+            }
+
+            // 3. Display name match among room members (exact first, then unique partial)
+            if (!trimmed.startsWith('@') && !lower.includes('@')) {
+              const exactNameMatches = roomMemberProfiles.filter(
+                (m) => (m.display_name || '').trim().toLowerCase() === lower
+              );
+              if (exactNameMatches.length === 1) {
+                const m = exactNameMatches[0];
+                return {
+                  assigneeId: m.id,
+                  email: m.email || null,
+                  personLabel: formatAgentPerson(m),
+                };
+              }
+              if (exactNameMatches.length > 1) {
+                return {
+                  assigneeId: null,
+                  email: null,
+                  ambiguousMatches: exactNameMatches.map((m) => formatAgentPerson(m)),
+                };
+              }
+
+              if (lower.length >= 2) {
+                const partialMatches = roomMemberProfiles.filter(
+                  (m) => (m.display_name || '').trim().toLowerCase().includes(lower)
+                );
+                if (partialMatches.length === 1) {
+                  const m = partialMatches[0];
+                  return {
+                    assigneeId: m.id,
+                    email: m.email || null,
+                    personLabel: formatAgentPerson(m),
+                  };
+                }
+                if (partialMatches.length > 1) {
+                  return {
+                    assigneeId: null,
+                    email: null,
+                    ambiguousMatches: partialMatches.map((m) => formatAgentPerson(m)),
+                  };
+                }
+              }
+            }
+
+            // 4. Fallback via find_user_by_email / profiles table (for global email or @nickname)
+            if (lower.includes('@') && !trimmed.startsWith('@')) {
+              try {
+                const { data: rpcUser, error: rpcErr } = await supabase.rpc('find_user_by_email', {
+                  target_email: lower,
+                });
+                if (!rpcErr && rpcUser) {
+                  const foundId = typeof rpcUser === 'string' ? rpcUser : rpcUser.id;
+                  if (foundId) {
+                    const { data: prof } = await supabase
+                      .from('profiles')
+                      .select('id, email, display_name, nickname')
+                      .eq('id', foundId)
+                      .maybeSingle();
+                    return {
+                      assigneeId: foundId,
+                      email: prof?.email || lower,
+                      personLabel: prof ? formatAgentPerson(prof) : lower,
+                    };
+                  }
+                }
+              } catch (err) {
+                console.warn('find_user_by_email RPC error, trying direct profile select fallback:', err);
+              }
+
+              try {
+                const { data: profile } = await supabase
+                  .from('profiles')
+                  .select('id, email, display_name, nickname')
+                  .ilike('email', lower)
+                  .limit(1)
+                  .maybeSingle();
+
+                if (profile?.id) {
+                  return {
+                    assigneeId: profile.id,
+                    email: profile.email || lower,
+                    personLabel: formatAgentPerson(profile),
+                  };
+                }
+              } catch {}
+            } else if (candidateNick) {
+              try {
+                const { data: profile } = await supabase
+                  .from('profiles')
+                  .select('id, email, display_name, nickname')
+                  .ilike('nickname', candidateNick)
+                  .limit(1)
+                  .maybeSingle();
+
+                if (profile?.id) {
+                  return {
+                    assigneeId: profile.id,
+                    email: profile.email || null,
+                    personLabel: formatAgentPerson(profile),
+                  };
+                }
+              } catch {}
+            }
+
+            return { assigneeId: null, email: null, notFoundInput: trimmed };
           };
 
           // Helper: check card_max_allowed_due for card or room
@@ -5607,8 +6086,8 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                   const res = await resolveAssigneeEmail(rawAssignee);
                   if (res.assigneeId) {
                     assigneeId = res.assigneeId;
-                  } else if (res.notFoundEmail) {
-                    assigneeNotFoundMsg = st(userLang, 'card.assignee_not_found', { email: res.notFoundEmail });
+                  } else {
+                    assigneeNotFoundMsg = formatAssigneeResolveError(rawAssignee, res);
                   }
                 } else {
                   assigneeId = null;
@@ -5873,26 +6352,19 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
               );
               if (targetCards.length === 0) {
                 actionReplies.push(bulkSkippedNotice || errorReply || st(userLang, 'card.bulk_update_not_found'));
-              } else if (args.all_in_room === true || targetCards.length > 5) {
-                const details: string[] = [];
-                if (args.status) details.push(st(userLang, 'format.status', { status: args.status }));
-                if (args.assignee_email) details.push(st(userLang, 'format.assignee', { email: args.assignee_email }));
-                if (args.label_name) details.push(st(userLang, 'format.label', { name: args.label_name }));
-                if (args.clear_label) details.push(st(userLang, 'format.label_cleared'));
-                if (args.due_at) details.push(st(userLang, 'format.due', { date: args.due_at.slice(0, 10) }));
-                if (args.card_type) details.push(st(userLang, 'format.card_type', { type: args.card_type }));
-                const detailStr = details.length > 0 ? ` (${details.join(', ')})` : '';
-                const summary = st(userLang, 'confirm.bulk_update_cards', { count: targetCards.length, details: detailStr });
-
-                pendingConfirmations.set(`${userId}:${roomId}`, {
-                  toolName: 'bulk_update_cards',
-                  args,
-                  cardIds: targetCards.map((c) => c.id),
-                  summary,
-                  createdAt: Date.now(),
-                });
-                actionReplies.push([bulkSkippedNotice, st(userLang, 'confirm.question', { summary })].filter(Boolean).join(' '));
               } else {
+                let resolvedAssigneeEmail: string | null = null;
+                let resolvedAssigneeLabel: string | null = null;
+                if (typeof args.assignee_email === 'string' && args.assignee_email.trim()) {
+                  const res = await resolveAssigneeEmail(args.assignee_email);
+                  if (!res.assigneeId || !res.email) {
+                    actionReplies.push(formatAssigneeResolveError(args.assignee_email, res));
+                    continue;
+                  }
+                  resolvedAssigneeEmail = res.email;
+                  resolvedAssigneeLabel = res.personLabel || res.email;
+                }
+
                 const rawStart = args.start_at !== undefined ? args.start_at : args.start_date;
                 const rawDue = args.due_at !== undefined ? args.due_at : args.due_date;
 
@@ -5914,6 +6386,35 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                     newDueAt = parsedDue.isoString;
                     newHasDueTime = parsedDue.hasTime;
                   }
+                }
+
+                if (args.all_in_room === true || targetCards.length > 5) {
+                  const details: string[] = [];
+                  if (args.status) details.push(st(userLang, 'format.status', { status: args.status }));
+                  if (resolvedAssigneeLabel) details.push(st(userLang, 'format.assignee', { email: resolvedAssigneeLabel }));
+                  if (args.label_name) details.push(st(userLang, 'format.label', { name: args.label_name }));
+                  if (args.clear_label) details.push(st(userLang, 'format.label_cleared'));
+                  if (args.due_at) details.push(st(userLang, 'format.due', { date: String(args.due_at).slice(0, 10) }));
+                  if (args.card_type) details.push(st(userLang, 'format.card_type', { type: args.card_type }));
+                  const detailStr = details.length > 0 ? ` (${details.join(', ')})` : '';
+                  const summary = st(userLang, 'confirm.bulk_update_cards', { count: targetCards.length, details: detailStr });
+
+                  pendingConfirmations.set(`${userId}:${roomId}`, {
+                    toolName: 'bulk_update_cards',
+                    args: {
+                      ...args,
+                      assignee_email: resolvedAssigneeEmail,
+                      start_at: newStartAt,
+                      has_start_time: newHasStartTime === true,
+                      due_at: newDueAt,
+                      has_due_time: newHasDueTime === true,
+                    },
+                    cardIds: targetCards.map((c) => c.id),
+                    summary,
+                    createdAt: Date.now(),
+                  });
+                  actionReplies.push([bulkSkippedNotice, st(userLang, 'confirm.question', { summary })].filter(Boolean).join(' '));
+                  continue;
                 }
 
                 // Check card_max_allowed_due if due_at is specified
@@ -5951,7 +6452,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                   card_ids: targetCards.map((c) => c.id),
                   requesting_user_id: user.id,
                   new_status: args.status || null,
-                  new_assignee_email: args.assignee_email || null,
+                  new_assignee_email: resolvedAssigneeEmail,
                   new_label_name: args.label_name || null,
                   clear_label: args.clear_label === true,
                   new_start_at: newStartAt,
@@ -5980,10 +6481,10 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
 
                   const details: string[] = [];
                   if (args.status) details.push(st(userLang, 'format.status', { status: args.status }));
-                  if (args.assignee_email) details.push(st(userLang, 'format.assignee', { email: args.assignee_email }));
+                  if (resolvedAssigneeLabel) details.push(st(userLang, 'format.assignee', { email: resolvedAssigneeLabel }));
                   if (args.label_name) details.push(st(userLang, 'format.label', { name: args.label_name }));
                   if (args.clear_label) details.push(st(userLang, 'format.label_cleared'));
-                  if (args.due_at) details.push(st(userLang, 'format.due', { date: args.due_at.slice(0, 10) }));
+                  if (args.due_at) details.push(st(userLang, 'format.due', { date: String(args.due_at).slice(0, 10) }));
                   if (args.card_type) details.push(st(userLang, 'format.card_type', { type: args.card_type }));
                   const detailStr = details.length > 0 ? ` (${details.join(', ')})` : '';
 
@@ -6082,15 +6583,17 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                 actionReplies.push(updateSkippedNotice || errorReply || st(userLang, 'card.update_not_found'));
               } else {
                 let nextAssigneeId: string | null | undefined = undefined;
+                let resolvedUpdateAssigneeLabel: string | null = null;
                 let assigneeNotFoundMsg: string | null = null;
                 if (args.assignee_email !== undefined) {
                   if (typeof args.assignee_email === 'string' && args.assignee_email.trim()) {
                     const res = await resolveAssigneeEmail(args.assignee_email);
                     if (res.assigneeId) {
                       nextAssigneeId = res.assigneeId;
-                    } else if (res.notFoundEmail) {
-                      assigneeNotFoundMsg = st(userLang, 'card.assignee_not_found', { email: res.notFoundEmail });
-                      nextAssigneeId = null;
+                      resolvedUpdateAssigneeLabel = res.personLabel || res.email || args.assignee_email;
+                    } else {
+                      assigneeNotFoundMsg = formatAssigneeResolveError(args.assignee_email, res);
+                      nextAssigneeId = undefined;
                     }
                   } else {
                     nextAssigneeId = null;
@@ -6291,7 +6794,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                 } else if (updatedNames.length > 1) {
                   const details: string[] = [];
                   if (args.status) details.push(st(userLang, 'format.status', { status: args.status }));
-                  if (args.assignee_email) details.push(st(userLang, 'format.assignee', { email: args.assignee_email }));
+                  if (resolvedUpdateAssigneeLabel) details.push(st(userLang, 'format.assignee', { email: resolvedUpdateAssigneeLabel }));
                   if (args.due_at || args.due_date) details.push(st(userLang, 'format.due', { date: args.due_at || args.due_date }));
                   const detailStr = details.length > 0 ? ` (${details.join(', ')})` : '';
                   actionReplies.push(st(userLang, 'card.updated_multiple', { count: updatedNames.length, names: updatedNames.join(', '), details: detailStr }));
@@ -6809,8 +7312,13 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
 
                       if (args.assignee_email !== undefined) {
                         if (typeof args.assignee_email === 'string' && args.assignee_email.trim()) {
-                          patch.assignee_email = args.assignee_email.trim();
-                          updatedDetails.push(st(userLang, 'format.assignee', { email: patch.assignee_email }));
+                          const res = await resolveAssigneeEmail(args.assignee_email);
+                          if (!res.assigneeId || !res.email) {
+                            actionReplies.push(formatAssigneeResolveError(args.assignee_email, res));
+                            continue;
+                          }
+                          patch.assignee_email = res.email;
+                          updatedDetails.push(st(userLang, 'format.assignee', { email: res.personLabel || res.email }));
                         } else if (args.assignee_email === null || args.assignee_email === '') {
                           patch.assignee_email = null;
                           updatedDetails.push(st(userLang, 'format.assignee_removed'));
@@ -7044,6 +7552,16 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                     const isTaskRequested = args.is_task === true || Boolean(args.status || args.assignee_email || args.start_at || args.due_at);
                     const isTask = targetCard.type === 'task' && isTaskRequested;
 
+                    let resolvedAddItemAssigneeEmail: string | null = null;
+                    if (targetCard.type === 'task' && args.assignee_email && typeof args.assignee_email === 'string' && args.assignee_email.trim()) {
+                      const res = await resolveAssigneeEmail(args.assignee_email);
+                      if (!res.assigneeId || !res.email) {
+                        actionReplies.push(formatAssigneeResolveError(args.assignee_email, res));
+                        continue;
+                      }
+                      resolvedAddItemAssigneeEmail = res.email;
+                    }
+
                     let rawPos: number | null = null;
                     if (typeof args.position === 'number' && args.position > 0) {
                       rawPos = visibleToRawPosition(targetGroup, args.position - 1);
@@ -7071,8 +7589,8 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                       if (args.status && ['todo', 'doing', 'done'].includes(args.status)) {
                         extraPatch.status = args.status;
                       }
-                      if (args.assignee_email && typeof args.assignee_email === 'string') {
-                        extraPatch.assignee_email = args.assignee_email.trim();
+                      if (resolvedAddItemAssigneeEmail) {
+                        extraPatch.assignee_email = resolvedAddItemAssigneeEmail;
                       }
                       if (args.start_at) {
                         const parsedStart = parseAgentDateInput(args.start_at, false);
@@ -7117,6 +7635,53 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                     const newItems = Array.isArray(args.items) ? args.items : [];
                     const activeExistingItems = (targetGroup.items || []).filter((it: any) => !it.hidden);
 
+                    let setItemsAssigneeErr: string | null = null;
+                    const formattedItems: any[] = [];
+                    for (const it of newItems) {
+                      const text = String(it?.text ?? it ?? '').trim();
+                      if (!text) continue;
+                      const isTaskRequested = it?.is_task === true || Boolean(it?.status || it?.assignee_email || it?.start_at || it?.due_at);
+                      const isTask = targetCard.type === 'task' && isTaskRequested;
+                      const itemObj: any = {
+                        text,
+                        done: Boolean(it?.done),
+                        is_task: isTask,
+                      };
+                      if (targetCard.type === 'task') {
+                        if (it?.status && ['todo', 'doing', 'done'].includes(it.status)) {
+                          itemObj.status = it.status;
+                        }
+                        if (it?.assignee_email && typeof it.assignee_email === 'string' && it.assignee_email.trim()) {
+                          const res = await resolveAssigneeEmail(it.assignee_email);
+                          if (!res.assigneeId || !res.email) {
+                            setItemsAssigneeErr = formatAssigneeResolveError(it.assignee_email, res);
+                            break;
+                          }
+                          itemObj.assignee_email = res.email;
+                        }
+                        if (it?.start_at) {
+                          const parsedStart = parseAgentDateInput(it.start_at, false);
+                          if (parsedStart) {
+                            itemObj.start_at = parsedStart.isoString;
+                            itemObj.has_start_time = parsedStart.hasTime;
+                          }
+                        }
+                        if (it?.due_at) {
+                          const parsedDue = parseAgentDateInput(it.due_at, true);
+                          if (parsedDue) {
+                            itemObj.due_at = parsedDue.isoString;
+                            itemObj.has_due_time = parsedDue.hasTime;
+                          }
+                        }
+                      }
+                      formattedItems.push(itemObj);
+                    }
+
+                    if (setItemsAssigneeErr) {
+                      actionReplies.push(setItemsAssigneeErr);
+                      continue;
+                    }
+
                     if (activeExistingItems.length > 0) {
                       // Ask confirmation before replacing existing items
                       const count = activeExistingItems.length;
@@ -7132,6 +7697,10 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                           card_id: targetCard.id,
                           target_list_id: targetGroup.id,
                           target_list_title: targetGroup.title,
+                          list_title: targetGroup.title,
+                          old_card_ids: activeExistingItems.map((it: any) => it.card_id).filter(Boolean),
+                          p_lists: [{ title: targetGroup.title, items: formattedItems }],
+                          new_count: formattedItems.length,
                         },
                         cardIds: [targetCard.id],
                         summary,
@@ -7140,44 +7709,6 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                       actionReplies.push(st(userLang, 'confirm.question', { summary }));
                       continue;
                     }
-
-                    // No existing items: directly populate list via bulk RPC
-                    const formattedItems = newItems
-                      .map((it: any) => {
-                        const text = String(it.text || it || '').trim();
-                        if (!text) return null;
-                        const isTaskRequested = it.is_task === true || Boolean(it.status || it.assignee_email || it.start_at || it.due_at);
-                        const isTask = targetCard.type === 'task' && isTaskRequested;
-                        const itemObj: any = {
-                          text,
-                          done: Boolean(it.done),
-                          is_task: isTask,
-                        };
-                        if (targetCard.type === 'task') {
-                          if (it.status && ['todo', 'doing', 'done'].includes(it.status)) {
-                            itemObj.status = it.status;
-                          }
-                          if (it.assignee_email && typeof it.assignee_email === 'string') {
-                            itemObj.assignee_email = it.assignee_email.trim();
-                          }
-                          if (it.start_at) {
-                            const parsedStart = parseAgentDateInput(it.start_at, false);
-                            if (parsedStart) {
-                              itemObj.start_at = parsedStart.isoString;
-                              itemObj.has_start_time = parsedStart.hasTime;
-                            }
-                          }
-                          if (it.due_at) {
-                            const parsedDue = parseAgentDateInput(it.due_at, true);
-                            if (parsedDue) {
-                              itemObj.due_at = parsedDue.isoString;
-                              itemObj.has_due_time = parsedDue.hasTime;
-                            }
-                          }
-                        }
-                        return itemObj;
-                      })
-                      .filter(Boolean);
 
                     const { error: bulkErr } = await supabase.rpc('add_checklist_lists_bulk', {
                       p_card: targetCard.id,
@@ -8271,6 +8802,17 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                   ? args.p_limit
                   : 50;
 
+              const rawQueryAssignee = args.filter_assignee_email || args.p_assignee_email;
+              let resolvedQueryAssigneeEmail: string | null = null;
+              if (rawQueryAssignee && String(rawQueryAssignee).trim()) {
+                const res = await resolveAssigneeEmail(String(rawQueryAssignee));
+                if (!res.assigneeId || !res.email) {
+                  actionReplies.push(formatAssigneeResolveError(String(rawQueryAssignee), res));
+                  continue;
+                }
+                resolvedQueryAssigneeEmail = res.email.trim().toLowerCase();
+              }
+
               const seenCardIds = new Set<string>();
               const combinedCards: any[] = [];
               let queryErrorOccurred = false;
@@ -8284,10 +8826,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                   text_contains: args.text_contains || null,
                   filter_type: args.filter_type || args.p_type || null,
                   filter_status: args.filter_status || args.p_status || null,
-                  filter_assignee_email:
-                    args.filter_assignee_email || args.p_assignee_email
-                      ? String(args.filter_assignee_email || args.p_assignee_email).trim().toLowerCase()
-                      : null,
+                  filter_assignee_email: resolvedQueryAssigneeEmail,
                   has_attachments:
                     args.has_attachments !== undefined
                       ? Boolean(args.has_attachments)
@@ -8869,14 +9408,22 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                     matchedCards = matchedCards.filter((c) => c.type === args.type);
                   }
 
-                  // 5. Filter by assignee_email
+                  // 5. Filter by assignee_email (supports email, @nickname, display_name)
+                  let selectAssigneeError: string | null = null;
                   if (args.assignee_email && typeof args.assignee_email === 'string' && args.assignee_email.trim()) {
                     const assigneeRes = await resolveAssigneeEmail(args.assignee_email);
                     if (assigneeRes.assigneeId) {
                       matchedCards = matchedCards.filter((c) => c.assignee_id === assigneeRes.assigneeId);
+                    } else if (assigneeRes.ambiguousMatches && assigneeRes.ambiguousMatches.length > 0) {
+                      selectAssigneeError = formatAssigneeResolveError(args.assignee_email, assigneeRes);
+                      matchedCards = [];
                     } else {
                       matchedCards = [];
                     }
+                  }
+                  if (selectAssigneeError) {
+                    actionReplies.push(selectAssigneeError);
+                    continue;
                   }
 
                   // 6. Filter by due_before
@@ -9470,33 +10017,43 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
               }
 
               let totalItemsCount = 0;
-              const formattedLists = rawLists.map((l: any, lIdx: number) => {
+              let createChkAssigneeErr: string | null = null;
+              const formattedLists: any[] = [];
+              for (let lIdx = 0; lIdx < rawLists.length; lIdx++) {
+                const l = rawLists[lIdx];
                 const listTitle = String(l.title || st(userLang, 'checklist.default_title', { index: lIdx + 1 })).trim();
-                const items = (Array.isArray(l.items) ? l.items : []).map((it: any) => {
+                const items: any[] = [];
+                for (const it of Array.isArray(l.items) ? l.items : []) {
                   totalItemsCount += 1;
-                  const text = String(it.text || it || '').trim();
-                  const isTaskRequested = it.is_task === true || Boolean(it.status || it.assignee_email || it.start_at || it.due_at);
+                  const text = String(it?.text ?? it ?? '').trim();
+                  if (!text) continue;
+                  const isTaskRequested = it?.is_task === true || Boolean(it?.status || it?.assignee_email || it?.start_at || it?.due_at);
                   const isTask = targetCard.type === 'task' && isTaskRequested;
                   const itemObj: any = {
                     text,
-                    done: Boolean(it.done),
+                    done: Boolean(it?.done),
                     is_task: isTask,
                   };
                   if (targetCard.type === 'task') {
-                    if (it.status && ['todo', 'doing', 'done'].includes(it.status)) {
+                    if (it?.status && ['todo', 'doing', 'done'].includes(it.status)) {
                       itemObj.status = it.status;
                     }
-                    if (it.assignee_email && typeof it.assignee_email === 'string') {
-                      itemObj.assignee_email = it.assignee_email.trim();
+                    if (it?.assignee_email && typeof it.assignee_email === 'string' && it.assignee_email.trim()) {
+                      const res = await resolveAssigneeEmail(it.assignee_email);
+                      if (!res.assigneeId || !res.email) {
+                        createChkAssigneeErr = formatAssigneeResolveError(it.assignee_email, res);
+                        break;
+                      }
+                      itemObj.assignee_email = res.email;
                     }
-                    if (it.start_at) {
+                    if (it?.start_at) {
                       const parsedStart = parseAgentDateInput(it.start_at, false);
                       if (parsedStart) {
                         itemObj.start_at = parsedStart.isoString;
                         itemObj.has_start_time = parsedStart.hasTime;
                       }
                     }
-                    if (it.due_at) {
+                    if (it?.due_at) {
                       const parsedDue = parseAgentDateInput(it.due_at, true);
                       if (parsedDue) {
                         itemObj.due_at = parsedDue.isoString;
@@ -9504,14 +10061,19 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                       }
                     }
                   }
-                  return itemObj;
-                }).filter((it: any) => Boolean(it.text));
-
-                return {
+                  items.push(itemObj);
+                }
+                if (createChkAssigneeErr) break;
+                formattedLists.push({
                   title: listTitle,
                   items,
-                };
-              });
+                });
+              }
+
+              if (createChkAssigneeErr) {
+                actionReplies.push(createChkAssigneeErr);
+                continue;
+              }
 
               if (totalItemsCount > 50) {
                 const summary = st(userLang, 'confirm.create_checklists', {
@@ -9524,6 +10086,9 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                   args: {
                     ...args,
                     card_id: targetCard.id,
+                    target_card_id: targetCard.id,
+                    p_lists: formattedLists,
+                    total_items: totalItemsCount,
                   },
                   cardIds: [targetCard.id],
                   summary,
@@ -9592,7 +10157,12 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
               }
               if (rawPatch.assignee_email !== undefined) {
                 if (typeof rawPatch.assignee_email === 'string' && rawPatch.assignee_email.trim()) {
-                  patch.assignee_email = rawPatch.assignee_email.trim();
+                  const res = await resolveAssigneeEmail(rawPatch.assignee_email);
+                  if (!res.assigneeId || !res.email) {
+                    actionReplies.push(formatAssigneeResolveError(rawPatch.assignee_email, res));
+                    continue;
+                  }
+                  patch.assignee_email = res.email;
                 } else if (rawPatch.assignee_email === null || rawPatch.assignee_email === '') {
                   patch.assignee_email = null;
                 }
@@ -9671,7 +10241,14 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                 });
                 pendingConfirmations.set(`${userId}:${roomId}`, {
                   toolName: 'update_checklist_items_bulk',
-                  args,
+                  args: {
+                    ...args,
+                    p_card_ids: cardIds,
+                    p_patch: patch,
+                    p_list_title: args.list_title || null,
+                    p_item_ids: itemIds && itemIds.length > 0 ? itemIds : null,
+                    items_count: totalAffectedItems,
+                  },
                   cardIds,
                   summary,
                   createdAt: Date.now(),
@@ -10054,6 +10631,271 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                   })
                 );
               }
+            }
+
+            // U. list_comments
+            else if (funcName === 'list_comments') {
+              const includeResolved = args.include_resolved === true;
+              const limit =
+                typeof args.limit === 'number' && !isNaN(args.limit)
+                  ? Math.min(50, Math.max(1, Math.floor(args.limit)))
+                  : 20;
+
+              let targetCard: any = null;
+              const rawCardRef = args.card_ref ? String(args.card_ref).trim() : '';
+
+              if (rawCardRef) {
+                const isLabelRef = /^\[?[KkКк]\d+\]?$/i.test(rawCardRef);
+                const resolvedRes = await resolveCardsForTool(
+                  isLabelRef ? { card_ref: rawCardRef } : { card_title: rawCardRef },
+                  'list_comments'
+                );
+
+                if (resolvedRes.cards && resolvedRes.cards.length > 0) {
+                  targetCard = resolvedRes.cards[0];
+                } else if (
+                  !isLabelRef &&
+                  resolvedRes.errorReply &&
+                  !/not found|не найден/i.test(resolvedRes.errorReply)
+                ) {
+                  // Ambiguous multiple card matches
+                  actionReplies.push(resolvedRes.errorReply);
+                  continue;
+                } else {
+                  // Fallback search in cards table (covers stickers & partial matches)
+                  const { data: fallbackCards } = await supabase
+                    .from('cards')
+                    .select('id, title, type, room_id')
+                    .eq('room_id', roomId)
+                    .is('deleted_at', null)
+                    .ilike('title', `%${rawCardRef}%`)
+                    .limit(5);
+
+                  const fbList = Array.isArray(fallbackCards) ? fallbackCards : [];
+                  if (fbList.length === 1) {
+                    targetCard = fbList[0];
+                  } else if (fbList.length > 1) {
+                    const exactMatch = fbList.find(
+                      (c: any) => (c.title || '').trim().toLowerCase() === rawCardRef.toLowerCase()
+                    );
+                    if (exactMatch) {
+                      targetCard = exactMatch;
+                    } else {
+                      const listStr = fbList.map((c: any) => `«${c.title}»`).join(', ');
+                      actionReplies.push(st(userLang, 'card.multiple_similar_matches', { list: listStr }));
+                      continue;
+                    }
+                  }
+                }
+
+                if (!targetCard) {
+                  actionReplies.push(st(userLang, 'comments.card_not_found', { ref: rawCardRef }));
+                  continue;
+                }
+              }
+
+              let rootsQuery = supabase
+                .from('room_comments')
+                .select('id, room_id, card_id, parent_id, author_id, body, created_at, edited_at, resolved_at, resolved_by')
+                .eq('room_id', roomId)
+                .is('parent_id', null)
+                .is('deleted_at', null);
+
+              if (targetCard?.id) {
+                rootsQuery = rootsQuery.eq('card_id', targetCard.id);
+              }
+              if (!includeResolved) {
+                rootsQuery = rootsQuery.is('resolved_at', null);
+              }
+
+              const { data: rootRows, error: rootsErr } = await rootsQuery;
+              if (rootsErr) {
+                console.error('list_comments query error:', rootsErr);
+                actionReplies.push(st(userLang, 'comments.fetch_failed'));
+                continue;
+              }
+
+              const rootsList = Array.isArray(rootRows) ? rootRows : [];
+              const rootIds = rootsList.map((r: any) => r.id).filter(Boolean);
+
+              const repliesByParent = new Map<string, any[]>();
+              if (rootIds.length > 0) {
+                const { data: replyRows } = await supabase
+                  .from('room_comments')
+                  .select('id, room_id, card_id, parent_id, author_id, body, created_at, edited_at')
+                  .in('parent_id', rootIds)
+                  .is('deleted_at', null)
+                  .order('created_at', { ascending: true });
+
+                if (Array.isArray(replyRows)) {
+                  for (const rep of replyRows) {
+                    if (rep.parent_id) {
+                      const arr = repliesByParent.get(rep.parent_id) || [];
+                      arr.push(rep);
+                      repliesByParent.set(rep.parent_id, arr);
+                    }
+                  }
+                }
+              }
+
+              const getRootLastActivityMs = (root: any): number => {
+                let maxMs = new Date(root.created_at).getTime() || 0;
+                for (const rep of repliesByParent.get(root.id) || []) {
+                  const t = new Date(rep.created_at).getTime() || 0;
+                  if (t > maxMs) maxMs = t;
+                }
+                return maxMs;
+              };
+
+              rootsList.sort((a, b) => getRootLastActivityMs(b) - getRootLastActivityMs(a));
+              const selectedRoots = rootsList.slice(0, limit);
+
+              // Collect user IDs & card IDs for selected threads
+              const profileIds = new Set<string>();
+              const threadCardIds = new Set<string>();
+              for (const root of selectedRoots) {
+                if (root.author_id) profileIds.add(root.author_id);
+                if (root.resolved_by) profileIds.add(root.resolved_by);
+                if (root.card_id) threadCardIds.add(root.card_id);
+                for (const rep of repliesByParent.get(root.id) || []) {
+                  if (rep.author_id) profileIds.add(rep.author_id);
+                }
+              }
+
+              const commentPersonById = new Map<string, AgentPerson>(roomMemberById);
+              const missingCommentProfileIds = Array.from(profileIds).filter((id) => !commentPersonById.has(id));
+              if (missingCommentProfileIds.length > 0) {
+                const { data: profRows } = await supabase
+                  .from('profiles')
+                  .select('id, email, display_name, nickname')
+                  .in('id', missingCommentProfileIds);
+                if (Array.isArray(profRows)) {
+                  for (const p of profRows) {
+                    if (p.id) {
+                      commentPersonById.set(p.id, {
+                        id: p.id,
+                        email: p.email || null,
+                        display_name: p.display_name || null,
+                        nickname: p.nickname || null,
+                      });
+                    }
+                  }
+                }
+              }
+
+              const cardById = new Map<string, any>();
+              if (targetCard?.id) {
+                cardById.set(targetCard.id, targetCard);
+              }
+              const missingCardIds = Array.from(threadCardIds).filter((id) => !cardById.has(id));
+              if (missingCardIds.length > 0) {
+                const { data: cRows } = await supabase
+                  .from('cards')
+                  .select('id, title, type, room_id')
+                  .in('id', missingCardIds);
+                if (Array.isArray(cRows)) {
+                  for (const cr of cRows) {
+                    cardById.set(cr.id, cr);
+                  }
+                }
+              }
+
+              const formattedThreads = selectedRoots.map((root: any) => {
+                let targetDesc = st(userLang, 'comments.target_room');
+                if (root.card_id) {
+                  const meta = cardById.get(root.card_id);
+                  const cardTitle = (meta?.title || '').trim() || st(userLang, 'action.unnamed_card');
+                  if (meta?.type === 'sticker') {
+                    targetDesc = st(userLang, 'comments.target_sticker', { title: cardTitle });
+                  } else {
+                    const knLabel = cardIdToLabel.get(root.card_id);
+                    targetDesc = knLabel
+                      ? st(userLang, 'comments.target_card_label', { title: cardTitle, label: knLabel })
+                      : st(userLang, 'comments.target_card_no_label', { title: cardTitle });
+                  }
+                }
+
+                const rootAuthor = root.author_id ? commentPersonById.get(root.author_id) : undefined;
+                const authorLabel = rootAuthor ? formatAgentPerson(rootAuthor) : st(userLang, 'comments.unknown_author');
+                const reps = (repliesByParent.get(root.id) || []).map((rep: any) => {
+                  const repAuthor = rep.author_id ? commentPersonById.get(rep.author_id) : undefined;
+                  return {
+                    author: repAuthor ? formatAgentPerson(repAuthor) : st(userLang, 'comments.unknown_author'),
+                    created_at: formatCommentDate(rep.created_at),
+                    body: truncateText(rep.body || '', 500),
+                  };
+                });
+
+                const threadObj: Record<string, any> = {
+                  id: root.id,
+                  target: targetDesc,
+                  card_id: root.card_id || null,
+                  author: authorLabel,
+                  created_at: formatCommentDate(root.created_at),
+                  body: truncateText(root.body || '', 500),
+                  resolved: Boolean(root.resolved_at),
+                  replies: reps,
+                };
+
+                if (root.resolved_at) {
+                  const resolver = root.resolved_by ? commentPersonById.get(root.resolved_by) : undefined;
+                  const resolverLabel = resolver ? formatAgentPerson(resolver) : st(userLang, 'comments.unknown_author');
+                  threadObj.resolved_note = st(userLang, 'comments.resolved_marker', {
+                    who: resolverLabel,
+                    when: formatCommentDate(root.resolved_at),
+                  });
+                }
+
+                return threadObj;
+              });
+
+              const followUpContents = [
+                ...formattedContents,
+                {
+                  role: 'model' as const,
+                  parts: [(call as any).rawPart || { functionCall: { name: funcName, args } }],
+                },
+                {
+                  role: 'user' as const,
+                  parts: [
+                    {
+                      functionResponse: {
+                        name: 'list_comments',
+                        response: {
+                          threads: formattedThreads,
+                          total_matching: rootsList.length,
+                          returned_count: formattedThreads.length,
+                          include_resolved: includeResolved,
+                          ...(formattedThreads.length === 0
+                            ? {
+                                note: st(
+                                  userLang,
+                                  targetCard ? 'comments.none_for_card' : 'comments.none_in_room'
+                                ),
+                              }
+                            : {}),
+                        },
+                      },
+                    },
+                  ],
+                },
+              ];
+
+              const followUpResult = await generateAgentReply(systemInstructionText, followUpContents);
+              logAiUsage({
+                userId,
+                roomId,
+                actionType: 'chat',
+                model: 'gemini-3.5-flash-lite',
+                usageMetadata: followUpResult.usageMetadata,
+              });
+
+              actionReplies.push(
+                followUpResult.text ||
+                  (formattedThreads.length === 0
+                    ? st(userLang, targetCard ? 'comments.none_for_card' : 'comments.none_in_room')
+                    : st(userLang, 'action.failed_text_reply'))
+              );
             }
           }
 
@@ -12781,6 +13623,279 @@ ${bodyFormatted}
     }
   });
 
+  // API Endpoint: POST /api/translate-comments
+  app.post('/api/translate-comments', async (req, res) => {
+    let reqLang: ServerLang = 'en';
+    try {
+      const auth = await requireUser(req, res);
+      if (!auth) return;
+      const { user, supabase } = auth;
+
+      reqLang = await getUserLang(user.id);
+
+      const { room_id, comment_ids, target } = req.body || {};
+      const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+      if (
+        typeof room_id !== 'string' ||
+        !uuidRegex.test(room_id.trim()) ||
+        !Array.isArray(comment_ids) ||
+        (target !== 'en' && target !== 'ru')
+      ) {
+        return res.status(400).json({ error: st(reqLang, 'error.translate_invalid_params') });
+      }
+
+      const cleanRoomId = room_id.trim();
+      const targetLang: ServerLang = target;
+      const cleanCommentIds = Array.from(
+        new Set(
+          comment_ids
+            .filter((id): id is string => typeof id === 'string' && uuidRegex.test(id.trim()))
+            .map((id) => id.trim())
+        )
+      );
+
+      const { data: hasAccess, error: accessErr } = await supabase.rpc('user_has_room_access', {
+        target_room_id: cleanRoomId,
+        uid: user.id,
+      });
+      if (accessErr || !hasAccess) {
+        return res.status(403).json({ error: st(reqLang, 'error.forbidden_room') });
+      }
+
+      if (cleanCommentIds.length === 0) {
+        return res.json({
+          finished: true,
+          remaining: 0,
+          translated: 0,
+          translations: {},
+        });
+      }
+
+      const { data: rows, error: rowsErr } = await supabase
+        .from('room_comments')
+        .select('id, body, body_translations')
+        .eq('room_id', cleanRoomId)
+        .is('deleted_at', null)
+        .in('id', cleanCommentIds);
+
+      if (rowsErr) {
+        console.error('Error reading room_comments for translation:', rowsErr);
+        return res.status(500).json({ error: st(reqLang, 'error.translate_failed') });
+      }
+
+      const rowById = new Map<string, any>();
+      for (const r of rows || []) {
+        if (r && r.id) rowById.set(String(r.id), r);
+      }
+
+      const candidates: Array<{
+        id: string;
+        body: string;
+        hash: string;
+        body_translations: Record<string, any>;
+      }> = [];
+
+      for (const cid of cleanCommentIds) {
+        const row = rowById.get(cid);
+        if (!row || typeof row.body !== 'string') continue;
+        const detected = detectTextLang(row.body);
+        if (detected === null || detected === targetLang) continue;
+        const h = hashText(row.body);
+        const existingMap =
+          row.body_translations && typeof row.body_translations === 'object'
+            ? row.body_translations
+            : {};
+        const existing = existingMap[targetLang];
+        if (
+          existing &&
+          typeof existing === 'object' &&
+          existing.h === h &&
+          typeof existing.t === 'string' &&
+          existing.t.trim().length > 0
+        ) {
+          continue;
+        }
+        candidates.push({
+          id: String(row.id),
+          body: row.body,
+          hash: h,
+          body_translations: existingMap,
+        });
+      }
+
+      if (candidates.length === 0) {
+        return res.json({
+          finished: true,
+          remaining: 0,
+          translated: 0,
+          translations: {},
+        });
+      }
+
+      // Build single batch: up to 30 comments and 4000 chars total
+      const batch: typeof candidates = [];
+      let batchChars = 0;
+      for (const cand of candidates) {
+        const len = cand.body.length;
+        if (batch.length >= 30 || (batch.length > 0 && batchChars + len > 4000)) {
+          break;
+        }
+        batch.push(cand);
+        batchChars += len;
+      }
+
+      const sourceByKey = new Map<string, (typeof candidates)[number]>();
+      const payloadForModel = batch.map((c) => {
+        sourceByKey.set(c.id, c);
+        return { k: c.id, text: c.body };
+      });
+
+      const targetLangName = targetLang === 'ru' ? 'Russian' : 'English';
+      const systemPrompt = `Translate each item in the input JSON array from its source language into ${targetLangName}. Keep markdown, line breaks, names, numbers, links and code unchanged. Return ONLY a valid JSON array of objects [{"k": "...", "text": "..."}] preserving exact "k" keys.`;
+      const model = 'gemini-3.5-flash-lite';
+      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+
+      const geminiData = await geminiPost(
+        endpoint,
+        {
+          systemInstruction: {
+            parts: [{ text: systemPrompt }],
+          },
+          contents: [
+            {
+              role: 'user',
+              parts: [{ text: JSON.stringify(payloadForModel) }],
+            },
+          ],
+          generationConfig: {
+            temperature: 0.2,
+            responseMimeType: 'application/json',
+          },
+        },
+        'translate'
+      );
+
+      logAiUsage({
+        userId: user.id,
+        roomId: cleanRoomId,
+        actionType: 'translate',
+        model,
+        usageMetadata: geminiData?.usageMetadata,
+      });
+
+      const rawOutput = (geminiData?.candidates?.[0]?.content?.parts || [])
+        .map((p: any) => (typeof p.text === 'string' ? p.text : ''))
+        .join('')
+        .trim();
+
+      let parsedItems: unknown = null;
+      if (rawOutput) {
+        const cleanedJson = rawOutput
+          .replace(/^```(?:json)?\s*/i, '')
+          .replace(/```\s*$/i, '')
+          .trim();
+        try {
+          parsedItems = JSON.parse(cleanedJson);
+        } catch {
+          parsedItems = null;
+        }
+      }
+
+      const translatedMap = new Map<string, string>();
+      if (Array.isArray(parsedItems)) {
+        for (const item of parsedItems) {
+          if (
+            item &&
+            typeof item === 'object' &&
+            typeof (item as any).k === 'string' &&
+            typeof (item as any).text === 'string'
+          ) {
+            const k = (item as any).k;
+            const translatedText = (item as any).text.trim();
+            if (sourceByKey.has(k) && translatedText.length > 0) {
+              translatedMap.set(k, translatedText);
+            }
+          }
+        }
+      }
+
+      if (translatedMap.size === 0) {
+        return res.status(502).json({ error: st(reqLang, 'error.failed_to_get_reply') });
+      }
+
+      const translatedIds = Array.from(translatedMap.keys());
+      const { data: freshRows } = await supabase
+        .from('room_comments')
+        .select('id, body_translations')
+        .eq('room_id', cleanRoomId)
+        .in('id', translatedIds);
+
+      const freshMapById = new Map<string, Record<string, any>>();
+      for (const fr of freshRows || []) {
+        if (fr && fr.id && fr.body_translations && typeof fr.body_translations === 'object') {
+          freshMapById.set(String(fr.id), fr.body_translations);
+        }
+      }
+
+      const resultTranslations: Record<string, { h: string; t: string }> = {};
+      let savedCount = 0;
+
+      await Promise.all(
+        translatedIds.map(async (cid) => {
+          const cand = sourceByKey.get(cid);
+          const translatedText = translatedMap.get(cid);
+          if (!cand || !translatedText) return;
+
+          const baseMap = freshMapById.get(cid) || cand.body_translations || {};
+          const entry = { h: cand.hash, t: translatedText };
+          const nextTranslations = {
+            ...baseMap,
+            [targetLang]: entry,
+          };
+
+          const { error: saveErr } = await supabase
+            .from('room_comments')
+            .update({ body_translations: nextTranslations })
+            .eq('id', cid)
+            .eq('room_id', cleanRoomId);
+
+          if (saveErr) {
+            console.warn(`Failed to save body_translations for comment ${cid}:`, saveErr.message);
+            return;
+          }
+
+          resultTranslations[cid] = entry;
+          savedCount += 1;
+        })
+      );
+
+      if (savedCount === 0) {
+        return res.status(500).json({ error: st(reqLang, 'error.translate_failed') });
+      }
+
+      const remaining = Math.max(0, candidates.length - savedCount);
+      return res.json({
+        finished: remaining === 0,
+        remaining,
+        translated: savedCount,
+        translations: resultTranslations,
+      });
+    } catch (err: any) {
+      console.error('API /api/translate-comments error:', err);
+      const isRateLimit =
+        err instanceof GeminiRateLimitError ||
+        err?.status === 429 ||
+        err?.message?.includes('429') ||
+        /RESOURCE_EXHAUSTED/i.test(err?.message || '');
+
+      if (isRateLimit) {
+        return res.status(429).json({ error: st(reqLang, 'error.rate_limit_exceeded') });
+      }
+      return res.status(500).json({ error: st(reqLang, 'error.translate_failed') });
+    }
+  });
+
   async function requireOwnerAdmin(
     req: express.Request,
     res: express.Response
@@ -13186,6 +14301,138 @@ ${bodyFormatted}
       console.error('Admin reset server error:', err);
       const errLang = await getUserLang((req as any).user?.id);
       return res.status(500).json({ error: err.message || st(errLang, 'error.admin_reset_failed') });
+    }
+  });
+
+  const MAX_AVATAR_BYTES = 2 * 1024 * 1024;
+  const extractAvatarStoragePath = (avatarUrl: string | null | undefined, uid: string): string | null => {
+    if (!avatarUrl || typeof avatarUrl !== 'string') return null;
+    const prefixMarker = `/attachments/avatars/${uid}/`;
+    const idx = avatarUrl.indexOf(prefixMarker);
+    if (idx === -1) return null;
+    const rawRel = avatarUrl.slice(idx + '/attachments/'.length).split('?')[0];
+    if (!rawRel.startsWith(`avatars/${uid}/`) || rawRel.includes('..')) return null;
+    return decodeURIComponent(rawRel);
+  };
+
+  app.post('/api/profile/avatar', async (req, res) => {
+    try {
+      const auth = await requireUser(req, res);
+      if (!auth) return;
+
+      const { user, supabase } = auth;
+      const reqLang = await getUserLang(user.id);
+      const { imageBase64 } = req.body || {};
+
+      if (typeof imageBase64 !== 'string' || !imageBase64.trim()) {
+        return res.status(400).json({ error: st(reqLang, 'error.avatar_base64_required') });
+      }
+
+      const trimmedInput = imageBase64.trim();
+      let cleanBase64 = trimmedInput;
+      const dataUrlMatch = trimmedInput.match(/^data:([^;]+);base64,(.*)$/is);
+      if (dataUrlMatch) {
+        const mime = dataUrlMatch[1].toLowerCase().trim();
+        if (mime !== 'image/jpeg' && mime !== 'image/jpg') {
+          return res.status(400).json({ error: st(reqLang, 'error.avatar_invalid_format') });
+        }
+        cleanBase64 = dataUrlMatch[2];
+      } else if (trimmedInput.startsWith('data:')) {
+        return res.status(400).json({ error: st(reqLang, 'error.avatar_invalid_format') });
+      }
+
+      const buffer = Buffer.from(cleanBase64, 'base64');
+      if (buffer.length > MAX_AVATAR_BYTES) {
+        return res.status(413).json({ error: st(reqLang, 'error.avatar_too_large_2mb') });
+      }
+      if (buffer.length < 10 || buffer[0] !== 0xff || buffer[1] !== 0xd8 || buffer[2] !== 0xff) {
+        return res.status(400).json({ error: st(reqLang, 'error.avatar_invalid_format') });
+      }
+
+      const { data: prevProfile } = await supabase
+        .from('profiles')
+        .select('avatar_url')
+        .eq('id', user.id)
+        .maybeSingle();
+
+      const storagePath = `avatars/${user.id}/${Date.now()}.jpg`;
+      const { error: uploadErr } = await supabase.storage
+        .from('attachments')
+        .upload(storagePath, buffer, {
+          contentType: 'image/jpeg',
+          upsert: true,
+        });
+
+      if (uploadErr) {
+        console.error('Avatar storage upload error:', uploadErr);
+        return res.status(500).json({ error: st(reqLang, 'error.avatar_upload_failed') });
+      }
+
+      const { data: urlData } = supabase.storage.from('attachments').getPublicUrl(storagePath);
+      const publicUrl = urlData?.publicUrl;
+      if (!publicUrl) {
+        await supabase.storage.from('attachments').remove([storagePath]).catch(() => {});
+        return res.status(500).json({ error: st(reqLang, 'error.avatar_upload_failed') });
+      }
+
+      const { error: updErr } = await supabase
+        .from('profiles')
+        .update({ avatar_url: publicUrl })
+        .eq('id', user.id);
+
+      if (updErr) {
+        console.error('Avatar profile update error:', updErr);
+        await supabase.storage.from('attachments').remove([storagePath]).catch(() => {});
+        return res.status(500).json({ error: st(reqLang, 'error.avatar_update_failed') });
+      }
+
+      const oldPath = extractAvatarStoragePath(prevProfile?.avatar_url, user.id);
+      if (oldPath && oldPath !== storagePath) {
+        await supabase.storage.from('attachments').remove([oldPath]).catch(() => {});
+      }
+
+      return res.json({ avatar_url: publicUrl });
+    } catch (err: any) {
+      console.error('POST /api/profile/avatar error:', err);
+      const errLang = await getUserLang((req as any).user?.id);
+      return res.status(500).json({ error: st(errLang, 'error.avatar_upload_failed') });
+    }
+  });
+
+  app.delete('/api/profile/avatar', async (req, res) => {
+    try {
+      const auth = await requireUser(req, res);
+      if (!auth) return;
+
+      const { user, supabase } = auth;
+      const reqLang = await getUserLang(user.id);
+
+      const { data: prevProfile } = await supabase
+        .from('profiles')
+        .select('avatar_url')
+        .eq('id', user.id)
+        .maybeSingle();
+
+      const { error: updErr } = await supabase
+        .from('profiles')
+        .update({ avatar_url: null })
+        .eq('id', user.id);
+
+      if (updErr) {
+        console.error('Avatar profile delete update error:', updErr);
+        return res.status(500).json({ error: st(reqLang, 'error.avatar_delete_failed') });
+      }
+
+      const oldPath = extractAvatarStoragePath(prevProfile?.avatar_url, user.id);
+      if (oldPath) {
+        await supabase.storage.from('attachments').remove([oldPath]).catch(() => {});
+      }
+
+      return res.json({ ok: true, avatar_url: null });
+    } catch (err: any) {
+      console.error('DELETE /api/profile/avatar error:', err);
+      const errLang = await getUserLang((req as any).user?.id);
+      return res.status(500).json({ error: st(errLang, 'error.avatar_delete_failed') });
     }
   });
 

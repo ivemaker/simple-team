@@ -450,5 +450,29 @@ export const ru: TranslationDict = {
   'table.file_desc': 'Таблица «{{title}}».',
   'table.summary_fallback': 'Google Таблица «{{title}}»{{dims}}.',
   'table.summary_dims': ' ({{rows}} строк × {{cols}} столбцов)',
+
+  // Comments
+  'comments.section_title': 'Обсуждения комнаты',
+  'comments.target_room': 'вся комната',
+  'comments.target_card_label': 'карточка «{{title}}» ({{label}})',
+  'comments.target_card_no_label': 'карточка «{{title}}»',
+  'comments.target_sticker': 'стикер «{{title}}»',
+  'comments.summary_line': 'Открытых веток всего: {{open}}, решённых: {{resolved}}',
+  'comments.card_open_count': 'Комментарии: открытых веток {{count}}',
+  'comments.resolved_marker': 'решено {{who}}, {{when}}',
+  'comments.unknown_author': 'участник',
+  'comments.none_in_room': 'В этой комнате нет подходящих комментариев.',
+  'comments.none_for_card': 'У указанной карточки нет подходящих комментариев.',
+  'comments.card_not_found': 'Карточка «{{ref}}» не найдена в этой комнате.',
+  'comments.fetch_failed': 'Не удалось загрузить комментарии комнаты.',
+
+  // Profile & Avatar
+  'error.avatar_base64_required': 'Передайте изображение в формате JPEG.',
+  'error.avatar_invalid_format': 'Допускается только изображение в формате JPEG.',
+  'error.avatar_too_large_2mb': 'Размер аватара не должен превышать 2 МБ.',
+  'error.avatar_upload_failed': 'Не удалось сохранить файл аватара.',
+  'error.avatar_update_failed': 'Не удалось обновить аватар в профиле.',
+  'error.avatar_delete_failed': 'Не удалось удалить аватар.',
+  'card.assignee_ambiguous': 'В комнате несколько участников с именем «{{input}}» ({{list}}). Уточните, указав @ник.',
 };
 

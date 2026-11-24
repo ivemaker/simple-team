@@ -450,5 +450,29 @@ export const en: TranslationDict = {
   'table.file_desc': 'Table "{{title}}".',
   'table.summary_fallback': 'Google Sheet "{{title}}"{{dims}}.',
   'table.summary_dims': ' ({{rows}} rows × {{cols}} cols)',
+
+  // Comments
+  'comments.section_title': 'Room discussions',
+  'comments.target_room': 'whole room',
+  'comments.target_card_label': 'card "{{title}}" ({{label}})',
+  'comments.target_card_no_label': 'card "{{title}}"',
+  'comments.target_sticker': 'sticker "{{title}}"',
+  'comments.summary_line': 'Total open threads: {{open}}, resolved: {{resolved}}',
+  'comments.card_open_count': 'Comments: {{count}} open threads',
+  'comments.resolved_marker': 'resolved by {{who}}, {{when}}',
+  'comments.unknown_author': 'member',
+  'comments.none_in_room': 'No matching comments in this room.',
+  'comments.none_for_card': 'No matching comments for the specified card.',
+  'comments.card_not_found': 'Card "{{ref}}" not found in this room.',
+  'comments.fetch_failed': 'Failed to load room comments.',
+
+  // Profile & Avatar
+  'error.avatar_base64_required': 'Please provide a JPEG image.',
+  'error.avatar_invalid_format': 'Only JPEG images are allowed.',
+  'error.avatar_too_large_2mb': 'Avatar size cannot exceed 2 MB.',
+  'error.avatar_upload_failed': 'Failed to save avatar file.',
+  'error.avatar_update_failed': 'Failed to update profile avatar.',
+  'error.avatar_delete_failed': 'Failed to remove avatar.',
+  'card.assignee_ambiguous': 'Multiple room members match "{{input}}" ({{list}}). Please specify their @nickname.',
 };
 

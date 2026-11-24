@@ -15,7 +15,7 @@ import { resolveRoomBreadcrumbs } from '../utils/roomHierarchy';
 import { fetchRoomsMembers } from '../lib/roomMembersService';
 import { TaskStatusPill } from './TaskStatusPill';
 import { RoomPathDisplay } from './RoomPathDisplay';
-import { UserAvatar } from '../utils/userColor';
+import { UserAvatar, getPersonLabel, getPersonTooltip } from '../utils/userColor';
 import {
   ArrowLeft,
   CheckSquare,
@@ -377,6 +377,7 @@ interface TasksViewProps {
   onUpdateTaskStatus: (cardId: string, nextStatus: TaskStatus) => void;
   onUpdateTaskDates?: (req: TaskDateUpdateRequest) => Promise<{ ok: boolean; errorMessage?: string }>;
   onShowToast?: (msg: string) => void;
+  initialTabOverride?: { tab?: TasksTab; view?: TasksViewMode; nonce?: number } | null;
 }
 
 export const TasksView: React.FC<TasksViewProps> = ({
@@ -395,14 +396,19 @@ export const TasksView: React.FC<TasksViewProps> = ({
   onUpdateTaskStatus,
   onUpdateTaskDates,
   onShowToast,
+  initialTabOverride = null,
 }) => {
   const { t, i18n } = useTranslation();
   const uiLang = getUiTextLang(i18n.language);
   const showOriginalIds = useShowOriginalCardIds(userId);
 
   const initialPrefs = useMemo(() => loadTasksViewPrefs(userId), [userId]);
-  const [activeTab, setActiveTab] = useState<TasksTab>(initialPrefs.tab);
-  const [viewMode, setViewMode] = useState<TasksViewMode>(initialPrefs.view);
+  const [activeTab, setActiveTab] = useState<TasksTab>(
+    initialTabOverride?.tab ?? initialPrefs.tab
+  );
+  const [viewMode, setViewMode] = useState<TasksViewMode>(
+    initialTabOverride?.view ?? initialPrefs.view
+  );
   const [noDatesExpanded, setNoDatesExpanded] = useState<boolean>(initialPrefs.noDatesExpanded);
 
   const [myTasks, setMyTasks] = useState<TaskItem[]>([]);
@@ -428,13 +434,13 @@ export const TasksView: React.FC<TasksViewProps> = ({
   const lastReloadAtRef = useRef<number>(0);
   const ganttMainRef = useRef<HTMLElement | null>(null);
 
-  // Keep prefs synced when userId changes
+  // Keep prefs synced when userId changes (respecting initialTabOverride if active)
   useEffect(() => {
     const nextPrefs = loadTasksViewPrefs(userId);
-    setActiveTab(nextPrefs.tab);
-    setViewMode(nextPrefs.view);
+    setActiveTab(initialTabOverride?.tab ?? nextPrefs.tab);
+    setViewMode(initialTabOverride?.view ?? nextPrefs.view);
     setNoDatesExpanded(nextPrefs.noDatesExpanded);
-  }, [userId]);
+  }, [userId, initialTabOverride?.tab, initialTabOverride?.view, initialTabOverride?.nonce]);
 
   const handleSelectTab = (nextTab: TasksTab) => {
     setActiveTab(nextTab);
@@ -1363,16 +1369,13 @@ export const TasksView: React.FC<TasksViewProps> = ({
     }
 
     const member = memberLookup.findMember(task.room_id, task.assignee_id);
-    const email = member?.email || null;
-    const displayName = email
-      ? email.split('@')[0]
-      : isOfflineDemo && task.assignee_id === 'demo-user'
-      ? 'demo'
-      : t('common.member');
+    const fallback = isOfflineDemo && task.assignee_id === 'demo-user' ? 'demo' : t('common.member');
+    const displayName = getPersonLabel(member, fallback);
+    const tooltip = getPersonTooltip(member, fallback);
 
     return (
-      <div className="flex items-center gap-1.5 min-w-0" title={email || displayName}>
-        <UserAvatar userId={task.assignee_id} email={email || displayName} size={18} />
+      <div className="flex items-center gap-1.5 min-w-0" title={tooltip}>
+        <UserAvatar person={member} userId={task.assignee_id} size={18} />
         <span className="text-xs text-neutral-700 truncate">{displayName}</span>
       </div>
     );

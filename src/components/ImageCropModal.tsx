@@ -22,6 +22,11 @@ interface ImageCropModalProps {
   imageName?: string;
   fixedAspectRatio?: number;
   fixedRatioLabel?: string;
+  circleMask?: boolean;
+  outputSize?: number;
+  outputFormat?: 'image/jpeg' | 'image/png';
+  outputQuality?: number;
+  titleText?: string;
   onClose: () => void;
   onApply: (croppedFile: File | Blob) => void;
 }
@@ -33,6 +38,11 @@ export const ImageCropModal: React.FC<ImageCropModalProps> = ({
   imageName,
   fixedAspectRatio,
   fixedRatioLabel,
+  circleMask = false,
+  outputSize,
+  outputFormat,
+  outputQuality,
+  titleText,
   onClose,
   onApply,
 }) => {
@@ -223,8 +233,8 @@ export const ImageCropModal: React.FC<ImageCropModalProps> = ({
 
     // High quality canvas target dimensions
     const targetRatio = fixedAspectRatio || (aspectRatio === '16:9' ? 16 / 9 : aspectRatio === '1:1' ? 1 : 9 / 16);
-    let targetW = Math.round(cropWInImg);
-    let targetH = Math.round(targetW / targetRatio);
+    let targetW = outputSize ? Math.round(outputSize) : Math.round(cropWInImg);
+    let targetH = outputSize ? Math.round(outputSize / targetRatio) : Math.round(targetW / targetRatio);
 
     // Limit maximum canvas dimension to 2560px for performance and memory
     const maxDim = 2560;
@@ -239,6 +249,20 @@ export const ImageCropModal: React.FC<ImageCropModalProps> = ({
     canvas.height = targetH;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
+
+    const currentName = file?.name || imageName || 'image.png';
+    const isPng = outputFormat
+      ? outputFormat === 'image/png'
+      : file
+      ? file.type === 'image/png'
+      : currentName.toLowerCase().endsWith('.png');
+    const outputType = outputFormat || (isPng ? 'image/png' : 'image/jpeg');
+    const quality = outputType === 'image/png' ? undefined : (outputQuality ?? 0.92);
+
+    if (outputType === 'image/jpeg') {
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, targetW, targetH);
+    }
 
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
@@ -255,16 +279,11 @@ export const ImageCropModal: React.FC<ImageCropModalProps> = ({
       targetH
     );
 
-    const currentName = file?.name || imageName || 'image.png';
-    const isPng = file ? file.type === 'image/png' : currentName.toLowerCase().endsWith('.png');
-    const outputType = isPng ? 'image/png' : 'image/jpeg';
-    const quality = isPng ? undefined : 0.92;
-
     canvas.toBlob(
       (blob) => {
         if (!blob) return;
         const baseCleanName = currentName.replace(/\.[^/.]+$/, '').replace(/^cropped_/, '');
-        const newFileName = `cropped_${baseCleanName}.${isPng ? 'png' : 'jpg'}`;
+        const newFileName = `cropped_${baseCleanName}.${outputType === 'image/png' ? 'png' : 'jpg'}`;
         const croppedFile = new File([blob], newFileName, {
           type: outputType,
           lastModified: Date.now(),
@@ -309,7 +328,7 @@ export const ImageCropModal: React.FC<ImageCropModalProps> = ({
     <div
       id="image-crop-modal-overlay"
       data-no-canvas-zoom="true"
-      className="fixed inset-0 z-70 bg-black/60 backdrop-blur-md flex items-center justify-center p-3 sm:p-6 select-none animate-in fade-in duration-150"
+      className="fixed inset-0 z-80 bg-black/60 backdrop-blur-md flex items-center justify-center p-3 sm:p-6 select-none animate-in fade-in duration-150"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -326,7 +345,7 @@ export const ImageCropModal: React.FC<ImageCropModalProps> = ({
             </div>
             <div>
               <h3 className="text-sm font-semibold text-neutral-100 leading-none">
-                {t('imageCropModal.title', 'Image Cropping')}
+                {titleText || t('imageCropModal.title', 'Image Cropping')}
               </h3>
               <p className="text-[11px] text-neutral-400 mt-1 truncate max-w-[260px]">
                 {currentDisplayName}
@@ -356,17 +375,18 @@ export const ImageCropModal: React.FC<ImageCropModalProps> = ({
         </div>
 
         {/* Aspect Ratio Selector */}
-        <div className="px-5 py-2.5 bg-neutral-950/60 border-b border-neutral-800/80 flex items-center justify-between gap-2 overflow-x-auto">
-          <div className="flex items-center gap-1.5 text-xs text-neutral-400">
-            <span>{t('imageCropModal.aspectRatioLabel', 'Aspect ratio:')}</span>
-          </div>
-
-          {fixedAspectRatio ? (
-            <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-neutral-100 text-neutral-950 shadow-sm select-none">
-              <Crop className="w-3.5 h-3.5" />
-              <span>{fixedRatioLabel || t('imageCropModal.fixedRatio', 'Fixed')}</span>
+        {!circleMask && (
+          <div className="px-5 py-2.5 bg-neutral-950/60 border-b border-neutral-800/80 flex items-center justify-between gap-2 overflow-x-auto">
+            <div className="flex items-center gap-1.5 text-xs text-neutral-400">
+              <span>{t('imageCropModal.aspectRatioLabel', 'Aspect ratio:')}</span>
             </div>
-          ) : (
+
+            {fixedAspectRatio ? (
+              <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-neutral-100 text-neutral-950 shadow-sm select-none">
+                <Crop className="w-3.5 h-3.5" />
+                <span>{fixedRatioLabel || t('imageCropModal.fixedRatio', 'Fixed')}</span>
+              </div>
+            ) : (
             <div className="flex items-center gap-1 bg-neutral-800/90 p-1 rounded-xl">
               <button
                 type="button"
@@ -409,9 +429,10 @@ export const ImageCropModal: React.FC<ImageCropModalProps> = ({
                 <Smartphone className="w-3.5 h-3.5" />
                 <span>{t('imageCropModal.phone', '9:16 Phone')}</span>
               </button>
-            </div>
-          )}
-        </div>
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Viewer Area (Stage) */}
         <div className="relative bg-neutral-950 flex-1 min-h-[380px] max-h-[500px] flex items-center justify-center p-6 overflow-hidden select-none">
@@ -430,7 +451,11 @@ export const ImageCropModal: React.FC<ImageCropModalProps> = ({
               width: `${viewerDim.width}px`,
               height: `${viewerDim.height}px`,
             }}
-            className={`relative overflow-hidden rounded-xl border-2 border-amber-400/90 shadow-[0_0_0_9999px_rgba(0,0,0,0.7)] transition-[width,height] duration-200 ${
+            className={`relative overflow-hidden ${
+              circleMask
+                ? 'rounded-xl border border-neutral-700/80 shadow-[0_0_0_9999px_rgba(0,0,0,0.72)]'
+                : 'rounded-xl border-2 border-amber-400/90 shadow-[0_0_0_9999px_rgba(0,0,0,0.7)]'
+            } transition-[width,height] duration-200 ${
               isDragging ? 'cursor-grabbing' : 'cursor-grab'
             }`}
           >
@@ -444,20 +469,24 @@ export const ImageCropModal: React.FC<ImageCropModalProps> = ({
               />
             )}
 
-            {/* Subtle rule of thirds overlay lines */}
-            <div className="absolute inset-0 pointer-events-none opacity-25">
-              <div className="w-full h-full grid grid-cols-3 grid-rows-3 border border-white/20">
-                <div className="border-r border-b border-white/30" />
-                <div className="border-r border-b border-white/30" />
-                <div className="border-b border-white/30" />
-                <div className="border-r border-b border-white/30" />
-                <div className="border-r border-b border-white/30" />
-                <div className="border-b border-white/30" />
-                <div className="border-r border-white/30" />
-                <div className="border-r border-white/30" />
-                <div />
+            {circleMask ? (
+              <div className="absolute inset-0 pointer-events-none rounded-full border-2 border-amber-400/95 shadow-[0_0_0_9999px_rgba(0,0,0,0.55)]" />
+            ) : (
+              /* Subtle rule of thirds overlay lines */
+              <div className="absolute inset-0 pointer-events-none opacity-25">
+                <div className="w-full h-full grid grid-cols-3 grid-rows-3 border border-white/20">
+                  <div className="border-r border-b border-white/30" />
+                  <div className="border-r border-b border-white/30" />
+                  <div className="border-b border-white/30" />
+                  <div className="border-r border-b border-white/30" />
+                  <div className="border-r border-b border-white/30" />
+                  <div className="border-b border-white/30" />
+                  <div className="border-r border-white/30" />
+                  <div className="border-r border-white/30" />
+                  <div />
+                </div>
               </div>
-            </div>
+            )}
           </div>
         </div>
 

@@ -25,6 +25,9 @@ export interface RoomMemberInfo {
   room_id: string;
   user_id: string;
   email: string | null;
+  display_name?: string | null;
+  nickname?: string | null;
+  avatar_url?: string | null;
   is_owner: boolean;
   role?: 'owner' | 'editor' | 'viewer' | null;
 }
@@ -44,8 +47,11 @@ export type TaskStatus = 'todo' | 'doing' | 'done';
 export interface Profile {
   id: string;
   email: string | null;
+  display_name?: string | null;
+  nickname?: string | null;
   name?: string | null;
   avatar_url?: string | null;
+  role?: string | null;
   created_at?: string;
 }
 
@@ -228,5 +234,80 @@ export interface MemoryChunk {
   covers_until?: string | null;
   is_top: boolean;
   created_at?: string;
+}
+
+export interface RoomComment {
+  id: string;
+  room_id: string;
+  card_id: string | null;
+  parent_id: string | null;
+  author_id: string | null;
+  author_email: string | null;
+  author_name?: string | null;
+  author_nickname?: string | null;
+  author_avatar_url?: string | null;
+  body: string;
+  created_at: string;
+  edited_at: string | null;
+  resolved_at: string | null;
+  resolved_by: string | null;
+  deleted: boolean;
+  body_translations?: HashedTranslationsMap | null;
+}
+
+export type NotificationKind =
+  | 'mention'
+  | 'reply'
+  | 'card_comment'
+  | 'assigned'
+  | 'access_granted'
+  | 'ping';
+
+export interface NotificationPayload {
+  snippet?: string | null;
+  title?: string | null;
+  parent_card_id?: string | null;
+  list_id?: string | null;
+  role?: string | null;
+  [key: string]: any;
+}
+
+export interface AppNotification {
+  id: string;
+  kind: NotificationKind;
+  actor_id: string | null;
+  actor_email: string | null;
+  actor_name: string | null;
+  actor_nickname: string | null;
+  actor_avatar_url: string | null;
+  room_id: string | null;
+  room_title: string | null;
+  room_door_card_id: string | null;
+  room_title_translations: HashedTranslationsMap | null;
+  card_id: string | null;
+  card_title: string | null;
+  card_title_translations: HashedTranslationsMap | null;
+  comment_id: string | null;
+  payload: NotificationPayload;
+  created_at: string;
+  read_at: string | null;
+}
+
+export interface FavoriteItem {
+  id: string;
+  room_id: string;
+  card_id: string | null;
+  sort_order: number;
+  created_at: string;
+  has_access: boolean;
+  card_deleted: boolean;
+  card_title: string | null;
+  card_type: CardType | null;
+  card_title_translations: HashedTranslationsMap | null;
+  room_title: string | null;
+  room_door_card_id: string | null;
+  room_title_translations: HashedTranslationsMap | null;
+  path_titles: string[];
+  path_card_ids: string[];
 }
 

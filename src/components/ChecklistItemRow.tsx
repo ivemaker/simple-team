@@ -17,7 +17,7 @@ import {
 } from 'lucide-react';
 import { Card, ChecklistItem, ChecklistGroup } from '../types';
 import { TaskStatusPill } from './TaskStatusPill';
-import { UserAvatar } from '../utils/userColor';
+import { UserAvatar, PersonLike, getPersonLabel, getPersonTooltip } from '../utils/userColor';
 import { CardPopover } from './CardPopover';
 import { DateTimePickerPopover } from './DateTimePickerPopover';
 import { formatCardDateRange, isTaskOverdue } from '../lib/dateUtils';
@@ -50,8 +50,8 @@ export interface ChecklistItemRowProps {
   isOpenDatePicker: boolean;
   checklist: ChecklistGroup[];
   existingCards?: Card[];
-  assigneeOptions: Array<{ id: string; email?: string; name?: string }>;
-  assigneeDisplay?: { email?: string; name?: string };
+  assigneeOptions: Array<PersonLike & { id: string }>;
+  assigneeDisplay?: PersonLike & { name?: string | null; tooltip?: string | null };
   registerInputRef: (groupId: string, itemId: string, el: HTMLInputElement | HTMLTextAreaElement | null) => void;
   registerMenuBtnRef: (groupId: string, itemId: string, el: HTMLButtonElement | null) => void;
   registerAssigneeBtnRef: (groupId: string, itemId: string, el: HTMLButtonElement | null) => void;
@@ -169,8 +169,8 @@ const ChecklistItemRowComponent: React.FC<ChecklistItemRowProps> = ({
   const itemDateRangeLabel = itemDateInfo?.display || null;
 
   const itemAssigned = assigneeOptions.find((p) => p.id === item.assignee_id);
-  const itemEmail = itemAssigned?.email || null;
-  const itemName = itemEmail ? itemEmail.split('@')[0] : null;
+  const itemLabel = itemAssigned ? getPersonLabel(itemAssigned, t('common.member')) : null;
+  const itemTooltip = itemAssigned ? getPersonTooltip(itemAssigned, t('common.member')) : null;
 
   return (
     <div
@@ -540,10 +540,15 @@ const ChecklistItemRowComponent: React.FC<ChecklistItemRowProps> = ({
             item.assignee_id ? (
               <div
                 className="flex items-center gap-1 px-1.5 py-0.5 rounded-full border border-neutral-200/80 bg-neutral-50 text-neutral-700 text-[10px] shrink-0 select-none max-w-[120px]"
-                title={t('checklist.assigneeTooltip', { defaultValue: 'Assignee: {{name}}', name: assigneeDisplay?.email || assigneeDisplay?.name || t('common.member') })}
+                title={t('checklist.assigneeTooltip', {
+                  defaultValue: 'Assignee: {{name}}',
+                  name: getPersonTooltip(assigneeDisplay || itemAssigned, t('common.member')),
+                })}
               >
-                <UserAvatar userId={item.assignee_id} email={assigneeDisplay?.email || assigneeDisplay?.name} size={14} />
-                <span className="truncate">{assigneeDisplay?.name || assigneeDisplay?.email?.split('@')[0] || t('common.member')}</span>
+                <UserAvatar person={assigneeDisplay || itemAssigned} userId={item.assignee_id} size={14} />
+                <span className="truncate">
+                  {assigneeDisplay?.name || getPersonLabel(assigneeDisplay || itemAssigned, t('common.member'))}
+                </span>
               </div>
             ) : null
           ) : (
@@ -569,16 +574,20 @@ const ChecklistItemRowComponent: React.FC<ChecklistItemRowProps> = ({
                     ? 'border-neutral-200 bg-white text-neutral-800 shadow-2xs'
                     : 'border-neutral-200/90 bg-neutral-50 hover:bg-neutral-100 text-neutral-500'
                 }`}
-                title={itemEmail ? t('checklist.assigneeTooltip', { defaultValue: 'Assignee: {{name}}', name: itemEmail }) : t('checklist.setAssignee', { defaultValue: 'Assign person' })}
+                title={
+                  itemTooltip
+                    ? t('checklist.assigneeTooltip', { defaultValue: 'Assignee: {{name}}', name: itemTooltip })
+                    : t('checklist.setAssignee', { defaultValue: 'Assign person' })
+                }
               >
                 {item.assignee_id ? (
-                  <UserAvatar userId={item.assignee_id} email={itemEmail} size={cardWidth < 380 ? 14 : 13} />
+                  <UserAvatar person={itemAssigned} userId={item.assignee_id} size={cardWidth < 380 ? 14 : 13} />
                 ) : (
                   <User className={`${cardWidth < 380 ? 'w-3 h-3 m-0.5' : 'w-2.5 h-2.5'} text-neutral-400 shrink-0`} />
                 )}
                 {cardWidth >= 380 && (
                   <span className="text-[10px] font-medium truncate">
-                    {itemName || t('checklist.noAssigneeShort', { defaultValue: 'No assignee' })}
+                    {itemLabel || t('checklist.noAssigneeShort', { defaultValue: 'No assignee' })}
                   </span>
                 )}
               </button>
@@ -613,7 +622,8 @@ const ChecklistItemRowComponent: React.FC<ChecklistItemRowProps> = ({
                     </button>
                     {assigneeOptions.map((p) => {
                       const isSelected = item.assignee_id === p.id;
-                      const email = p.email || p.id;
+                      const label = getPersonLabel(p, t('common.member'));
+                      const tip = getPersonTooltip(p, t('common.member'));
                       return (
                         <button
                           key={p.id}
@@ -622,13 +632,14 @@ const ChecklistItemRowComponent: React.FC<ChecklistItemRowProps> = ({
                             onItemAssigneeChange(groupId, item.id, p.id);
                             onOpenItemAssignee(null);
                           }}
+                          title={tip}
                           className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-left transition-colors cursor-pointer ${
                             isSelected ? 'bg-neutral-100 font-semibold text-neutral-900' : 'text-neutral-700 hover:bg-neutral-50'
                           }`}
                         >
                           <div className="flex items-center gap-2 min-w-0">
-                            <UserAvatar userId={p.id} email={email} size={16} />
-                            <span className="truncate">{p.name || email.split('@')[0]}</span>
+                            <UserAvatar person={p} userId={p.id} size={16} />
+                            <span className="truncate">{label}</span>
                           </div>
                           {isSelected && <Check className="w-3.5 h-3.5 text-neutral-800 shrink-0" />}
                         </button>

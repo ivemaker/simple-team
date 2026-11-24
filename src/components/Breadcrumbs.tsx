@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { BreadcrumbItem, Card, HashedTranslationsMap } from '../types';
-import { ChevronRight, ArrowLeft, Link2 } from 'lucide-react';
+import { ChevronRight, ArrowLeft, Link2, Star } from 'lucide-react';
 import { displayRootTitle } from '../utils/displayRootTitle';
 import { getSupabase } from '../lib/supabase';
 import { getValidCardTitleTranslation } from '../utils/cardTranslationPieces';
@@ -45,6 +45,8 @@ interface BreadcrumbsProps {
   userId?: string | null;
   isOfflineDemo?: boolean;
   offlineCards?: Card[];
+  isCurrentRoomFavorite?: boolean;
+  onToggleCurrentRoomFavorite?: (roomId: string) => void;
 }
 
 export const Breadcrumbs: React.FC<BreadcrumbsProps> = ({
@@ -56,6 +58,8 @@ export const Breadcrumbs: React.FC<BreadcrumbsProps> = ({
   userId,
   isOfflineDemo = false,
   offlineCards,
+  isCurrentRoomFavorite = false,
+  onToggleCurrentRoomFavorite,
 }) => {
   const { t, i18n } = useTranslation();
   const uiLang: TextLang = i18n.language?.toLowerCase().startsWith('ru') ? 'ru' : 'en';
@@ -273,15 +277,39 @@ export const Breadcrumbs: React.FC<BreadcrumbsProps> = ({
   const renderCurrentLevel = (item: BreadcrumbItem, displayName: string, keyPrefix: string) => (
     <span
       key={`${keyPrefix}-${item.roomId}`}
-      className="font-semibold text-neutral-900 truncate max-w-[220px] inline-flex items-center gap-1"
-      title={displayName}
+      className="inline-flex items-center gap-1 min-w-0"
     >
-      {item.isShared && (
-        <span title={t('canvas.sharedRoom', 'Shared room')} className="inline-flex items-center shrink-0">
-          <Link2 className="w-3 h-3 text-neutral-400" />
-        </span>
+      <span
+        className="font-semibold text-neutral-900 truncate max-w-[220px] inline-flex items-center gap-1"
+        title={displayName}
+      >
+        {item.isShared && (
+          <span title={t('canvas.sharedRoom', 'Shared room')} className="inline-flex items-center shrink-0">
+            <Link2 className="w-3 h-3 text-neutral-400" />
+          </span>
+        )}
+        <span className="truncate">{displayName}</span>
+      </span>
+      {onToggleCurrentRoomFavorite && (
+        <button
+          type="button"
+          id={`btn-favorite-current-room-${keyPrefix}`}
+          onClick={() => onToggleCurrentRoomFavorite(item.roomId)}
+          title={isCurrentRoomFavorite ? t('favorites.remove') : t('favorites.add')}
+          aria-label={isCurrentRoomFavorite ? t('favorites.remove') : t('favorites.add')}
+          className={`p-0.5 rounded transition-colors cursor-pointer shrink-0 ${
+            isCurrentRoomFavorite
+              ? 'text-amber-500 hover:text-amber-600 hover:bg-amber-50'
+              : 'text-neutral-400 hover:text-amber-500 hover:bg-neutral-100'
+          }`}
+        >
+          <Star
+            className={`w-3.5 h-3.5 ${
+              isCurrentRoomFavorite ? 'fill-amber-400 text-amber-500' : ''
+            }`}
+          />
+        </button>
       )}
-      <span className="truncate">{displayName}</span>
     </span>
   );
 

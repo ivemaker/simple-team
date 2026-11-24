@@ -2,7 +2,7 @@ import React, { useState, useEffect, useLayoutEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { getLocale } from '../i18n';
 import { translateDbError } from '../i18n/dbErrors';
-import { AgentMessage } from '../types';
+import { AgentMessage, RoomMemberInfo } from '../types';
 import { getSupabase } from '../lib/supabase';
 import {
   X,
@@ -23,7 +23,7 @@ import { VoiceAudioPlayer } from './VoiceAudioPlayer';
 import { AgentMemoryTree } from './AgentMemoryTree';
 import { TranslatableText } from './TranslatableText';
 import { uploadChatAttachment, ChatAttachmentResult } from '../lib/storageService';
-import { userColor, UserAvatar } from '../utils/userColor';
+import { userColor, UserAvatar, getPersonLabel, getPersonTooltip } from '../utils/userColor';
 import fixWebmDuration from 'fix-webm-duration';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -137,6 +137,7 @@ interface AgentChatPanelProps {
   ) => void;
   checkIsUserBusy?: () => boolean;
   onFlyToCards?: (cardIds: string[]) => void;
+  roomMembers?: RoomMemberInfo[];
 }
 
 export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
@@ -155,10 +156,11 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
   onApplyClientActions,
   checkIsUserBusy,
   onFlyToCards,
+  roomMembers,
 }) => {
   const { t } = useTranslation();
   const [messages, setMessages] = useState<AgentMessage[]>([]);
-  const [membersMap, setMembersMap] = useState<Map<string, string>>(new Map());
+  const [membersMap, setMembersMap] = useState<Map<string, RoomMemberInfo>>(new Map());
   const [activeTab, setActiveTab] = useState<'chat' | 'memory'>('chat');
   const [input, setInput] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -280,11 +282,19 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
         if (error) {
           console.error('Error loading room members in chat panel:', error);
         } else if (data && isMounted) {
-          const map = new Map<string, string>();
+          const map = new Map<string, RoomMemberInfo>();
           for (const m of (Array.isArray(data) ? data : [])) {
             const uid = m.id || m.user_id;
-            if (uid && m.email) {
-              map.set(uid, m.email);
+            if (uid) {
+              map.set(uid, {
+                room_id: m.room_id || currentRoomId,
+                user_id: uid,
+                email: m.email || null,
+                display_name: m.display_name ?? null,
+                nickname: m.nickname ?? null,
+                avatar_url: m.avatar_url ?? null,
+                is_owner: Boolean(m.is_owner),
+              });
             }
           }
           setMembersMap(map);
@@ -845,8 +855,13 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
                       (isOwn && prevMsg.user_id === userId))
                 );
 
-                const rawEmail = (msg.user_id ? membersMap.get(msg.user_id) : null) || t('agent.member');
-                const senderName = isOwn ? t('agent.you') : rawEmail.includes('@') ? rawEmail.split('@')[0] : rawEmail;
+                const memberInfo = msg.user_id
+                  ? roomMembers?.find((m) => m.user_id === msg.user_id) || membersMap.get(msg.user_id)
+                  : undefined;
+                const senderName = isOwn
+                  ? t('agent.you')
+                  : getPersonLabel(memberInfo, t('agent.member'));
+                const senderTooltip = getPersonTooltip(memberInfo, t('agent.member'));
                 const authorColor = userColor(msg.user_id);
 
                 return (
@@ -860,8 +875,8 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
                           {t('agent.you')}
                         </span>
                       ) : (
-                        <div className="flex items-center gap-1.5 px-1 mb-1 select-none">
-                          <UserAvatar userId={msg.user_id} email={rawEmail} size={15} />
+                        <div className="flex items-center gap-1.5 px-1 mb-1 select-none" title={senderTooltip}>
+                          <UserAvatar person={memberInfo} userId={msg.user_id} size={15} />
                           <span className="text-[11px] font-semibold" style={{ color: authorColor }}>
                             {senderName}
                           </span>

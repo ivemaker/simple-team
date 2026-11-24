@@ -35,6 +35,10 @@ export const DB_ERROR_MAP: Record<string, string> = {
   'В стикер карточки кладутся перетаскиванием на него': 'errors.stickerDragDropOnly',
   'Выше уровня нет': 'errors.noLevelAbove',
   'Нет прав на уровень выше': 'errors.noEditAccessLevelAbove',
+  'Этот ник уже занят': 'errors.nicknameTaken',
+  'Ник: 3–30 символов, латиница, цифры и _': 'errors.nicknameInvalid',
+  'Ник: 3-30 символов, латиница, цифры и _': 'errors.nicknameInvalid',
+  'Имя слишком длинное': 'errors.displayNameTooLong',
 };
 
 /**
@@ -70,6 +74,10 @@ export function translateDbError(error: any): string {
     raw.includes('42501')
   ) {
     return i18n.t('errors.noEditPermission');
+  }
+
+  if (raw.toLowerCase().includes('nickname') && (raw.includes('23505') || raw.toLowerCase().includes('unique'))) {
+    return i18n.t('errors.nicknameTaken');
   }
 
   // Log unmapped errors to console as required

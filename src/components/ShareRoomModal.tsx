@@ -4,12 +4,15 @@ import { X, UserPlus, Users, AlertCircle, Check, Loader2, Trash2, Shield, Eye, E
 import { getSupabase } from '../lib/supabase';
 import { translateDbError } from '../i18n/dbErrors';
 import { RoomMemberInfo } from '../types';
-import { UserAvatar } from '../utils/userColor';
+import { UserAvatar, getPersonLabel, getPersonTooltip } from '../utils/userColor';
 
 interface RoomAccessItem {
   access_id: string;
   user_id: string;
   email: string | null;
+  display_name?: string | null;
+  nickname?: string | null;
+  avatar_url?: string | null;
   role: 'owner' | 'editor' | 'viewer' | string;
   granted_by?: string | null;
   granted_by_email?: string | null;
@@ -85,6 +88,9 @@ export const ShareRoomModal: React.FC<ShareRoomModalProps> = ({
             access_id: row.access_id || row.id,
             user_id: row.user_id,
             email: row.email || null,
+            display_name: row.display_name ?? null,
+            nickname: row.nickname ?? null,
+            avatar_url: row.avatar_url ?? null,
             role: row.role || 'editor',
             granted_by: row.granted_by || null,
             granted_by_email: row.granted_by_email || null,
@@ -609,15 +615,24 @@ export const ShareRoomModal: React.FC<ShareRoomModalProps> = ({
                       >
                         <div className="flex items-center gap-2.5 min-w-0 flex-1">
                           <UserAvatar
-                            userId={ownerMember.user_id}
-                            email={ownerMember.email}
+                            person={ownerMember}
                             size={26}
                             className="shrink-0 border border-neutral-200"
                           />
                           <div className="min-w-0 flex-1">
-                            <div className="font-medium text-neutral-900 truncate" title={ownerMember.email || ''}>
-                              {ownerMember.email || t('share.memberFallback')}
+                            <div
+                              className="font-medium text-neutral-900 truncate"
+                              title={getPersonTooltip(ownerMember, t('share.memberFallback'))}
+                            >
+                              {getPersonLabel(ownerMember, t('share.memberFallback'))}
                             </div>
+                            {(ownerMember.nickname || ownerMember.email) && (
+                              <div className="text-[10px] text-neutral-400 truncate">
+                                {ownerMember.display_name && ownerMember.nickname
+                                  ? `@${ownerMember.nickname}`
+                                  : ownerMember.email}
+                              </div>
+                            )}
                           </div>
                         </div>
                         <span className="text-[11px] font-medium px-2 py-0.5 rounded-md border shrink-0 bg-amber-50 text-amber-800 border-amber-200">
@@ -631,6 +646,20 @@ export const ShareRoomModal: React.FC<ShareRoomModalProps> = ({
                     const isUpdating = updatingAccessId === item.access_id;
                     const isRevokingThis = isRevoking && revokeConfirmItem?.access_id === item.access_id;
                     const isItemOwner = item.role === 'owner';
+                    const matchedMember = roomMembers.find((m) => m.user_id === item.user_id);
+                    const person = {
+                      id: item.user_id,
+                      email: item.email || matchedMember?.email || null,
+                      display_name: item.display_name ?? matchedMember?.display_name ?? null,
+                      nickname: item.nickname ?? matchedMember?.nickname ?? null,
+                      avatar_url: item.avatar_url ?? matchedMember?.avatar_url ?? null,
+                    };
+                    const grantedByMember = item.granted_by
+                      ? roomMembers.find((m) => m.user_id === item.granted_by)
+                      : undefined;
+                    const grantedByLabel = grantedByMember
+                      ? getPersonLabel(grantedByMember, item.granted_by_email || t('share.memberFallback'))
+                      : item.granted_by_email;
 
                     return (
                       <div
@@ -639,18 +668,26 @@ export const ShareRoomModal: React.FC<ShareRoomModalProps> = ({
                       >
                         <div className="flex items-center gap-2.5 min-w-0 flex-1">
                           <UserAvatar
+                            person={person}
                             userId={item.user_id}
-                            email={item.email}
                             size={26}
                             className="shrink-0 border border-neutral-200"
                           />
                           <div className="min-w-0 flex-1">
-                            <div className="font-medium text-neutral-900 truncate" title={item.email || ''}>
-                              {item.email || t('share.memberFallback')}
+                            <div
+                              className="font-medium text-neutral-900 truncate"
+                              title={getPersonTooltip(person, t('share.memberFallback'))}
+                            >
+                              {getPersonLabel(person, t('share.memberFallback'))}
                             </div>
-                            {item.granted_by_email && (
+                            {person.display_name && (person.nickname || person.email) && (
                               <div className="text-[10px] text-neutral-400 truncate">
-                                {t('share.invitedBy', { email: item.granted_by_email })}
+                                {person.nickname ? `@${person.nickname}` : person.email}
+                              </div>
+                            )}
+                            {grantedByLabel && (
+                              <div className="text-[10px] text-neutral-400 truncate">
+                                {t('share.invitedBy', { email: grantedByLabel })}
                               </div>
                             )}
                           </div>
@@ -732,14 +769,23 @@ export const ShareRoomModal: React.FC<ShareRoomModalProps> = ({
                     >
                       <div className="flex items-center gap-2.5 min-w-0 flex-1">
                         <UserAvatar
-                          userId={m.user_id}
-                          email={m.email}
+                          person={m}
                           size={26}
                           className="shrink-0 border border-neutral-200"
                         />
-                        <span className="font-medium text-neutral-900 truncate" title={m.email || ''}>
-                          {m.email || t('share.memberFallback')}
-                        </span>
+                        <div className="min-w-0 flex-1">
+                          <div
+                            className="font-medium text-neutral-900 truncate"
+                            title={getPersonTooltip(m, t('share.memberFallback'))}
+                          >
+                            {getPersonLabel(m, t('share.memberFallback'))}
+                          </div>
+                          {m.display_name && (m.nickname || m.email) && (
+                            <div className="text-[10px] text-neutral-400 truncate">
+                              {m.nickname ? `@${m.nickname}` : m.email}
+                            </div>
+                          )}
+                        </div>
                       </div>
                       <span
                         className={`text-[11px] font-medium px-2 py-0.5 rounded-md border shrink-0 ${badgeClass}`}
@@ -755,7 +801,15 @@ export const ShareRoomModal: React.FC<ShareRoomModalProps> = ({
         </div>
 
         {/* Confirmation Modal for Revoking Access */}
-        {revokeConfirmItem && (
+        {revokeConfirmItem && (() => {
+          const matchedRevokeMember = roomMembers.find((m) => m.user_id === revokeConfirmItem.user_id);
+          const revokePerson = {
+            id: revokeConfirmItem.user_id,
+            email: revokeConfirmItem.email || matchedRevokeMember?.email || null,
+            display_name: revokeConfirmItem.display_name ?? matchedRevokeMember?.display_name ?? null,
+            nickname: revokeConfirmItem.nickname ?? matchedRevokeMember?.nickname ?? null,
+          };
+          return (
           <div className="absolute inset-0 bg-white/95 backdrop-blur-xs p-5 flex flex-col justify-center items-center text-center z-20 animate-in fade-in zoom-in-95 duration-100">
             <div className="w-10 h-10 rounded-full bg-rose-50 text-rose-600 flex items-center justify-center mb-3">
               <Trash2 className="w-5 h-5" />
@@ -764,7 +818,7 @@ export const ShareRoomModal: React.FC<ShareRoomModalProps> = ({
               {t('share.revokeConfirmTitle')}
             </h4>
             <p className="text-xs text-neutral-600 mb-4 max-w-xs">
-              {t('share.revokeConfirmText', { email: revokeConfirmItem.email || t('share.memberFallback') })}
+              {t('share.revokeConfirmText', { email: getPersonLabel(revokePerson, t('share.memberFallback')) })}
             </p>
             <div className="flex items-center gap-2">
               <button
@@ -792,7 +846,8 @@ export const ShareRoomModal: React.FC<ShareRoomModalProps> = ({
               </button>
             </div>
           </div>
-        )}
+          );
+        })()}
 
         {/* Confirmation Modal for Agent Chat History Warning */}
         {showChatWarning && pendingShare && (

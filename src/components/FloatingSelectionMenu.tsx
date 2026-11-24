@@ -19,11 +19,14 @@ import {
   LogOut,
   ArrowUpFromLine,
   Languages,
+  MessageSquarePlus,
+  Star,
 } from 'lucide-react';
 import { Card, Label, Profile, TaskStatus } from '../types';
 import { LabelPicker } from './LabelPicker';
 import { DateTimePickerPopover } from './DateTimePickerPopover';
 import { getSupabase } from '../lib/supabase';
+import { UserAvatar, getPersonLabel, getPersonTooltip } from '../utils/userColor';
 import { buildArrangeUnits } from '../utils/arrangeUnits';
 import { useCameraTransform } from '../utils/cameraStore';
 import { inspectCardTranslationState } from '../utils/cardTranslationPieces';
@@ -65,6 +68,10 @@ interface FloatingSelectionMenuProps {
     hasStartTime: boolean;
     hasDueTime: boolean;
   }) => void;
+  canEdit?: boolean;
+  onCommentCard?: (cardId: string) => void;
+  isSingleFavorite?: boolean;
+  onToggleFavorite?: (card: Card) => void;
 }
 
 export const FloatingSelectionMenu: React.FC<FloatingSelectionMenuProps> = ({
@@ -92,6 +99,10 @@ export const FloatingSelectionMenu: React.FC<FloatingSelectionMenuProps> = ({
   onUpdateStatus,
   onUpdateAssignee,
   onUpdateDates,
+  canEdit = true,
+  onCommentCard,
+  isSingleFavorite = false,
+  onToggleFavorite,
 }) => {
   const { t, i18n } = useTranslation();
   const uiLang: TextLang = i18n.language === 'ru' ? 'ru' : 'en';
@@ -236,8 +247,9 @@ export const FloatingSelectionMenu: React.FC<FloatingSelectionMenuProps> = ({
     );
   }
 
-  // Single selected sticker case (positioned above header, icon-only: Duplicate, Move up, Delete sticker)
+  // Single selected sticker case (positioned above header, icon-only: Comment, Favorite, Duplicate, Move up, Delete sticker)
   if (isSingleSticker) {
+    if (!canEdit && !onCommentCard && !onToggleFavorite) return null;
     return (
       <div
         ref={containerRef}
@@ -253,48 +265,83 @@ export const FloatingSelectionMenu: React.FC<FloatingSelectionMenuProps> = ({
         className="z-40 select-none animate-in fade-in zoom-in-95 duration-150"
       >
         <div className="relative bg-white/95 backdrop-blur-md border border-neutral-200/90 shadow-[0_4px_20px_rgba(0,0,0,0.12)] rounded-xl px-2 py-1.5 flex items-center gap-1">
-          <button
-            type="button"
-            title={t('selectionMenu.duplicate')}
-            onClick={onDuplicate}
-            className="p-1.5 rounded-lg text-neutral-600 hover:text-neutral-900 hover:bg-neutral-100 transition-colors cursor-pointer"
-          >
-            <Copy className="w-4 h-4" />
-          </button>
-          {canMoveUp && onMoveUp && (
+          {onCommentCard && (
             <button
               type="button"
-              id="btn-move-up-selected-sticker"
-              title={t('selectionMenu.moveUp')}
-              onClick={onMoveUp}
+              id="btn-comment-selected-sticker"
+              title={t('selectionMenu.comment')}
+              aria-label={t('selectionMenu.comment')}
+              onClick={() => onCommentCard(selectedCards[0].id)}
               className="p-1.5 rounded-lg text-neutral-600 hover:text-neutral-900 hover:bg-neutral-100 transition-colors cursor-pointer"
             >
-              <ArrowUpFromLine className="w-4 h-4" />
+              <MessageSquarePlus className="w-4 h-4" />
             </button>
           )}
-          <button
-            type="button"
-            id="btn-delete-selected-sticker"
-            disabled={hasRunningTranslation}
-            title={t('selectionMenu.deleteStickerTooltip')}
-            onClick={() => {
-              if (!hasRunningTranslation) onDeleteSelected();
-            }}
-            className={`p-1.5 rounded-lg transition-colors ${
-              hasRunningTranslation
-                ? 'text-neutral-300 opacity-40 cursor-not-allowed'
-                : 'text-neutral-600 hover:text-rose-600 hover:bg-rose-50 cursor-pointer'
-            }`}
-          >
-            <Trash2 className="w-4 h-4 text-rose-600" />
-          </button>
+          {onToggleFavorite && (
+            <button
+              type="button"
+              id="btn-favorite-selected-sticker"
+              title={isSingleFavorite ? t('favorites.remove') : t('favorites.add')}
+              aria-label={isSingleFavorite ? t('favorites.remove') : t('favorites.add')}
+              onClick={() => onToggleFavorite(selectedCards[0])}
+              className={`p-1.5 rounded-lg transition-colors cursor-pointer ${
+                isSingleFavorite
+                  ? 'text-amber-500 hover:text-amber-600 hover:bg-amber-50'
+                  : 'text-neutral-600 hover:text-amber-500 hover:bg-amber-50'
+              }`}
+            >
+              <Star
+                className={`w-4 h-4 ${isSingleFavorite ? 'fill-amber-400 text-amber-500' : ''}`}
+              />
+            </button>
+          )}
+          {canEdit && (
+            <>
+              <button
+                type="button"
+                title={t('selectionMenu.duplicate')}
+                onClick={onDuplicate}
+                className="p-1.5 rounded-lg text-neutral-600 hover:text-neutral-900 hover:bg-neutral-100 transition-colors cursor-pointer"
+              >
+                <Copy className="w-4 h-4" />
+              </button>
+              {canMoveUp && onMoveUp && (
+                <button
+                  type="button"
+                  id="btn-move-up-selected-sticker"
+                  title={t('selectionMenu.moveUp')}
+                  onClick={onMoveUp}
+                  className="p-1.5 rounded-lg text-neutral-600 hover:text-neutral-900 hover:bg-neutral-100 transition-colors cursor-pointer"
+                >
+                  <ArrowUpFromLine className="w-4 h-4" />
+                </button>
+              )}
+              <button
+                type="button"
+                id="btn-delete-selected-sticker"
+                disabled={hasRunningTranslation}
+                title={t('selectionMenu.deleteStickerTooltip')}
+                onClick={() => {
+                  if (!hasRunningTranslation) onDeleteSelected();
+                }}
+                className={`p-1.5 rounded-lg transition-colors ${
+                  hasRunningTranslation
+                    ? 'text-neutral-300 opacity-40 cursor-not-allowed'
+                    : 'text-neutral-600 hover:text-rose-600 hover:bg-rose-50 cursor-pointer'
+                }`}
+              >
+                <Trash2 className="w-4 h-4 text-rose-600" />
+              </button>
+            </>
+          )}
         </div>
       </div>
     );
   }
 
-  // Single normal card case: Duplicate, Move up (when available), Delete
+  // Single normal card case: Comment, Favorite, Duplicate, Move up (when available), Delete
   if (selectedCards.length === 1 && normalCards.length === 1) {
+    if (!canEdit && !onCommentCard && !onToggleFavorite) return null;
     return (
       <div
         ref={containerRef}
@@ -310,45 +357,83 @@ export const FloatingSelectionMenu: React.FC<FloatingSelectionMenuProps> = ({
         className="z-40 select-none animate-in fade-in zoom-in-95 duration-150"
       >
         <div className="relative bg-white/95 backdrop-blur-md border border-neutral-200/90 shadow-[0_4px_20px_rgba(0,0,0,0.12)] rounded-xl px-2 py-1.5 flex items-center gap-1">
-          {/* Action 1: Duplicate */}
-          <button
-            type="button"
-            title={t('selectionMenu.duplicate')}
-            onClick={onDuplicate}
-            className="p-1.5 rounded-lg text-neutral-600 hover:text-neutral-900 hover:bg-neutral-100 transition-colors cursor-pointer"
-          >
-            <Copy className="w-4 h-4" />
-          </button>
-
-          {/* Action 2: Move up */}
-          {canMoveUp && onMoveUp && (
+          {/* Action 0: Comment */}
+          {onCommentCard && (
             <button
               type="button"
-              id="btn-move-up-selected"
-              title={t('selectionMenu.moveUp')}
-              onClick={onMoveUp}
+              id="btn-comment-selected-card"
+              title={t('selectionMenu.comment')}
+              aria-label={t('selectionMenu.comment')}
+              onClick={() => onCommentCard(normalCards[0].id)}
               className="p-1.5 rounded-lg text-neutral-600 hover:text-neutral-900 hover:bg-neutral-100 transition-colors cursor-pointer"
             >
-              <ArrowUpFromLine className="w-4 h-4" />
+              <MessageSquarePlus className="w-4 h-4" />
             </button>
           )}
 
-          {/* Action 3: Delete */}
-          <button
-            type="button"
-            disabled={hasRunningTranslation}
-            title={t('selectionMenu.delete')}
-            onClick={() => {
-              if (!hasRunningTranslation) onDeleteSelected();
-            }}
-            className={`p-1.5 rounded-lg transition-colors ${
-              hasRunningTranslation
-                ? 'text-neutral-300 opacity-40 cursor-not-allowed'
-                : 'text-neutral-600 hover:text-rose-600 hover:bg-rose-50 cursor-pointer'
-            }`}
-          >
-            <Trash2 className="w-4 h-4 text-rose-600" />
-          </button>
+          {/* Action 0b: Favorite */}
+          {onToggleFavorite && (
+            <button
+              type="button"
+              id="btn-favorite-selected-card"
+              title={isSingleFavorite ? t('favorites.remove') : t('favorites.add')}
+              aria-label={isSingleFavorite ? t('favorites.remove') : t('favorites.add')}
+              onClick={() => onToggleFavorite(normalCards[0])}
+              className={`p-1.5 rounded-lg transition-colors cursor-pointer ${
+                isSingleFavorite
+                  ? 'text-amber-500 hover:text-amber-600 hover:bg-amber-50'
+                  : 'text-neutral-600 hover:text-amber-500 hover:bg-amber-50'
+              }`}
+            >
+              <Star
+                className={`w-4 h-4 ${isSingleFavorite ? 'fill-amber-400 text-amber-500' : ''}`}
+              />
+            </button>
+          )}
+
+          {canEdit && (
+            <>
+              {/* Action 1: Duplicate */}
+              <button
+                type="button"
+                title={t('selectionMenu.duplicate')}
+                onClick={onDuplicate}
+                className="p-1.5 rounded-lg text-neutral-600 hover:text-neutral-900 hover:bg-neutral-100 transition-colors cursor-pointer"
+              >
+                <Copy className="w-4 h-4" />
+              </button>
+
+              {/* Action 2: Move up */}
+              {canMoveUp && onMoveUp && (
+                <button
+                  type="button"
+                  id="btn-move-up-selected"
+                  title={t('selectionMenu.moveUp')}
+                  onClick={onMoveUp}
+                  className="p-1.5 rounded-lg text-neutral-600 hover:text-neutral-900 hover:bg-neutral-100 transition-colors cursor-pointer"
+                >
+                  <ArrowUpFromLine className="w-4 h-4" />
+                </button>
+              )}
+
+              {/* Action 3: Delete */}
+              <button
+                type="button"
+                disabled={hasRunningTranslation}
+                title={t('selectionMenu.delete')}
+                onClick={() => {
+                  if (!hasRunningTranslation) onDeleteSelected();
+                }}
+                className={`p-1.5 rounded-lg transition-colors ${
+                  hasRunningTranslation
+                    ? 'text-neutral-300 opacity-40 cursor-not-allowed'
+                    : 'text-neutral-600 hover:text-rose-600 hover:bg-rose-50 cursor-pointer'
+                }`}
+              >
+                <Trash2 className="w-4 h-4 text-rose-600" />
+              </button>
+            </>
+          )}
         </div>
       </div>
     );
@@ -676,12 +761,11 @@ export const FloatingSelectionMenu: React.FC<FloatingSelectionMenuProps> = ({
                           onUpdateAssignee?.(p.id);
                           setIsAssigneeMenuOpen(false);
                         }}
+                        title={getPersonTooltip(p, t('common.member'))}
                         className="flex items-center gap-2 px-2 py-1.5 rounded-md hover:bg-blue-50 text-neutral-800 text-left cursor-pointer truncate"
                       >
-                        <div className="w-4 h-4 rounded-full bg-blue-100 text-blue-700 flex items-center justify-center text-[10px] font-bold shrink-0">
-                          {(p.name || p.email || '?').charAt(0).toUpperCase()}
-                        </div>
-                        <span className="truncate">{p.name || p.email}</span>
+                        <UserAvatar person={p} userId={p.id} size={16} />
+                        <span className="truncate">{getPersonLabel(p, t('common.member'))}</span>
                       </button>
                     ))}
                   </div>

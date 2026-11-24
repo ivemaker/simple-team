@@ -98,6 +98,9 @@ export async function fetchRoomsMembers(
           room_id: rid,
           user_id: row.user_id,
           email: row.email || null,
+          display_name: row.display_name || null,
+          nickname: row.nickname || null,
+          avatar_url: row.avatar_url || null,
           is_owner: Boolean(row.is_owner),
           role: row.role || (row.is_owner ? 'owner' : 'editor'),
         });
