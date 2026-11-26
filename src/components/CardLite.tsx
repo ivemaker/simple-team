@@ -203,7 +203,7 @@ const CardLiteComponent: React.FC<CardLiteProps> = ({
         height: `${effectiveHeight}px`,
       }}
       className={`group bg-white rounded-lg border flex flex-col select-none touch-none overflow-hidden relative cursor-grab ${
-        isHighlighted ? 'agent-card-highlight ' : ''
+        isHighlighted ? 'card-focus-highlight ' : ''
       }${
         hasArrivalHighlight
           ? isReducedMotionHighlight

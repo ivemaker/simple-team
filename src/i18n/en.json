@@ -860,7 +860,11 @@
     "avatarTooLarge": "File is too large. Maximum 10 MB.",
     "avatarUploadFailed": "Failed to upload avatar",
     "avatarDeleteFailed": "Failed to remove avatar",
-    "avatarCropFailed": "Failed to process image"
+    "avatarCropFailed": "Failed to process image",
+    "pingTooManyRecipients": "You can ping up to 10 people at a time",
+    "pingRateLimit": "Too many signals sent (limit is 30 per minute)",
+    "pingInvalidSignal": "Invalid signal type",
+    "roomNotFound": "Room not found"
   },
   "mediaPreview": {
     "mb": "MB",
@@ -1321,7 +1325,8 @@
     "cardCommentText": "commented on \"{{card}}\"",
     "assignedText": "assigned you to \"{{title}}\"",
     "accessGrantedText": "granted you access to \"{{room}}\" ({{role}})",
-    "pingText": "sent a reminder about \"{{title}}\""
+    "pingText": "sent a reminder about \"{{title}}\"",
+    "pingSignalText": "pings you: {{signal}}"
   },
   "favorites": {
     "title": "Favorites",
@@ -1341,5 +1346,38 @@
     "saveError": "Failed to add to favorites",
     "removeError": "Failed to remove from favorites",
     "reorderError": "Failed to save order"
+  },
+  "roomLinks": {
+    "copyLink": "Copy link",
+    "accessHint": "Accessible only to users who have permission",
+    "cardLinkTooltip": "Card link",
+    "linkCopied": "Link copied",
+    "cardNotFound": "Card not found",
+    "noRoomAccessBanner": "You don't have access to this room link. Ask the owner to grant you access."
+  },
+  "presence": {
+    "onlineUsersAria": "Online in this room",
+    "jumpToCursor": "{{name}} — click to jump to cursor",
+    "moreOnlineTooltip": "Also online: {{names}}",
+    "moreOnlineCount": "+{{count}} more online"
+  },
+  "ping": {
+    "signals": {
+      "here": "Here!",
+      "look": "Look",
+      "question": "Question?",
+      "done": "Done",
+      "help": "Help"
+    },
+    "daisyAria": "Send signal",
+    "cancel": "Cancel",
+    "markerLabel": "{{name}}: {{signal}}",
+    "jumpToMarker": "{{name}}: {{signal}} — click to focus",
+    "inviteMoreTitle": "Invite more?",
+    "inviteButton": "Ping ({{count}})",
+    "inviteButtonEmpty": "Select members",
+    "sending": "Sending…",
+    "sentToast": "Pinged: {{count}}",
+    "maxLimitHint": "Up to 10 people"
   }
 }

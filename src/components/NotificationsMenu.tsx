@@ -12,6 +12,7 @@ import {
   type GroupedDeadlines,
 } from '../lib/deadlinesService';
 import { UserAvatar, PersonLike, getPersonLabel, getPersonTooltip } from '../utils/userColor';
+import { getPingSignalLabel } from '../utils/pingSignals';
 import { displayRootTitle } from '../utils/displayRootTitle';
 import {
   getUiTextLang,
@@ -542,6 +543,11 @@ export const NotificationsMenu: React.FC<NotificationsMenuProps> = ({
                       room: roomTitle,
                       role: formatRoleLabel(n.payload?.role),
                     });
+                  } else if (n.kind === 'ping') {
+                    const signalLabel = getPingSignalLabel(n.payload?.signal);
+                    actionText = t('notifications.pingSignalText', {
+                      signal: signalLabel,
+                    });
                   } else {
                     actionText = t('notifications.pingText', {
                       title: n.card_id ? cardTitle : roomTitle,
@@ -557,7 +563,10 @@ export const NotificationsMenu: React.FC<NotificationsMenuProps> = ({
                       : '';
 
                   const showRoomSubtitle =
-                    (n.kind === 'card_comment' || n.kind === 'assigned') && Boolean(n.room_id);
+                    (n.kind === 'card_comment' ||
+                      n.kind === 'assigned' ||
+                      n.kind === 'ping') &&
+                    Boolean(n.room_id);
 
                   const isUnread = !n.read_at;
 

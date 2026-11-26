@@ -21,6 +21,7 @@ import {
   Languages,
   MessageSquarePlus,
   Star,
+  Link as LinkIcon,
 } from 'lucide-react';
 import { Card, Label, Profile, TaskStatus } from '../types';
 import { LabelPicker } from './LabelPicker';
@@ -72,6 +73,7 @@ interface FloatingSelectionMenuProps {
   onCommentCard?: (cardId: string) => void;
   isSingleFavorite?: boolean;
   onToggleFavorite?: (card: Card) => void;
+  onCopyCardLink?: (card: Card) => void;
 }
 
 export const FloatingSelectionMenu: React.FC<FloatingSelectionMenuProps> = ({
@@ -103,6 +105,7 @@ export const FloatingSelectionMenu: React.FC<FloatingSelectionMenuProps> = ({
   onCommentCard,
   isSingleFavorite = false,
   onToggleFavorite,
+  onCopyCardLink,
 }) => {
   const { t, i18n } = useTranslation();
   const uiLang: TextLang = i18n.language === 'ru' ? 'ru' : 'en';
@@ -247,9 +250,9 @@ export const FloatingSelectionMenu: React.FC<FloatingSelectionMenuProps> = ({
     );
   }
 
-  // Single selected sticker case (positioned above header, icon-only: Comment, Favorite, Duplicate, Move up, Delete sticker)
+  // Single selected sticker case (positioned above header, icon-only: Comment, Favorite, Link, Duplicate, Move up, Delete sticker)
   if (isSingleSticker) {
-    if (!canEdit && !onCommentCard && !onToggleFavorite) return null;
+    if (!canEdit && !onCommentCard && !onToggleFavorite && !onCopyCardLink) return null;
     return (
       <div
         ref={containerRef}
@@ -293,6 +296,18 @@ export const FloatingSelectionMenu: React.FC<FloatingSelectionMenuProps> = ({
               <Star
                 className={`w-4 h-4 ${isSingleFavorite ? 'fill-amber-400 text-amber-500' : ''}`}
               />
+            </button>
+          )}
+          {onCopyCardLink && (
+            <button
+              type="button"
+              id="btn-link-selected-sticker"
+              title={t('roomLinks.cardLinkTooltip')}
+              aria-label={t('roomLinks.cardLinkTooltip')}
+              onClick={() => onCopyCardLink(selectedCards[0])}
+              className="p-1.5 rounded-lg text-neutral-600 hover:text-neutral-900 hover:bg-neutral-100 transition-colors cursor-pointer"
+            >
+              <LinkIcon className="w-4 h-4" />
             </button>
           )}
           {canEdit && (
@@ -339,9 +354,9 @@ export const FloatingSelectionMenu: React.FC<FloatingSelectionMenuProps> = ({
     );
   }
 
-  // Single normal card case: Comment, Favorite, Duplicate, Move up (when available), Delete
+  // Single normal card case: Comment, Favorite, Link, Duplicate, Move up (when available), Delete
   if (selectedCards.length === 1 && normalCards.length === 1) {
-    if (!canEdit && !onCommentCard && !onToggleFavorite) return null;
+    if (!canEdit && !onCommentCard && !onToggleFavorite && !onCopyCardLink) return null;
     return (
       <div
         ref={containerRef}
@@ -388,6 +403,20 @@ export const FloatingSelectionMenu: React.FC<FloatingSelectionMenuProps> = ({
               <Star
                 className={`w-4 h-4 ${isSingleFavorite ? 'fill-amber-400 text-amber-500' : ''}`}
               />
+            </button>
+          )}
+
+          {/* Action 0c: Copy Card Link */}
+          {onCopyCardLink && (
+            <button
+              type="button"
+              id="btn-link-selected-card"
+              title={t('roomLinks.cardLinkTooltip')}
+              aria-label={t('roomLinks.cardLinkTooltip')}
+              onClick={() => onCopyCardLink(normalCards[0])}
+              className="p-1.5 rounded-lg text-neutral-600 hover:text-neutral-900 hover:bg-neutral-100 transition-colors cursor-pointer"
+            >
+              <LinkIcon className="w-4 h-4" />
             </button>
           )}
 

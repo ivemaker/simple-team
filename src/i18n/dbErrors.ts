@@ -39,6 +39,8 @@ export const DB_ERROR_MAP: Record<string, string> = {
   'Ник: 3–30 символов, латиница, цифры и _': 'errors.nicknameInvalid',
   'Ник: 3-30 символов, латиница, цифры и _': 'errors.nicknameInvalid',
   'Имя слишком длинное': 'errors.displayNameTooLong',
+  'Неверный сигнал': 'errors.pingInvalidSignal',
+  'Комната не найдена': 'errors.roomNotFound',
 };
 
 /**
@@ -67,6 +69,29 @@ export function translateDbError(error: any): string {
     }
   }
 
+  const lowerRaw = raw.toLowerCase();
+
+  // Ping rate / recipient limit errors
+  if (
+    lowerRaw.includes('30') ||
+    lowerRaw.includes('слишком часто') ||
+    lowerRaw.includes('лимит сигнал') ||
+    lowerRaw.includes('превышен лимит') ||
+    lowerRaw.includes('rate limit') ||
+    lowerRaw.includes('too many pings')
+  ) {
+    return i18n.t('errors.pingRateLimit');
+  }
+
+  if (
+    (lowerRaw.includes('10') && (lowerRaw.includes('получат') || lowerRaw.includes('человек') || lowerRaw.includes('участ') || lowerRaw.includes('пользов') || lowerRaw.includes('user'))) ||
+    lowerRaw.includes('слишком много получат') ||
+    lowerRaw.includes('не более 10') ||
+    lowerRaw.includes('максимум 10')
+  ) {
+    return i18n.t('errors.pingTooManyRecipients');
+  }
+
   // Common substring matches for postgres / supabase permission errors
   if (
     raw.includes('row-level security') ||
@@ -76,7 +101,7 @@ export function translateDbError(error: any): string {
     return i18n.t('errors.noEditPermission');
   }
 
-  if (raw.toLowerCase().includes('nickname') && (raw.includes('23505') || raw.toLowerCase().includes('unique'))) {
+  if (lowerRaw.includes('nickname') && (raw.includes('23505') || lowerRaw.includes('unique'))) {
     return i18n.t('errors.nicknameTaken');
   }
 

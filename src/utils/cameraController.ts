@@ -12,6 +12,7 @@ export interface FlyToOptions {
   force?: boolean;
   isOneCard?: boolean;
   targetCardIds?: string[];
+  skipArrivalHighlight?: boolean;
   onProgress?: (progress: number) => void;
   onComplete?: () => void;
 }
@@ -39,6 +40,15 @@ export interface CameraContext {
 
 let cameraContext: CameraContext | null = null;
 let activeRafId: number | null = null;
+let activeFlightPromise: Promise<void> | null = null;
+let activeFlightResolve: (() => void) | null = null;
+
+function resolveActiveFlight(): void {
+  const resolve = activeFlightResolve;
+  activeFlightResolve = null;
+  activeFlightPromise = null;
+  resolve?.();
+}
 
 export function setCameraContext(ctx: CameraContext | null): void {
   cameraContext = ctx;
@@ -160,13 +170,21 @@ export function cancel(): void {
     cancelAnimationFrame(activeRafId);
     activeRafId = null;
   }
+  resolveActiveFlight();
+}
+
+/**
+ * Wait until any active camera flight has completed (resolves immediately if idle).
+ */
+export function waitForIdle(): Promise<void> {
+  return activeFlightPromise ?? Promise.resolve();
 }
 
 /**
  * Show a bounding rectangle in canvas coordinates using smooth camera interpolation.
  */
-export function flyToRect(rect: Rect, opts: FlyToOptions = {}): void {
-  if (!cameraContext) return;
+export function flyToRect(rect: Rect, opts: FlyToOptions = {}): Promise<void> {
+  if (!cameraContext) return Promise.resolve();
 
   // Always cancel any previous in-flight animation first without jumping
   cancel();
@@ -234,10 +252,10 @@ export function flyToRect(rect: Rect, opts: FlyToOptions = {}): void {
 
       if (opts.onProgress) opts.onProgress(1);
       if (opts.onComplete) opts.onComplete();
-      if (opts.targetCardIds && opts.targetCardIds.length > 0) {
+      if (!opts.skipArrivalHighlight && opts.targetCardIds && opts.targetCardIds.length > 0) {
         cameraContext.triggerArrivalHighlight(opts.targetCardIds, Boolean(prefersReducedMotion));
       }
-      return;
+      return Promise.resolve();
     }
   }
 
@@ -257,10 +275,10 @@ export function flyToRect(rect: Rect, opts: FlyToOptions = {}): void {
 
     if (opts.onProgress) opts.onProgress(1);
     if (opts.onComplete) opts.onComplete();
-    if (opts.targetCardIds && opts.targetCardIds.length > 0) {
+    if (!opts.skipArrivalHighlight && opts.targetCardIds && opts.targetCardIds.length > 0) {
       cameraContext.triggerArrivalHighlight(opts.targetCardIds, true);
     }
-    return;
+    return Promise.resolve();
   }
 
   // Rule 5: Trajectory via d3.interpolateZoom
@@ -281,6 +299,11 @@ export function flyToRect(rect: Rect, opts: FlyToOptions = {}): void {
   // Duration = duration * 0.55, clamped between 280ms and 800ms
   const duration = Math.max(280, Math.min(800, rawDuration * 0.55));
   const startTime = performance.now();
+
+  const flightPromise = new Promise<void>((resolve) => {
+    activeFlightResolve = resolve;
+  });
+  activeFlightPromise = flightPromise;
 
   const step = (now: number) => {
     const elapsed = now - startTime;
@@ -310,29 +333,31 @@ export function flyToRect(rect: Rect, opts: FlyToOptions = {}): void {
       if (roomId) {
         cameraContext?.persistCamera(roomId, targetTransform);
       }
-      if (opts.targetCardIds && opts.targetCardIds.length > 0) {
+      if (!opts.skipArrivalHighlight && opts.targetCardIds && opts.targetCardIds.length > 0) {
         cameraContext?.triggerArrivalHighlight(opts.targetCardIds, false);
       }
       if (opts.onComplete) {
         opts.onComplete();
       }
+      resolveActiveFlight();
     } else {
       activeRafId = requestAnimationFrame(step);
     }
   };
 
   activeRafId = requestAnimationFrame(step);
+  return flightPromise;
 }
 
 /**
  * Compute bounding frame around specified card IDs and fly to it.
  */
-export function flyToCards(cardIds: string[], opts: FlyToOptions = {}): void {
-  if (!cameraContext || !cardIds || cardIds.length === 0) return;
+export function flyToCards(cardIds: string[], opts: FlyToOptions = {}): Promise<void> {
+  if (!cameraContext || !cardIds || cardIds.length === 0) return Promise.resolve();
 
   const cards = cameraContext.getCards();
   const validCards = cards.filter((c) => cardIds.includes(c.id));
-  if (validCards.length === 0) return;
+  if (validCards.length === 0) return Promise.resolve();
 
   let minX = Infinity;
   let minY = Infinity;
@@ -351,9 +376,9 @@ export function flyToCards(cardIds: string[], opts: FlyToOptions = {}): void {
     maxY = Math.max(maxY, py + h);
   }
 
-  if (minX === Infinity || minY === Infinity) return;
+  if (minX === Infinity || minY === Infinity) return Promise.resolve();
 
-  flyToRect(
+  return flyToRect(
     { minX, minY, maxX, maxY },
     {
       ...opts,
@@ -366,11 +391,11 @@ export function flyToCards(cardIds: string[], opts: FlyToOptions = {}): void {
 /**
  * Fit all cards in the current room (Key H behavior).
  */
-export function fitAll(opts: FlyToOptions = {}): void {
-  if (!cameraContext) return;
+export function fitAll(opts: FlyToOptions = {}): Promise<void> {
+  if (!cameraContext) return Promise.resolve();
 
   const cards = cameraContext.getCards();
-  if (!cards || cards.length === 0) return;
+  if (!cards || cards.length === 0) return Promise.resolve();
 
   let minX = Infinity;
   let minY = Infinity;
@@ -390,9 +415,9 @@ export function fitAll(opts: FlyToOptions = {}): void {
     maxY = Math.max(maxY, py + h);
   }
 
-  if (minX === Infinity || minY === Infinity) return;
+  if (minX === Infinity || minY === Infinity) return Promise.resolve();
 
-  flyToRect(
+  return flyToRect(
     { minX, minY, maxX, maxY },
     {
       ...opts,
@@ -408,6 +433,7 @@ export const cameraController = {
   flyToCards,
   fitAll,
   cancel,
+  waitForIdle,
   setContext: setCameraContext,
   getFreeCanvasArea,
 };

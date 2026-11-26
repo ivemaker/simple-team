@@ -3749,7 +3749,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
         className={`group bg-white rounded-lg border transition-shadow duration-150 flex flex-col select-none touch-none overflow-hidden relative ${
           isCardTargetOfItemDrop || isCardTargetOfDropInside ? 'ring-2 ring-blue-500 ring-offset-2 border-blue-500 shadow-md ' : ''
         }${
-          isHighlighted ? 'agent-card-highlight ' : ''
+          isHighlighted ? 'card-focus-highlight ' : ''
         }${
           hasArrivalHighlight
             ? isReducedMotionHighlight

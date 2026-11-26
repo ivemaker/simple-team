@@ -13,6 +13,7 @@ import { AdminDashboardView } from './components/AdminDashboardView';
 import type { Session } from '@supabase/supabase-js';
 import { initUserLanguageAfterLogin } from './i18n';
 import { GlobalToast } from './components/GlobalToast';
+import { savePendingRoomLinkFromUrlIfPresent } from './lib/roomLinks';
 
 export default function App() {
   const [session, setSession] = useState<Session | null>(null);
@@ -37,6 +38,9 @@ export default function App() {
 
     // Get initial session
     supabase.auth.getSession().then(({ data: { session } }) => {
+      if (session?.access_token) {
+        void supabase.realtime.setAuth(session.access_token);
+      }
       setSession(session);
       setLoading(false);
       if (session) {
@@ -48,6 +52,9 @@ export default function App() {
     const {
       data: { subscription },
     } = supabase.auth.onAuthStateChange((_event, session) => {
+      if (session?.access_token) {
+        void supabase.realtime.setAuth(session.access_token);
+      }
       setSession(session);
       setLoading(false);
       if (session) {
@@ -60,6 +67,12 @@ export default function App() {
       subscription.unsubscribe();
     };
   }, []);
+
+  useEffect(() => {
+    if (!loading && !session && !offlineDemo) {
+      savePendingRoomLinkFromUrlIfPresent();
+    }
+  }, [loading, session, offlineDemo]);
 
   const handleSignOut = async () => {
     const supabase = getSupabase();

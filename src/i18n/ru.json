@@ -869,7 +869,11 @@
     "avatarTooLarge": "Файл слишком большой. Максимум 10 МБ.",
     "avatarUploadFailed": "Не удалось загрузить аватар",
     "avatarDeleteFailed": "Не удалось удалить аватар",
-    "avatarCropFailed": "Не удалось обработать изображение"
+    "avatarCropFailed": "Не удалось обработать изображение",
+    "pingTooManyRecipients": "Можно позвать не более 10 человек за раз",
+    "pingRateLimit": "Слишком много сигналов (лимит — 30 в минуту)",
+    "pingInvalidSignal": "Неверный тип сигнала",
+    "roomNotFound": "Комната не найдена"
   },
   "mediaPreview": {
     "mb": "МБ",
@@ -1337,7 +1341,8 @@
     "cardCommentText": "прокомментировал(а) «{{card}}»",
     "assignedText": "назначил(а) вас на «{{title}}»",
     "accessGrantedText": "открыл(а) вам доступ в «{{room}}» ({{role}})",
-    "pingText": "напомнил(а) о «{{title}}»"
+    "pingText": "напомнил(а) о «{{title}}»",
+    "pingSignalText": "зовёт вас: {{signal}}"
   },
   "favorites": {
     "title": "Избранное",
@@ -1357,5 +1362,38 @@
     "saveError": "Не удалось добавить в избранное",
     "removeError": "Не удалось убрать из избранного",
     "reorderError": "Не удалось сохранить порядок"
+  },
+  "roomLinks": {
+    "copyLink": "Скопировать ссылку",
+    "accessHint": "Откроется у тех, у кого есть доступ",
+    "cardLinkTooltip": "Ссылка на карточку",
+    "linkCopied": "Ссылка скопирована",
+    "cardNotFound": "Карточка не найдена",
+    "noRoomAccessBanner": "Нет доступа к комнате по ссылке. Попросите владельца открыть вам доступ."
+  },
+  "presence": {
+    "onlineUsersAria": "Сейчас в комнате",
+    "jumpToCursor": "{{name}} — нажмите, чтобы перейти к курсору",
+    "moreOnlineTooltip": "Ещё в комнате: {{names}}",
+    "moreOnlineCount": "Ещё {{count}} онлайн"
+  },
+  "ping": {
+    "signals": {
+      "here": "Сюда!",
+      "look": "Посмотри",
+      "question": "Вопрос?",
+      "done": "Готово",
+      "help": "Помоги"
+    },
+    "daisyAria": "Подать сигнал",
+    "cancel": "Отмена",
+    "markerLabel": "{{name}}: {{signal}}",
+    "jumpToMarker": "{{name}}: {{signal}} — нажмите, чтобы перейти",
+    "inviteMoreTitle": "Позвать ещё?",
+    "inviteButton": "Позвать ({{count}})",
+    "inviteButtonEmpty": "Выберите участников",
+    "sending": "Отправка…",
+    "sentToast": "Позвали: {{count}}",
+    "maxLimitHint": "До 10 человек"
   }
 }

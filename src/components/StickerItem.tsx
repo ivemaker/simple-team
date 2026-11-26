@@ -32,6 +32,7 @@ interface StickerItemProps {
   isLiteZoomMode?: boolean;
   isSelected: boolean;
   isHighlighted?: boolean;
+  isFocusHighlighted?: boolean;
   isHovered?: boolean;
   projectedBounds?: { pos_x: number; pos_y: number; width: number; height: number } | null;
   canEdit?: boolean;
@@ -138,6 +139,7 @@ const StickerItemComponent: React.FC<StickerItemProps> = ({
   isLiteZoomMode = false,
   isSelected,
   isHighlighted = false,
+  isFocusHighlighted = false,
   isHovered = false,
   projectedBounds = null,
   canEdit = true,
@@ -503,6 +505,8 @@ const StickerItemComponent: React.FC<StickerItemProps> = ({
         className={`rounded-2xl border transition-shadow select-none group ${
           isLocked && !isHighlighted ? 'border-amber-400/60' : ''
         } ${
+          isFocusHighlighted ? 'sticker-focus-highlight ' : ''
+        }${
           isSelected
             ? 'ring-2 ring-blue-500 shadow-md'
             : isHighlighted

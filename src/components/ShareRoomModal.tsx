@@ -1,7 +1,8 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
-import { X, UserPlus, Users, AlertCircle, Check, Loader2, Trash2, Shield, Eye, Edit3 } from 'lucide-react';
+import { X, UserPlus, Users, AlertCircle, Check, Loader2, Trash2, Shield, Eye, Edit3, Link as LinkIcon } from 'lucide-react';
 import { getSupabase } from '../lib/supabase';
+import { buildRoomLink, copyTextToClipboard } from '../lib/roomLinks';
 import { translateDbError } from '../i18n/dbErrors';
 import { RoomMemberInfo } from '../types';
 import { UserAvatar, getPersonLabel, getPersonTooltip } from '../utils/userColor';
@@ -150,6 +151,15 @@ export const ShareRoomModal: React.FC<ShareRoomModalProps> = ({
   }, [isOpen, onClose, revokeConfirmItem, showChatWarning]);
 
   if (!isOpen) return null;
+
+  const handleCopyRoomLink = async () => {
+    if (!currentRoomId) return;
+    const url = buildRoomLink(currentRoomId);
+    const copied = await copyTextToClipboard(url);
+    if (copied) {
+      onShowToast?.(t('roomLinks.linkCopied'));
+    }
+  };
 
   // Actual execution of granting or updating room access
   const executeShare = async (
@@ -480,6 +490,24 @@ export const ShareRoomModal: React.FC<ShareRoomModalProps> = ({
 
         {/* Modal Body */}
         <div className="p-5 overflow-y-auto flex flex-col gap-4">
+          {/* Copy Room Link */}
+          {currentRoomId && (
+            <div className="flex flex-col gap-1.5 pb-4 border-b border-neutral-100">
+              <button
+                type="button"
+                id="btn-share-copy-room-link"
+                onClick={() => void handleCopyRoomLink()}
+                className="w-full px-3.5 py-2.5 text-xs font-medium bg-neutral-100 hover:bg-neutral-200/80 text-neutral-900 rounded-xl border border-neutral-200/80 transition-colors cursor-pointer flex items-center justify-center gap-2"
+              >
+                <LinkIcon className="w-3.5 h-3.5 text-neutral-700 shrink-0" />
+                <span>{t('roomLinks.copyLink')}</span>
+              </button>
+              <p className="text-[11px] text-neutral-400 text-center">
+                {t('roomLinks.accessHint')}
+              </p>
+            </div>
+          )}
+
           {/* Owner & Editor Invite Form */}
           {canShare && (
             <form onSubmit={handleSubmit} className="flex flex-col gap-3 pb-4 border-b border-neutral-100">

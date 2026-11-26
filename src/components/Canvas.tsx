@@ -16,7 +16,7 @@ import { CommentsPanel } from './CommentsPanel';
 import { NotificationsMenu, NotificationsTab } from './NotificationsMenu';
 import { ShareRoomModal } from './ShareRoomModal';
 import { ProfileModal } from './ProfileModal';
-import { UserAvatar, getPersonLabel, getPersonTooltip } from '../utils/userColor';
+import { UserAvatar, getPersonLabel, getPersonTooltip, userColor } from '../utils/userColor';
 import {
   addRoomComment,
   buildCommentThreads,
@@ -53,6 +53,14 @@ import {
   sortFavoritesList,
   updateFavoriteSortOrder,
 } from '../lib/favoritesService';
+import {
+  buildRoomLink,
+  clearPendingRoomLink,
+  consumePendingRoomLink,
+  copyTextToClipboard,
+  parseRoomLinkFromUrl,
+  removeCardParamFromUrl,
+} from '../lib/roomLinks';
 import { FavoritesPanel } from './FavoritesPanel';
 import { resolveRoomBreadcrumbs } from '../utils/roomHierarchy';
 import { displayRootTitle } from '../utils/displayRootTitle';
@@ -118,6 +126,12 @@ import { SKETCH_ASPECT_RATIO } from './AppleDrawingModal';
 import { StickerItem } from './StickerItem';
 import { ConfirmDialog } from './ConfirmDialog';
 import { UploadCommentDialog } from './UploadCommentDialog';
+import { RemoteCursorsLayer } from './RemoteCursorsLayer';
+import { useRoomPresence } from '../hooks/useRoomPresence';
+import { PingDaisyMenu } from './PingDaisyMenu';
+import { ActivePingMarker, PingMarkersLayer } from './PingMarkersLayer';
+import { PingInvitePopover } from './PingInvitePopover';
+import { parsePingSignal, PingSignalType } from '../utils/pingSignals';
 import { Minus, Plus, RotateCcw, RotateCw, LogOut, CheckSquare, Bot, UserPlus, Users, BarChart3, Network, Shield, Camera, X, Loader2, ChevronDown, Layers, Upload, Check, AlertCircle, HelpCircle, Keyboard, MousePointer, Zap, MessageSquare, User, Star } from 'lucide-react';
 import { APP_VERSION } from '../version';
 import {
@@ -901,6 +915,38 @@ export const Canvas: React.FC<CanvasProps> = ({
   const [tasksRefreshSignal, setTasksRefreshSignal] = useState(0);
   const pendingCardFocusRef = useRef<Card | null>(null);
   const pendingHighlightCardIdRef = useRef<string | null>(null);
+  const pendingLinkCardRef = useRef<{ roomId: string; cardId: string } | null>(null);
+  const [linkAccessBannerVisible, setLinkAccessBannerVisible] = useState(false);
+  const linkAccessBannerTimerRef = useRef<number | null>(null);
+
+  const dismissLinkAccessBanner = useCallback(() => {
+    setLinkAccessBannerVisible(false);
+    if (linkAccessBannerTimerRef.current !== null) {
+      window.clearTimeout(linkAccessBannerTimerRef.current);
+      linkAccessBannerTimerRef.current = null;
+    }
+  }, []);
+
+  const showLinkAccessBanner = useCallback(() => {
+    setLinkAccessBannerVisible(true);
+    if (linkAccessBannerTimerRef.current !== null) {
+      window.clearTimeout(linkAccessBannerTimerRef.current);
+    }
+    linkAccessBannerTimerRef.current = window.setTimeout(() => {
+      setLinkAccessBannerVisible(false);
+      linkAccessBannerTimerRef.current = null;
+    }, 6000);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (linkAccessBannerTimerRef.current !== null) {
+        window.clearTimeout(linkAccessBannerTimerRef.current);
+        linkAccessBannerTimerRef.current = null;
+      }
+    };
+  }, []);
+
   const pendingMultiCardFocusRef = useRef<{
     roomId: string;
     cardIds: string[];
@@ -1192,6 +1238,165 @@ export const Canvas: React.FC<CanvasProps> = ({
         }
       });
   }, [userId, userEmail, isOfflineDemo]);
+
+  const [activePings, setActivePings] = useState<ActivePingMarker[]>([]);
+  const pingTimersRef = useRef<Map<string, number>>(new Map());
+  const [pingDaisy, setPingDaisy] = useState<{
+    screenX: number;
+    screenY: number;
+    worldX: number;
+    worldY: number;
+    mode: 'mouse' | 'touch';
+  } | null>(null);
+  const [pingInvitePopover, setPingInvitePopover] = useState<{
+    roomId: string;
+    signal: PingSignalType;
+    worldX: number;
+    worldY: number;
+  } | null>(null);
+  const pendingPingFocusRef = useRef<{
+    roomId: string;
+    x: number;
+    y: number;
+    signal: PingSignalType;
+    author: { user_id: string; name: string; color: string };
+  } | null>(null);
+  const rightHoldTimerRef = useRef<number | null>(null);
+  const rightHoldCleanupRef = useRef<(() => void) | null>(null);
+  const touchHoldTimerRef = useRef<number | null>(null);
+  const touchHoldStartPosRef = useRef<{ x: number; y: number } | null>(null);
+
+  const spawnPingMarker = useCallback(
+    (
+      signal: PingSignalType,
+      worldX: number,
+      worldY: number,
+      user: { user_id: string; name: string; color: string }
+    ) => {
+      const now = Date.now();
+      const id = `ping-${now}-${Math.random().toString(36).slice(2, 7)}`;
+      const marker: ActivePingMarker = {
+        id,
+        signal,
+        x: worldX,
+        y: worldY,
+        user,
+        createdAt: now,
+        expiresAt: now + 6000,
+      };
+      setActivePings((prev) => [...prev, marker]);
+      const timerId = window.setTimeout(() => {
+        pingTimersRef.current.delete(id);
+        setActivePings((prev) => prev.filter((p) => p.id !== id));
+      }, 6000);
+      pingTimersRef.current.set(id, timerId);
+    },
+    []
+  );
+
+  useEffect(() => {
+    setPingDaisy(null);
+    setPingInvitePopover(null);
+    pingTimersRef.current.forEach((tid) => window.clearTimeout(tid));
+    pingTimersRef.current.clear();
+    setActivePings([]);
+  }, [currentRoomId]);
+
+  useEffect(() => {
+    return () => {
+      if (rightHoldTimerRef.current) {
+        window.clearTimeout(rightHoldTimerRef.current);
+        rightHoldTimerRef.current = null;
+      }
+      rightHoldCleanupRef.current?.();
+      rightHoldCleanupRef.current = null;
+      if (touchHoldTimerRef.current) {
+        window.clearTimeout(touchHoldTimerRef.current);
+        touchHoldTimerRef.current = null;
+      }
+      pingTimersRef.current.forEach((tid) => window.clearTimeout(tid));
+      pingTimersRef.current.clear();
+    };
+  }, []);
+
+  const {
+    onlineUsers,
+    visibleCursorUserIds,
+    cursorStore,
+    sendCursorMove,
+    sendCursorLeave,
+    getCursorPosition,
+    sendPingBroadcast,
+  } = useRoomPresence({
+    roomId: currentRoomId,
+    userId,
+    profile: myProfile,
+    userEmail,
+    roomMembers,
+    enabled: Boolean(!isOfflineDemo && userId && currentRoomId),
+    onPingReceived: (incoming) => {
+      spawnPingMarker(incoming.signal, incoming.x, incoming.y, {
+        user_id: incoming.user.user_id,
+        name: incoming.user.name,
+        color: incoming.user.color,
+      });
+    },
+  });
+
+  const absentRoomMembers = useMemo(() => {
+    if (!userId || isOfflineDemo) return [];
+    const onlineIds = new Set(onlineUsers.map((u) => u.user_id));
+    return roomMembers.filter((m) => m.id && m.id !== userId && !onlineIds.has(m.id));
+  }, [roomMembers, onlineUsers, userId, isOfflineDemo]);
+
+  const handleSelectPingSignal = useCallback(
+    (signal: PingSignalType) => {
+      const currentDaisy = pingDaisy;
+      setPingDaisy(null);
+      if (!currentDaisy || !currentRoomId || !userId || isOfflineDemo) return;
+
+      const selfName = getPersonLabel(
+        {
+          id: userId,
+          email: myProfile?.email || userEmail,
+          display_name: myProfile?.display_name,
+          nickname: myProfile?.nickname,
+          avatar_url: myProfile?.avatar_url,
+        },
+        t('common.member')
+      );
+
+      sendPingBroadcast(signal, currentDaisy.worldX, currentDaisy.worldY);
+      spawnPingMarker(signal, currentDaisy.worldX, currentDaisy.worldY, {
+        user_id: userId,
+        name: selfName,
+        color: userColor(userId),
+      });
+
+      if (absentRoomMembers.length > 0) {
+        setPingInvitePopover({
+          roomId: currentRoomId,
+          signal,
+          worldX: currentDaisy.worldX,
+          worldY: currentDaisy.worldY,
+        });
+      } else {
+        setPingInvitePopover(null);
+      }
+    },
+    [
+      pingDaisy,
+      currentRoomId,
+      userId,
+      isOfflineDemo,
+      myProfile,
+      userEmail,
+      t,
+      sendPingBroadcast,
+      spawnPingMarker,
+      absentRoomMembers.length,
+    ]
+  );
 
   // Load labels: system labels (owner_id is null) + user custom labels (owner_id = userId)
   const loadLabels = useCallback(async () => {
@@ -1640,33 +1845,6 @@ export const Canvas: React.FC<CanvasProps> = ({
     };
   }, [currentRoomId, isOfflineDemo, loadRoomComments]);
 
-  // Cards pulse highlight when used by agent
-  const [highlightedCardIds, setHighlightedCardIds] = useState<Set<string>>(new Set());
-  const highlightTimerRef = useRef<number | null>(null);
-
-  const handleAgentUsedCards = useCallback((cardIds: string[]) => {
-    if (!cardIds || !Array.isArray(cardIds) || cardIds.length === 0) return;
-    const currentRoomCardIds = new Set(cardsRef.current.map((c) => c.id));
-    const validIds = cardIds.filter((id) => currentRoomCardIds.has(id));
-    if (validIds.length === 0) return;
-
-    setHighlightedCardIds(new Set(validIds));
-    if (highlightTimerRef.current) {
-      window.clearTimeout(highlightTimerRef.current);
-    }
-    highlightTimerRef.current = window.setTimeout(() => {
-      setHighlightedCardIds(new Set());
-    }, 3200);
-  }, []);
-
-  useEffect(() => {
-    setHighlightedCardIds(new Set());
-    if (highlightTimerRef.current) {
-      window.clearTimeout(highlightTimerRef.current);
-      highlightTimerRef.current = null;
-    }
-  }, [currentRoomId]);
-
   // Share Room modal state
   const [showShareModal, setShowShareModal] = useState(false);
   const [newlyCreatedCardId, setNewlyCreatedCardId] = useState<string | null>(null);
@@ -1700,6 +1878,15 @@ export const Canvas: React.FC<CanvasProps> = ({
   const cardsContainerRef = useRef<HTMLDivElement>(null);
   const isTransitioningRef = useRef(false);
   const cameraAnimRef = useRef<number | null>(null);
+  const cameraAnimPromiseRef = useRef<Promise<void> | null>(null);
+  const cameraAnimResolveRef = useRef<(() => void) | null>(null);
+
+  const resolveCameraAnim = useCallback(() => {
+    const resolve = cameraAnimResolveRef.current;
+    cameraAnimResolveRef.current = null;
+    cameraAnimPromiseRef.current = null;
+    resolve?.();
+  }, []);
 
   const containerRef = useRef<HTMLDivElement>(null);
 
@@ -1718,6 +1905,106 @@ export const Canvas: React.FC<CanvasProps> = ({
   const [arrivalHighlightCardIds, setArrivalHighlightCardIds] = useState<Set<string>>(new Set());
   const [isReducedMotionArrival, setIsReducedMotionArrival] = useState(false);
   const arrivalHighlightTimerRef = useRef<number | null>(null);
+
+  // Unified focus highlight (2 soft pulses over 1400ms after camera finishes & DOM renders)
+  const [highlightedCardIds, setHighlightedCardIds] = useState<Set<string>>(new Set());
+  const highlightTimerRef = useRef<number | null>(null);
+  const flashSeqRef = useRef(0);
+
+  const flashCardAfterFocus = useCallback(
+    async (
+      target: string | string[],
+      options?: { selectAfter?: boolean; durationMs?: number }
+    ) => {
+      const rawIds = Array.isArray(target) ? target : [target];
+      const ids = Array.from(new Set(rawIds.filter(Boolean)));
+      if (ids.length === 0) return;
+
+      const seq = ++flashSeqRef.current;
+      const startRoomId = currentRoomIdRef.current;
+      const durationMs = options?.durationMs ?? 1400;
+      const selectAfter = Boolean(options?.selectAfter);
+
+      if (highlightTimerRef.current) {
+        window.clearTimeout(highlightTimerRef.current);
+        highlightTimerRef.current = null;
+      }
+      setHighlightedCardIds((prev) => (prev.size === 0 ? prev : new Set()));
+
+      // Wait for any active camera flight (Canvas.animateCameraTo or cameraController)
+      for (let i = 0; i < 3; i++) {
+        const animPromise = cameraAnimPromiseRef.current;
+        const controllerPromise = cameraController.waitForIdle();
+        await Promise.all([animPromise ?? Promise.resolve(), controllerPromise]);
+        if (flashSeqRef.current !== seq || currentRoomIdRef.current !== startRoomId) return;
+        if (!cameraAnimPromiseRef.current) break;
+      }
+
+      // Ensure target DOM node exists, then wait 2 animation frames for paint
+      const hasDomNode = () =>
+        ids.some((id) =>
+          Boolean(
+            document.querySelector(`[data-card-id="${id}"], [data-sticker-id="${id}"]`)
+          )
+        );
+
+      for (let attempt = 0; attempt < 10; attempt++) {
+        if (hasDomNode()) break;
+        await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+        if (flashSeqRef.current !== seq || currentRoomIdRef.current !== startRoomId) return;
+      }
+
+      await new Promise<void>((resolve) => {
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => {
+            resolve();
+          });
+        });
+      });
+      if (flashSeqRef.current !== seq || currentRoomIdRef.current !== startRoomId) return;
+
+      if (arrivalHighlightTimerRef.current) {
+        window.clearTimeout(arrivalHighlightTimerRef.current);
+        arrivalHighlightTimerRef.current = null;
+      }
+      setArrivalHighlightCardIds((prev) => (prev.size === 0 ? prev : new Set()));
+
+      setHighlightedCardIds(new Set(ids));
+
+      highlightTimerRef.current = window.setTimeout(() => {
+        highlightTimerRef.current = null;
+        if (flashSeqRef.current !== seq || currentRoomIdRef.current !== startRoomId) {
+          return;
+        }
+        setHighlightedCardIds(new Set());
+        if (selectAfter) {
+          setSelectedCardIds(new Set(ids));
+          setSelectedCardId(ids[0] ?? null);
+        }
+      }, durationMs);
+    },
+    []
+  );
+
+  const handleAgentUsedCards = useCallback(
+    (cardIds: string[]) => {
+      if (!cardIds || !Array.isArray(cardIds) || cardIds.length === 0) return;
+      const currentRoomCardIds = new Set(cardsRef.current.map((c) => c.id));
+      const validIds = cardIds.filter((id) => currentRoomCardIds.has(id));
+      if (validIds.length === 0) return;
+      void flashCardAfterFocus(validIds);
+    },
+    [flashCardAfterFocus]
+  );
+
+  useEffect(() => {
+    flashSeqRef.current += 1;
+    setHighlightedCardIds(new Set());
+    if (highlightTimerRef.current) {
+      window.clearTimeout(highlightTimerRef.current);
+      highlightTimerRef.current = null;
+    }
+  }, [currentRoomId]);
 
   const [isCanvasFlashing, setIsCanvasFlashing] = useState(false);
   const canvasFlashTimerRef = useRef<number | null>(null);
@@ -2266,13 +2553,41 @@ export const Canvas: React.FC<CanvasProps> = ({
       const root = offlineRoomsRef.current[0];
       setUserRootRoomId(root.id);
       setRoomsCache({ [root.id]: root });
-      let savedRoomId: string | null = null;
-      try {
-        const urlParams = new URLSearchParams(window.location.search);
-        savedRoomId = urlParams.get('room') || localStorage.getItem('simpleteam_active_room_demo');
-      } catch {}
-      const targetRoom = savedRoomId && offlineRoomsRef.current.find((r) => r.id === savedRoomId);
-      const startRoomId = initialFocusTarget?.roomId || (targetRoom ? targetRoom.id : root.id);
+
+      const urlLink = parseRoomLinkFromUrl();
+      if (urlLink) {
+        clearPendingRoomLink();
+      }
+      const pendingLink = !urlLink && !initialFocusTarget ? consumePendingRoomLink() : null;
+      const explicitLink = !initialFocusTarget ? (urlLink || pendingLink) : null;
+
+      let startRoomId = root.id;
+      if (initialFocusTarget?.roomId) {
+        startRoomId = initialFocusTarget.roomId;
+      } else if (explicitLink) {
+        const linkedRoom = offlineRoomsRef.current.find((r) => r.id === explicitLink.roomId);
+        if (linkedRoom) {
+          startRoomId = linkedRoom.id;
+          if (explicitLink.cardId) {
+            pendingLinkCardRef.current = { roomId: linkedRoom.id, cardId: explicitLink.cardId };
+          } else {
+            removeCardParamFromUrl();
+          }
+        } else {
+          startRoomId = root.id;
+          removeCardParamFromUrl();
+          showLinkAccessBanner();
+        }
+      } else {
+        try {
+          const savedRoomId = localStorage.getItem('simpleteam_active_room_demo');
+          const targetRoom = savedRoomId && offlineRoomsRef.current.find((r) => r.id === savedRoomId);
+          if (targetRoom) {
+            startRoomId = targetRoom.id;
+          }
+        } catch {}
+      }
+
       setCurrentRoomId(startRoomId);
       applyRoomCamera(startRoomId, offlineCardsRef.current.filter((c) => c.room_id === startRoomId));
       setLoadingRoom(false);
@@ -2317,24 +2632,59 @@ export const Canvas: React.FC<CanvasProps> = ({
           setUserRootRoomId(rootData.id);
           setRoomsCache((prev) => ({ ...prev, [rootData.id]: rootData }));
 
-          // Check if a specific room was requested via URL query (?room=...), hash (#room=...), or localStorage
+          const urlLink = parseRoomLinkFromUrl();
+          if (urlLink) {
+            clearPendingRoomLink();
+          }
+          const pendingLink = !urlLink && !initialFocusTarget ? consumePendingRoomLink() : null;
+          const explicitLink = !initialFocusTarget ? (urlLink || pendingLink) : null;
+
           let savedRoomId: string | null = null;
-          try {
-            const urlParams = new URLSearchParams(window.location.search);
-            savedRoomId = urlParams.get('room');
-            if (!savedRoomId && window.location.hash) {
-              const hashMatch = window.location.hash.match(/room=([a-zA-Z0-9_-]+)/);
-              if (hashMatch) savedRoomId = hashMatch[1];
-            }
-            if (!savedRoomId) {
+          if (!explicitLink && !initialFocusTarget) {
+            try {
               savedRoomId = localStorage.getItem(`simpleteam_active_room_${userId}`);
+            } catch {}
+          }
+
+          let targetRoomId = initialFocusTarget?.roomId || explicitLink?.roomId || savedRoomId || rootData.id;
+
+          if (explicitLink) {
+            if (explicitLink.roomId === rootData.id) {
+              targetRoomId = rootData.id;
+              if (explicitLink.cardId) {
+                pendingLinkCardRef.current = { roomId: rootData.id, cardId: explicitLink.cardId };
+              } else {
+                removeCardParamFromUrl();
+              }
+            } else {
+              try {
+                const { data: targetRoom, error: targetRoomErr } = await supabase
+                  .from('rooms')
+                  .select('id, title, owner_id, parent_card_id')
+                  .eq('id', explicitLink.roomId)
+                  .maybeSingle();
+
+                if (!targetRoomErr && targetRoom) {
+                  setRoomsCache((prev) => ({ ...prev, [targetRoom.id]: targetRoom }));
+                  targetRoomId = targetRoom.id;
+                  if (explicitLink.cardId) {
+                    pendingLinkCardRef.current = { roomId: targetRoom.id, cardId: explicitLink.cardId };
+                  } else {
+                    removeCardParamFromUrl();
+                  }
+                } else {
+                  targetRoomId = rootData.id;
+                  removeCardParamFromUrl();
+                  if (isMounted) showLinkAccessBanner();
+                }
+              } catch {
+                targetRoomId = rootData.id;
+                removeCardParamFromUrl();
+                if (isMounted) showLinkAccessBanner();
+              }
             }
-          } catch {}
-
-          let targetRoomId = initialFocusTarget?.roomId || savedRoomId || rootData.id;
-
-          // If targetRoomId is not root, verify if room exists and fetch its record to cache
-          if (targetRoomId !== rootData.id) {
+          } else if (targetRoomId !== rootData.id) {
+            // Verify saved/focus room exists and fetch its record to cache
             try {
               const { data: targetRoom, error: targetRoomErr } = await supabase
                 .from('rooms')
@@ -2352,8 +2702,10 @@ export const Canvas: React.FC<CanvasProps> = ({
             }
           }
 
-          setCurrentRoomId(targetRoomId);
-          applyRoomCamera(targetRoomId);
+          if (isMounted) {
+            setCurrentRoomId(targetRoomId);
+            applyRoomCamera(targetRoomId);
+          }
         } else if (!rootData && isMounted) {
           console.warn('User root room with owner_id was not found for userId:', userId);
         }
@@ -2369,7 +2721,7 @@ export const Canvas: React.FC<CanvasProps> = ({
     return () => {
       isMounted = false;
     };
-  }, [isOfflineDemo, userId, applyRoomCamera]);
+  }, [isOfflineDemo, userId, applyRoomCamera, showLinkAccessBanner]);
 
   // Keep URL query param (?room=...) and localStorage in sync with currentRoomId
   useEffect(() => {
@@ -3006,35 +3358,72 @@ export const Canvas: React.FC<CanvasProps> = ({
         if (focusIds.length > 0) {
           setSelectedCardIds(new Set(focusIds));
           setSelectedCardId(focusIds[0] || null);
-          setTimeout(() => {
+          requestAnimationFrame(() => {
+            if (currentRoomIdRef.current !== targetRoomId) return;
             triggerCardPositionAnimation(focusIds);
-            cameraController.flyToCards(focusIds, { force: false });
-          }, 80);
+            cameraController.flyToCards(focusIds, { force: false, skipArrivalHighlight: true });
+            void flashCardAfterFocus(focusIds);
+          });
         } else if (!loadSavedCamera(targetRoomId)) {
           setCameraTransform(calculateHomeView(computeEffectiveLayout(roomCards, measuredHeightsRef.current)), { commitNow: true });
         }
+      } else if (pendingLinkCardRef.current && pendingLinkCardRef.current.roomId === targetRoomId) {
+        const linkReq = pendingLinkCardRef.current;
+        pendingLinkCardRef.current = null;
+        removeCardParamFromUrl();
+        const target = roomCards.find((c) => c.id === linkReq.cardId) || null;
+        if (target) {
+          setSelectedCardIds(new Set());
+          setSelectedCardId(null);
+          requestAnimationFrame(() => {
+            if (currentRoomIdRef.current !== targetRoomId) return;
+            const effectiveTarget = effectiveCardsRef.current.find((c) => c.id === target.id) || target;
+            handleFocusOnCard(effectiveTarget);
+            void flashCardAfterFocus(target.id, { selectAfter: true });
+          });
+        } else {
+          showToast(t('roomLinks.cardNotFound'));
+          if (!loadSavedCamera(targetRoomId)) {
+            setCameraTransform(calculateHomeView(computeEffectiveLayout(roomCards, measuredHeightsRef.current)), { commitNow: true });
+          }
+        }
+      } else if (pendingPingFocusRef.current && pendingPingFocusRef.current.roomId === targetRoomId) {
+        const pingReq = pendingPingFocusRef.current;
+        pendingPingFocusRef.current = null;
+        requestAnimationFrame(() => {
+          if (currentRoomIdRef.current !== targetRoomId) return;
+          const vw = containerRef.current?.clientWidth || window.innerWidth || 1200;
+          const vh = containerRef.current?.clientHeight || window.innerHeight || 800;
+          const targetScale = Math.min(Math.max(transformRef.current.scale, 0.8), 1.25);
+          setCameraTransform(
+            {
+              x: Math.round((vw / 2 - pingReq.x * targetScale) * 10) / 10,
+              y: Math.round((vh / 2 - pingReq.y * targetScale) * 10) / 10,
+              scale: targetScale,
+            },
+            { commitNow: true }
+          );
+          spawnPingMarker(pingReq.signal, pingReq.x, pingReq.y, pingReq.author);
+        });
       } else if (pendingCardFocusRef.current) {
         const target = pendingCardFocusRef.current;
         pendingCardFocusRef.current = null;
         const shouldHighlight = pendingHighlightCardIdRef.current === target.id;
         if (shouldHighlight) {
           pendingHighlightCardIdRef.current = null;
-          setSelectedCardIds(new Set([target.id]));
+          setSelectedCardIds(new Set());
+          setSelectedCardId(null);
+        } else {
+          setSelectedCardId(target.id);
         }
-        setSelectedCardId(target.id);
-        setTimeout(() => {
-          handleFocusOnCard(target);
+        requestAnimationFrame(() => {
+          if (currentRoomIdRef.current !== targetRoomId) return;
+          const effectiveTarget = effectiveCardsRef.current.find((c) => c.id === target.id) || target;
+          handleFocusOnCard(effectiveTarget);
           if (shouldHighlight) {
-            setHighlightedCardIds(new Set([target.id]));
-            if (highlightTimerRef.current) {
-              window.clearTimeout(highlightTimerRef.current);
-            }
-            highlightTimerRef.current = window.setTimeout(() => {
-              setHighlightedCardIds(new Set());
-              highlightTimerRef.current = null;
-            }, 1500);
+            void flashCardAfterFocus(target.id, { selectAfter: true });
           }
-        }, 80);
+        });
       } else if (!loadSavedCamera(targetRoomId)) {
         setCameraTransform(calculateHomeView(computeEffectiveLayout(roomCards, measuredHeightsRef.current)), { commitNow: true });
       }
@@ -3063,6 +3452,10 @@ export const Canvas: React.FC<CanvasProps> = ({
 
         if (error) {
           console.error('Error fetching cards for room:', error);
+          if (pendingLinkCardRef.current && pendingLinkCardRef.current.roomId === targetRoomId) {
+            pendingLinkCardRef.current = null;
+            removeCardParamFromUrl();
+          }
           setIsRoomLoading(false);
         } else if (data) {
           setCards((prev) => {
@@ -3177,42 +3570,82 @@ export const Canvas: React.FC<CanvasProps> = ({
             if (focusIds.length > 0) {
               setSelectedCardIds(new Set(focusIds));
               setSelectedCardId(focusIds[0] || null);
-              setTimeout(() => {
+              requestAnimationFrame(() => {
+                if (currentRoomIdRef.current !== targetRoomId) return;
                 triggerCardPositionAnimation(focusIds);
-                cameraController.flyToCards(focusIds, { force: false });
-              }, 80);
+                cameraController.flyToCards(focusIds, { force: false, skipArrivalHighlight: true });
+                void flashCardAfterFocus(focusIds);
+              });
             } else if (!loadSavedCamera(targetRoomId)) {
               setCameraTransform(calculateHomeView(computeEffectiveLayout(data, measuredHeightsRef.current)), { commitNow: true });
             }
+          } else if (pendingLinkCardRef.current && pendingLinkCardRef.current.roomId === targetRoomId) {
+            const linkReq = pendingLinkCardRef.current;
+            pendingLinkCardRef.current = null;
+            removeCardParamFromUrl();
+            const target = data.find((c: Card) => c.id === linkReq.cardId) || null;
+            if (target) {
+              setSelectedCardIds(new Set());
+              setSelectedCardId(null);
+              requestAnimationFrame(() => {
+                if (currentRoomIdRef.current !== targetRoomId) return;
+                const effectiveTarget = effectiveCardsRef.current.find((c) => c.id === target.id) || target;
+                handleFocusOnCard(effectiveTarget);
+                void flashCardAfterFocus(target.id, { selectAfter: true });
+              });
+            } else {
+              showToast(t('roomLinks.cardNotFound'));
+              if (!loadSavedCamera(targetRoomId)) {
+                setCameraTransform(calculateHomeView(computeEffectiveLayout(data, measuredHeightsRef.current)), { commitNow: true });
+              }
+            }
+          } else if (pendingPingFocusRef.current && pendingPingFocusRef.current.roomId === targetRoomId) {
+            const pingReq = pendingPingFocusRef.current;
+            pendingPingFocusRef.current = null;
+            requestAnimationFrame(() => {
+              if (currentRoomIdRef.current !== targetRoomId) return;
+              const vw = containerRef.current?.clientWidth || window.innerWidth || 1200;
+              const vh = containerRef.current?.clientHeight || window.innerHeight || 800;
+              const targetScale = Math.min(Math.max(transformRef.current.scale, 0.8), 1.25);
+              setCameraTransform(
+                {
+                  x: Math.round((vw / 2 - pingReq.x * targetScale) * 10) / 10,
+                  y: Math.round((vh / 2 - pingReq.y * targetScale) * 10) / 10,
+                  scale: targetScale,
+                },
+                { commitNow: true }
+              );
+              spawnPingMarker(pingReq.signal, pingReq.x, pingReq.y, pingReq.author);
+            });
           } else if (pendingCardFocusRef.current) {
             const target = pendingCardFocusRef.current;
             pendingCardFocusRef.current = null;
             const shouldHighlight = pendingHighlightCardIdRef.current === target.id;
             if (shouldHighlight) {
               pendingHighlightCardIdRef.current = null;
-              setSelectedCardIds(new Set([target.id]));
+              setSelectedCardIds(new Set());
+              setSelectedCardId(null);
+            } else {
+              setSelectedCardId(target.id);
             }
-            setSelectedCardId(target.id);
-            setTimeout(() => {
+            requestAnimationFrame(() => {
+              if (currentRoomIdRef.current !== targetRoomId) return;
               const effectiveTarget = effectiveCardsRef.current.find((c) => c.id === target.id) || target;
               handleFocusOnCard(effectiveTarget);
               if (shouldHighlight) {
-                setHighlightedCardIds(new Set([target.id]));
-                if (highlightTimerRef.current) {
-                  window.clearTimeout(highlightTimerRef.current);
-                }
-                highlightTimerRef.current = window.setTimeout(() => {
-                  setHighlightedCardIds(new Set());
-                  highlightTimerRef.current = null;
-                }, 1500);
+                void flashCardAfterFocus(target.id, { selectAfter: true });
               }
-            }, 80);
+            });
           } else if (!loadSavedCamera(targetRoomId)) {
             setCameraTransform(calculateHomeView(computeEffectiveLayout(data, measuredHeightsRef.current)), { commitNow: true });
           }
         }
       } catch (err) {
         console.error('Unexpected error fetching cards:', err);
+        if (pendingLinkCardRef.current && pendingLinkCardRef.current.roomId === targetRoomId) {
+          pendingLinkCardRef.current = null;
+          removeCardParamFromUrl();
+        }
         if (isMounted && currentRoomIdRef.current === targetRoomId && roomLoadSeqRef.current === loadSeq) {
           setIsRoomLoading(false);
         }
@@ -5135,12 +5568,66 @@ export const Canvas: React.FC<CanvasProps> = ({
       return;
     }
 
+    // Right mouse button hold (>180ms) on empty canvas opens Ping Daisy Menu
+    if (e.button === 2) {
+      if (rightHoldTimerRef.current) {
+        window.clearTimeout(rightHoldTimerRef.current);
+        rightHoldTimerRef.current = null;
+      }
+      rightHoldCleanupRef.current?.();
+      rightHoldCleanupRef.current = null;
+
+      if (!isSnapshotMode && !isOfflineDemo && userId && currentRoomId) {
+        const startX = e.clientX;
+        const startY = e.clientY;
+        const rect = containerRef.current?.getBoundingClientRect();
+        const localX = rect ? startX - rect.left : startX;
+        const localY = rect ? startY - rect.top : startY;
+        const tr = transformRef.current;
+        const worldX = (localX - tr.x) / tr.scale;
+        const worldY = (localY - tr.y) / tr.scale;
+
+        const cancelRightHold = () => {
+          if (rightHoldTimerRef.current) {
+            window.clearTimeout(rightHoldTimerRef.current);
+            rightHoldTimerRef.current = null;
+          }
+          window.removeEventListener('pointerup', cancelRightHold);
+          window.removeEventListener('pointercancel', cancelRightHold);
+          window.removeEventListener('blur', cancelRightHold);
+          rightHoldCleanupRef.current = null;
+        };
+
+        rightHoldCleanupRef.current = cancelRightHold;
+        window.addEventListener('pointerup', cancelRightHold);
+        window.addEventListener('pointercancel', cancelRightHold);
+        window.addEventListener('blur', cancelRightHold);
+
+        rightHoldTimerRef.current = window.setTimeout(() => {
+          rightHoldTimerRef.current = null;
+          window.removeEventListener('pointerup', cancelRightHold);
+          window.removeEventListener('pointercancel', cancelRightHold);
+          window.removeEventListener('blur', cancelRightHold);
+          rightHoldCleanupRef.current = null;
+          setPingDaisy({
+            screenX: startX,
+            screenY: startY,
+            worldX,
+            worldY,
+            mode: 'mouse',
+          });
+        }, 180);
+      }
+      return;
+    }
+
     // Cancel in-flight programmatic camera animation if user begins manual pan
     cameraController.cancel();
     if (cameraAnimRef.current) {
       cancelAnimationFrame(cameraAnimRef.current);
       cameraAnimRef.current = null;
     }
+    resolveCameraAnim();
 
     // Active Sticker Tool: drag frame or simple click creates sticker
     if (activeTool === 'sticker') {
@@ -5437,20 +5924,49 @@ export const Canvas: React.FC<CanvasProps> = ({
     window.addEventListener('pointercancel', handlePointerUp);
   };
 
+  const lastTouchAtRef = useRef<number>(0);
+
   const handleCanvasPointerMove = useCallback(
     (e: React.PointerEvent) => {
-      if (draggingCardIdsRef.current.size > 0 || panStartRef.current) {
-        if (hoveredStickerIdRef.current !== null) {
-          setHoveredStickerId(null);
-        }
-        return;
-      }
       const targetEl = e.target as HTMLElement | null;
       const isOnCanvasSurface = Boolean(
         targetEl === containerRef.current ||
           targetEl?.dataset?.canvasBg === 'true' ||
           cardsContainerRef.current?.contains(targetEl)
       );
+
+      // Broadcast world cursor only for non-touch pointers moving over the canvas
+      const isTouchInput =
+        e.pointerType === 'touch' ||
+        Date.now() - lastTouchAtRef.current < 800 ||
+        (typeof window !== 'undefined' &&
+          window.matchMedia?.('(hover: none) and (pointer: coarse)')?.matches &&
+          e.pointerType !== 'pen');
+
+      if (!isTouchInput) {
+        if (
+          isOnCanvasSurface ||
+          draggingCardIdsRef.current.size > 0 ||
+          Boolean(panStartRef.current)
+        ) {
+          const rect = containerRef.current?.getBoundingClientRect();
+          const clientX = rect ? e.clientX - rect.left : e.clientX;
+          const clientY = rect ? e.clientY - rect.top : e.clientY;
+          const tr = transformRef.current;
+          const worldX = (clientX - tr.x) / tr.scale;
+          const worldY = (clientY - tr.y) / tr.scale;
+          sendCursorMove(worldX, worldY);
+        } else {
+          sendCursorLeave();
+        }
+      }
+
+      if (draggingCardIdsRef.current.size > 0 || panStartRef.current) {
+        if (hoveredStickerIdRef.current !== null) {
+          setHoveredStickerId(null);
+        }
+        return;
+      }
       if (!isOnCanvasSurface) {
         if (hoveredStickerIdRef.current !== null) {
           setHoveredStickerId(null);
@@ -5465,23 +5981,62 @@ export const Canvas: React.FC<CanvasProps> = ({
         setHoveredStickerId(nextId);
       }
     },
-    [findStickerAtCanvasCoords]
+    [findStickerAtCanvasCoords, sendCursorMove, sendCursorLeave]
   );
 
   const handleCanvasPointerLeave = useCallback(() => {
+    sendCursorLeave();
     if (hoveredStickerIdRef.current !== null) {
       setHoveredStickerId(null);
     }
-  }, []);
+  }, [sendCursorLeave]);
 
   const handleTouchStart = (e: React.TouchEvent) => {
+    lastTouchAtRef.current = Date.now();
     cameraController.cancel();
     for (let i = 0; i < e.changedTouches.length; i++) {
       const t = e.changedTouches[i];
       touchPointersRef.current.set(t.identifier, { x: t.clientX, y: t.clientY });
     }
 
-    if (touchPointersRef.current.size === 2) {
+    if (touchHoldTimerRef.current) {
+      window.clearTimeout(touchHoldTimerRef.current);
+      touchHoldTimerRef.current = null;
+    }
+    touchHoldStartPosRef.current = null;
+
+    if (touchPointersRef.current.size === 1 && e.touches.length === 1) {
+      const target = e.target as HTMLElement | null;
+      const isEmptyCanvas = Boolean(
+        target && (target === containerRef.current || target.dataset.canvasBg === 'true')
+      );
+      if (isEmptyCanvas && !isSnapshotMode && !isOfflineDemo && userId && currentRoomId) {
+        const touch = e.touches[0];
+        const startX = touch.clientX;
+        const startY = touch.clientY;
+        const rect = containerRef.current?.getBoundingClientRect();
+        const localX = rect ? startX - rect.left : startX;
+        const localY = rect ? startY - rect.top : startY;
+        const tr = transformRef.current;
+        const worldX = (localX - tr.x) / tr.scale;
+        const worldY = (localY - tr.y) / tr.scale;
+
+        touchHoldStartPosRef.current = { x: startX, y: startY };
+        touchHoldTimerRef.current = window.setTimeout(() => {
+          touchHoldTimerRef.current = null;
+          touchHoldStartPosRef.current = null;
+          panStartRef.current = null;
+          setIsPanning(false);
+          setPingDaisy({
+            screenX: startX,
+            screenY: startY,
+            worldX,
+            worldY,
+            mode: 'touch',
+          });
+        }, 500);
+      }
+    } else if (touchPointersRef.current.size === 2) {
       const touches = Array.from(touchPointersRef.current.values()) as Array<{ x: number; y: number }>;
       const dist = Math.hypot(touches[0].x - touches[1].x, touches[0].y - touches[1].y);
       initialPinchDistRef.current = dist;
@@ -5494,9 +6049,30 @@ export const Canvas: React.FC<CanvasProps> = ({
   };
 
   const handleTouchMove = (e: React.TouchEvent) => {
+    lastTouchAtRef.current = Date.now();
     for (let i = 0; i < e.changedTouches.length; i++) {
       const t = e.changedTouches[i];
       touchPointersRef.current.set(t.identifier, { x: t.clientX, y: t.clientY });
+    }
+
+    if (touchHoldTimerRef.current) {
+      if (touchPointersRef.current.size >= 2) {
+        window.clearTimeout(touchHoldTimerRef.current);
+        touchHoldTimerRef.current = null;
+        touchHoldStartPosRef.current = null;
+      } else if (e.touches.length === 1 && touchHoldStartPosRef.current) {
+        const touch = e.touches[0];
+        if (
+          Math.hypot(
+            touch.clientX - touchHoldStartPosRef.current.x,
+            touch.clientY - touchHoldStartPosRef.current.y
+          ) > 10
+        ) {
+          window.clearTimeout(touchHoldTimerRef.current);
+          touchHoldTimerRef.current = null;
+          touchHoldStartPosRef.current = null;
+        }
+      }
     }
 
     if (touchPointersRef.current.size === 2 && initialPinchDistRef.current && initialPinchCenterRef.current) {
@@ -5518,6 +6094,11 @@ export const Canvas: React.FC<CanvasProps> = ({
   };
 
   const handleTouchEnd = (e: React.TouchEvent) => {
+    if (touchHoldTimerRef.current) {
+      window.clearTimeout(touchHoldTimerRef.current);
+      touchHoldTimerRef.current = null;
+    }
+    touchHoldStartPosRef.current = null;
     for (let i = 0; i < e.changedTouches.length; i++) {
       touchPointersRef.current.delete(e.changedTouches[i].identifier);
     }
@@ -5536,12 +6117,14 @@ export const Canvas: React.FC<CanvasProps> = ({
 
   // Smooth camera animation using the same cubic-bezier easing curve
   const animateCameraTo = useCallback(
-    (target: CanvasTransform, duration = 400) => {
+    (target: CanvasTransform, duration = 400): Promise<void> => {
       // 1. Cancel running camera RAF animation
+      cameraController.cancel();
       if (cameraAnimRef.current) {
         cancelAnimationFrame(cameraAnimRef.current);
         cameraAnimRef.current = null;
       }
+      resolveCameraAnim();
 
       // 2. Programmatic camera animation completely decouples from manual drag state
       panStartRef.current = null;
@@ -5553,12 +6136,19 @@ export const Canvas: React.FC<CanvasProps> = ({
         typeof window !== 'undefined' &&
         window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
-      if (prefersReducedMotion) {
-        setCameraTransform(target, { commitNow: true });
-        return;
+      const start = { ...transformRef.current };
+      const isAlreadyAtTarget =
+        Math.abs(start.x - target.x) < 0.5 &&
+        Math.abs(start.y - target.y) < 0.5 &&
+        Math.abs(start.scale - target.scale) < 0.002;
+
+      if (prefersReducedMotion || isAlreadyAtTarget) {
+        if (!isAlreadyAtTarget) {
+          setCameraTransform(target, { commitNow: true });
+        }
+        return Promise.resolve();
       }
 
-      const start = { ...transformRef.current };
       const startTime = performance.now();
 
       // Cubic-bezier(0.32, 0.72, 0, 1) approximation function
@@ -5567,6 +6157,11 @@ export const Canvas: React.FC<CanvasProps> = ({
         // At t=0 -> 0, at t=1 -> 1, fast gentle decelerating curve:
         return 1 - Math.pow(1 - t, 3.2);
       };
+
+      const animPromise = new Promise<void>((resolve) => {
+        cameraAnimResolveRef.current = resolve;
+      });
+      cameraAnimPromiseRef.current = animPromise;
 
       const step = (now: number) => {
         const elapsed = now - startTime;
@@ -5577,22 +6172,24 @@ export const Canvas: React.FC<CanvasProps> = ({
         const currentY = start.y + (target.y - start.y) * eased;
         const currentScale = start.scale + (target.scale - start.scale) * eased;
 
-        setCameraTransform({
-          x: Math.round(currentX * 10) / 10,
-          y: Math.round(currentY * 10) / 10,
-          scale: currentScale,
-        });
-
         if (progress < 1) {
+          setCameraTransform({
+            x: Math.round(currentX * 10) / 10,
+            y: Math.round(currentY * 10) / 10,
+            scale: currentScale,
+          });
           cameraAnimRef.current = requestAnimationFrame(step);
         } else {
           cameraAnimRef.current = null;
+          setCameraTransform(target, { commitNow: true });
+          resolveCameraAnim();
         }
       };
 
       cameraAnimRef.current = requestAnimationFrame(step);
+      return animPromise;
     },
-    [setCameraTransform]
+    [setCameraTransform, resolveCameraAnim]
   );
 
   // Key H - "Show All" (Fit all cards in current room with ~10% margin)
@@ -5659,14 +6256,16 @@ export const Canvas: React.FC<CanvasProps> = ({
     (cardId: string) => {
       const targetCard = effectiveCards.find((c) => c.id === cardId);
       if (targetCard) {
-        setSelectedCardId(targetCard.id);
+        setSelectedCardIds(new Set());
+        setSelectedCardId(null);
         handleFocusOnCard(targetCard);
+        void flashCardAfterFocus(targetCard.id, { selectAfter: true });
       }
     },
-    [effectiveCards, handleFocusOnCard]
+    [effectiveCards, handleFocusOnCard, flashCardAfterFocus]
   );
 
-  // Focus camera on a comment-linked card/sticker: close panel, center without reserve, select, highlight 1.5s
+  // Focus camera on a comment-linked card/sticker: close panel, center without reserve, flash 1400ms, then select
   const handleFocusCommentCard = useCallback(
     (cardId: string) => {
       const targetCard = effectiveCards.find((c) => c.id === cardId);
@@ -5674,6 +6273,8 @@ export const Canvas: React.FC<CanvasProps> = ({
 
       setShowCommentsPanel(false);
       setCommentFocusCardId(null);
+      setSelectedCardIds(new Set());
+      setSelectedCardId(null);
 
       const cardWidth = targetCard.width || 240;
       const cardHeight = targetCard.height || 160;
@@ -5690,25 +6291,15 @@ export const Canvas: React.FC<CanvasProps> = ({
       );
       const targetScale = targetCard.type === 'sticker' ? fitScale : 1.15;
 
-      animateCameraTo({
+      void animateCameraTo({
         x: visibleCenterX - cardCenterX * targetScale,
         y: viewportH / 2 - cardCenterY * targetScale,
         scale: targetScale,
       });
 
-      setSelectedCardIds(new Set([cardId]));
-      setSelectedCardId(cardId);
-
-      setHighlightedCardIds(new Set([cardId]));
-      if (highlightTimerRef.current) {
-        window.clearTimeout(highlightTimerRef.current);
-      }
-      highlightTimerRef.current = window.setTimeout(() => {
-        setHighlightedCardIds(new Set());
-        highlightTimerRef.current = null;
-      }, 1500);
+      void flashCardAfterFocus(cardId, { selectAfter: true });
     },
-    [effectiveCards, animateCameraTo]
+    [effectiveCards, animateCameraTo, flashCardAfterFocus]
   );
 
   const handleApplyCommentTranslations = useCallback(
@@ -5929,6 +6520,22 @@ export const Canvas: React.FC<CanvasProps> = ({
     return Array.from(ids).filter((id) => cards.some((c) => c.id === id));
   }, [selectedCardIds, selectedCardId, cards]);
 
+  const handleFlyToAgentCards = useCallback(
+    (cardIds: string[]) => {
+      const validIds = (cardIds || []).filter((id) =>
+        effectiveCardsRef.current.some((c) => c.id === id)
+      );
+      if (validIds.length === 0) return;
+      triggerCardPositionAnimation(validIds);
+      cameraController.flyToCards(validIds, {
+        force: false,
+        skipArrivalHighlight: true,
+      });
+      void flashCardAfterFocus(validIds);
+    },
+    [flashCardAfterFocus, triggerCardPositionAnimation]
+  );
+
   // Apply agent client actions (select_cards, focus, translate etc.)
   const handleApplyClientActions = useCallback(
     (
@@ -5978,7 +6585,8 @@ export const Canvas: React.FC<CanvasProps> = ({
           const rawCardIds = Array.isArray(act.card_ids) ? act.card_ids : [];
           if (rawCardIds.length > 0) {
             triggerCardPositionAnimation(rawCardIds);
-            cameraController.flyToCards(rawCardIds, { force: false });
+            cameraController.flyToCards(rawCardIds, { force: false, skipArrivalHighlight: true });
+            void flashCardAfterFocus(rawCardIds);
           }
         } else if (act.type === 'select') {
           // If user has already navigated to a different room, do nothing
@@ -6040,10 +6648,10 @@ export const Canvas: React.FC<CanvasProps> = ({
         }
       }
     },
-    [animateCameraTo, i18n.language, triggerCardPositionAnimation, userId]
+    [animateCameraTo, flashCardAfterFocus, i18n.language, triggerCardPositionAnimation, userId]
   );
 
-  // Navigate from "My Tasks" screen directly to a card's room and focus on the card (and optionally checklist item)
+  // Navigate from "My Tasks" / Gantt screen directly to a card's room and focus on the card (and optionally checklist item)
   const handleNavigateFromTaskToCard = useCallback(
     async (targetCard: Card, subtaskTarget?: { listId?: string | null; itemId?: string | null }) => {
       // 1. Resolve room breadcrumbs using the shared hierarchy resolver
@@ -6063,9 +6671,6 @@ export const Canvas: React.FC<CanvasProps> = ({
       setBreadcrumbs(trail);
       const historyStack = trail.slice(0, -1).map((item) => item.roomId);
       setRoomHistory(historyStack);
-
-      // 4. Select and focus on the target card
-      setSelectedCardId(targetCard.id);
 
       // Ensure long checklist (>40 items) expands if target item is beyond index 39
       if (subtaskTarget?.listId && subtaskTarget?.itemId) {
@@ -6099,16 +6704,30 @@ export const Canvas: React.FC<CanvasProps> = ({
       };
 
       if (currentRoomIdRef.current === targetCard.room_id) {
-        handleFocusOnCard(targetCard);
+        const resolvedTarget =
+          effectiveCardsRef.current.find((c) => c.id === targetCard.id) || targetCard;
+        setSelectedCardIds(new Set());
+        setSelectedCardId(null);
+        handleFocusOnCard(resolvedTarget);
+        void flashCardAfterFocus(resolvedTarget.id, { selectAfter: true });
         triggerSubtaskHighlight(120);
       } else {
         pendingCardFocusRef.current = targetCard;
+        pendingHighlightCardIdRef.current = targetCard.id;
         saveCurrentCameraNow();
         switchToRoom(targetCard.room_id, false);
         triggerSubtaskHighlight(350);
       }
     },
-    [isOfflineDemo, roomsCache, handleFocusOnCard, switchToRoom, saveCurrentCameraNow, userId]
+    [
+      isOfflineDemo,
+      roomsCache,
+      handleFocusOnCard,
+      flashCardAfterFocus,
+      switchToRoom,
+      saveCurrentCameraNow,
+      userId,
+    ]
   );
 
   // Navigate from Notifications dropdown to comment, card/subtask, or room
@@ -6148,17 +6767,6 @@ export const Canvas: React.FC<CanvasProps> = ({
         setRoomHistory(trail.slice(0, -1).map((item) => item.roomId));
         saveCurrentCameraNow();
         switchToRoom(targetRoomId, false);
-      };
-
-      const triggerHighlightPulse = (cardId: string) => {
-        setHighlightedCardIds(new Set([cardId]));
-        if (highlightTimerRef.current) {
-          window.clearTimeout(highlightTimerRef.current);
-        }
-        highlightTimerRef.current = window.setTimeout(() => {
-          setHighlightedCardIds(new Set());
-          highlightTimerRef.current = null;
-        }, 1500);
       };
 
       try {
@@ -6309,10 +6917,10 @@ export const Canvas: React.FC<CanvasProps> = ({
           if (currentRoomIdRef.current === targetRoomId) {
             const effectiveCard =
               effectiveCardsRef.current.find((c) => c.id === cardRow.id) || cardRow;
-            setSelectedCardIds(new Set([cardRow.id]));
-            setSelectedCardId(cardRow.id);
+            setSelectedCardIds(new Set());
+            setSelectedCardId(null);
             handleFocusOnCard(effectiveCard);
-            triggerHighlightPulse(cardRow.id);
+            void flashCardAfterFocus(cardRow.id, { selectAfter: true });
             triggerSubtaskHighlight(120);
           } else {
             pendingCardFocusRef.current = cardRow;
@@ -6343,7 +6951,66 @@ export const Canvas: React.FC<CanvasProps> = ({
           return;
         }
 
-        // Fallback (e.g. 'ping')
+        if (notification.kind === 'ping') {
+          const targetRoomId = notification.room_id;
+          if (!targetRoomId) {
+            showToast(t('notifications.objectDeleted'));
+            return;
+          }
+          const { data: roomRow, error: roomErr } = await supabase
+            .from('rooms')
+            .select('id')
+            .eq('id', targetRoomId)
+            .maybeSingle();
+          if (roomErr || !roomRow) {
+            showToast(t('notifications.objectDeleted'));
+            return;
+          }
+
+          setShowMyTasks(false);
+
+          const rawX = notification.payload?.x;
+          const rawY = notification.payload?.y;
+          const px = typeof rawX === 'number' ? rawX : Number(rawX);
+          const py = typeof rawY === 'number' ? rawY : Number(rawY);
+          const hasCoords = Number.isFinite(px) && Number.isFinite(py);
+          const pingSignal = parsePingSignal(notification.payload?.signal);
+          const pingAuthor = {
+            user_id: notification.actor_id || 'ping-actor',
+            name: getPersonLabel(
+              {
+                id: notification.actor_id,
+                email: notification.actor_email,
+                display_name: notification.actor_name,
+                nickname: notification.actor_nickname,
+                avatar_url: notification.actor_avatar_url,
+              },
+              t('common.member')
+            ),
+            color: userColor(notification.actor_id),
+          };
+
+          if (currentRoomIdRef.current === targetRoomId) {
+            if (hasCoords) {
+              handleMinimapNavigate(px, py);
+              spawnPingMarker(pingSignal, px, py, pingAuthor);
+            }
+          } else {
+            if (hasCoords) {
+              pendingPingFocusRef.current = {
+                roomId: targetRoomId,
+                x: px,
+                y: py,
+                signal: pingSignal,
+                author: pingAuthor,
+              };
+            }
+            await navigateToRoomIfNeeded(targetRoomId);
+          }
+          return;
+        }
+
+        // Fallback
         if (notification.room_id) {
           const { data: roomRow } = await supabase
             .from('rooms')
@@ -6368,10 +7035,10 @@ export const Canvas: React.FC<CanvasProps> = ({
             if (currentRoomIdRef.current === notification.room_id) {
               const effectiveCard =
                 effectiveCardsRef.current.find((c) => c.id === cardRow.id) || cardRow;
-              setSelectedCardIds(new Set([cardRow.id]));
-              setSelectedCardId(cardRow.id);
+              setSelectedCardIds(new Set());
+              setSelectedCardId(null);
               handleFocusOnCard(effectiveCard);
-              triggerHighlightPulse(cardRow.id);
+              void flashCardAfterFocus(cardRow.id, { selectAfter: true });
             } else {
               pendingCardFocusRef.current = cardRow;
               pendingHighlightCardIdRef.current = cardRow.id;
@@ -6395,6 +7062,7 @@ export const Canvas: React.FC<CanvasProps> = ({
       t,
       loadRoomComments,
       handleFocusOnCard,
+      flashCardAfterFocus,
       userId,
     ]
   );
@@ -6943,6 +7611,20 @@ export const Canvas: React.FC<CanvasProps> = ({
     [isOfflineDemo, showToast, t]
   );
 
+  const handleCopyCardLink = useCallback(
+    async (card: Card) => {
+      if (!card?.id) return;
+      const targetRoomId = card.room_id || currentRoomIdRef.current;
+      if (!targetRoomId) return;
+      const url = buildRoomLink(targetRoomId, card.id);
+      const copied = await copyTextToClipboard(url);
+      if (copied) {
+        showToast(t('roomLinks.linkCopied'));
+      }
+    },
+    [showToast, t]
+  );
+
   const handleNavigateFavorite = useCallback(
     async (item: FavoriteItem) => {
       if (!item.has_access || item.card_deleted) return;
@@ -7009,26 +7691,18 @@ export const Canvas: React.FC<CanvasProps> = ({
         );
         const targetScale = targetCard.type === 'sticker' ? fitScale : 1.15;
 
-        animateCameraTo({
+        setSelectedCardIds(new Set());
+        setSelectedCardId(null);
+        void animateCameraTo({
           x: visibleCenterX - cardCenterX * targetScale,
           y: viewportH / 2 - cardCenterY * targetScale,
           scale: targetScale,
         });
-
-        setSelectedCardIds(new Set([targetCard.id]));
-        setSelectedCardId(targetCard.id);
-        setHighlightedCardIds(new Set([targetCard.id]));
-        if (highlightTimerRef.current) {
-          window.clearTimeout(highlightTimerRef.current);
-        }
-        highlightTimerRef.current = window.setTimeout(() => {
-          setHighlightedCardIds(new Set());
-          highlightTimerRef.current = null;
-        }, 1500);
+        void flashCardAfterFocus(targetCard.id, { selectAfter: true });
         return;
       }
 
-      // Card favorite in another room: switch room, focus camera, select & highlight 1.5s
+      // Card favorite in another room: switch room, focus camera, flash 1400ms & select after
       let targetCard: Card | null = null;
       if (isOfflineDemo) {
         targetCard =
@@ -7072,6 +7746,7 @@ export const Canvas: React.FC<CanvasProps> = ({
     },
     [
       animateCameraTo,
+      flashCardAfterFocus,
       isOfflineDemo,
       loadMyFavorites,
       saveCurrentCameraNow,
@@ -7094,9 +7769,12 @@ export const Canvas: React.FC<CanvasProps> = ({
       const card = offlineCardsRef.current.find((c) => c.id === cardId);
       if (card) {
         pendingCardFocusRef.current = card;
+        pendingHighlightCardIdRef.current = card.id;
         if (currentRoomId === roomId) {
-          setSelectedCardId(card.id);
-          setTimeout(() => handleFocusOnCard(card), 100);
+          requestAnimationFrame(() => {
+            handleFocusOnCard(card);
+            void flashCardAfterFocus(card.id, { selectAfter: true });
+          });
         }
       }
     } else {
@@ -7110,16 +7788,19 @@ export const Canvas: React.FC<CanvasProps> = ({
           .then(({ data }) => {
             if (data) {
               pendingCardFocusRef.current = data;
+              pendingHighlightCardIdRef.current = data.id;
               if (currentRoomId === roomId) {
-                setSelectedCardId(data.id);
-                setTimeout(() => handleFocusOnCard(data), 100);
+                requestAnimationFrame(() => {
+                  handleFocusOnCard(data);
+                  void flashCardAfterFocus(data.id, { selectAfter: true });
+                });
               }
             }
           });
       }
     }
     onClearInitialFocusTarget?.();
-  }, [initialFocusTarget, currentRoomId, isOfflineDemo, handleFocusOnCard, applyRoomCamera, onClearInitialFocusTarget]);
+  }, [initialFocusTarget, currentRoomId, isOfflineDemo, handleFocusOnCard, flashCardAfterFocus, applyRoomCamera, onClearInitialFocusTarget]);
 
   // Reload cards for current room (e.g. after AI agent creates a card) and focus camera on newly created card
   const reloadCurrentRoomCards = useCallback(
@@ -7389,16 +8070,6 @@ export const Canvas: React.FC<CanvasProps> = ({
   // ----------------------------------------------------
   // Undo / Redo Actions (Global User History)
   // ----------------------------------------------------
-  const highlightDoorForMs = useCallback((doorId: string, durationMs = 1500) => {
-    setHighlightedCardIds(new Set([doorId]));
-    if (highlightTimerRef.current) {
-      window.clearTimeout(highlightTimerRef.current);
-    }
-    highlightTimerRef.current = window.setTimeout(() => {
-      setHighlightedCardIds(new Set());
-      highlightTimerRef.current = null;
-    }, durationMs);
-  }, []);
 
   const formatUndoRedoToast = useCallback(
     (
@@ -7709,11 +8380,11 @@ export const Canvas: React.FC<CanvasProps> = ({
         const doorId = cardDoor?.id || pinDoor?.id || null;
 
         if (doorId) {
-          setTimeout(() => {
+          requestAnimationFrame(() => {
             if (currentRoomIdRef.current !== activeRoomId) return;
-            cameraController.flyToCards([doorId], { force: false });
-            highlightDoorForMs(doorId, 1500);
-          }, 80);
+            cameraController.flyToCards([doorId], { force: false, skipArrivalHighlight: true });
+            void flashCardAfterFocus(doorId);
+          });
         }
 
         showToast(
@@ -7770,7 +8441,7 @@ export const Canvas: React.FC<CanvasProps> = ({
       reloadCurrentRoomCards,
       isPersonalRoot,
       userId,
-      highlightDoorForMs,
+      flashCardAfterFocus,
       saveCurrentCameraNow,
       switchToRoom,
       formatUndoRedoToast,
@@ -13487,10 +14158,17 @@ export const Canvas: React.FC<CanvasProps> = ({
       onPointerDown={handlePointerDown}
       onPointerMove={handleCanvasPointerMove}
       onPointerLeave={handleCanvasPointerLeave}
+      onContextMenu={(e) => {
+        const target = e.target as HTMLElement | null;
+        if (target === containerRef.current || target?.dataset?.canvasBg === 'true') {
+          e.preventDefault();
+        }
+      }}
       onDoubleClick={handleCanvasDoubleClick}
       onTouchStart={handleTouchStart}
       onTouchMove={handleTouchMove}
       onTouchEnd={handleTouchEnd}
+      onTouchCancel={handleTouchEnd}
       onDragOver={handleCanvasDragOver}
       onDragLeave={handleCanvasDragLeave}
       onDrop={handleCanvasDrop}
@@ -13676,7 +14354,8 @@ export const Canvas: React.FC<CanvasProps> = ({
                   scaleRef={scaleRef}
                   isLiteZoomMode={isLiteZoomMode}
                   isSelected={selectedCardIds.has(sticker.id) || selectedCardId === sticker.id}
-                  isHighlighted={highlightedStickerId === sticker.id || highlightedCardIds.has(sticker.id)}
+                  isHighlighted={highlightedStickerId === sticker.id}
+                  isFocusHighlighted={highlightedCardIds.has(sticker.id)}
                   isHovered={hoveredStickerId === sticker.id}
                   projectedBounds={dragProjectedBounds && dragProjectedBounds.stickerId === sticker.id ? dragProjectedBounds : null}
                   canEdit={canEditRoom}
@@ -14079,6 +14758,7 @@ export const Canvas: React.FC<CanvasProps> = ({
                     favoriteCardIds.has(selectedActionCards[0].id)
                   }
                   onToggleFavorite={(card) => void handleToggleCardFavorite(card)}
+                  onCopyCardLink={(card) => void handleCopyCardLink(card)}
                   onSelectLabel={handleBulkSetLabel}
                   onCreateLabel={handleCreateLabel}
                   onDeleteLabel={handleDeleteLabel}
@@ -14110,6 +14790,50 @@ export const Canvas: React.FC<CanvasProps> = ({
             })()}
         </div>
       </div>
+
+      {/* Live Remote Cursors Layer (above cards, tracks cameraStore without re-rendering Canvas) */}
+      {!isOfflineDemo && (
+        <RemoteCursorsLayer cursorStore={cursorStore} hidden={isSnapshotMode} />
+      )}
+
+      {/* Animated Ping Markers & Off-screen Edge Arrows */}
+      {!isOfflineDemo && (
+        <PingMarkersLayer
+          pings={activePings}
+          onFocusPoint={handleMinimapNavigate}
+          hidden={isSnapshotMode}
+        />
+      )}
+
+      {/* Radial Ping Daisy Menu */}
+      {pingDaisy && (
+        <PingDaisyMenu
+          screenX={pingDaisy.screenX}
+          screenY={pingDaisy.screenY}
+          mode={pingDaisy.mode}
+          onSelect={handleSelectPingSignal}
+          onCancel={() => setPingDaisy(null)}
+        />
+      )}
+
+      {/* "Invite more?" Popover after placing a ping */}
+      {pingInvitePopover && absentRoomMembers.length > 0 && !isSnapshotMode && (
+        <PingInvitePopover
+          roomId={pingInvitePopover.roomId}
+          signal={pingInvitePopover.signal}
+          worldX={pingInvitePopover.worldX}
+          worldY={pingInvitePopover.worldY}
+          absentMembers={absentRoomMembers}
+          onClose={() => setPingInvitePopover(null)}
+          onSent={(count) => {
+            setPingInvitePopover(null);
+            showToast(t('ping.sentToast', { count }));
+          }}
+          onError={(msg) => {
+            showToast(msg);
+          }}
+        />
+      )}
 
       {/* Alignment Snap Guide Overlay (1px screen lines in #ff3b6b, updated via DOM refs) */}
       <div
@@ -14262,6 +14986,69 @@ export const Canvas: React.FC<CanvasProps> = ({
             )}
 
             <span className="w-1 h-1 rounded-full bg-neutral-300 shrink-0" />
+
+            {/* Online Presence Avatars (up to 5 + "+N", left of Share/Members button) */}
+            {!isOfflineDemo && onlineUsers.length > 0 && (
+              <>
+                <div
+                  className="flex items-center -space-x-1.5 shrink-0"
+                  aria-label={t('presence.onlineUsersAria')}
+                >
+                  {onlineUsers.slice(0, 5).map((person) => {
+                    const isCursorVisible = visibleCursorUserIds.has(person.user_id);
+                    const displayName =
+                      person.name || (person.nickname ? `@${person.nickname}` : t('common.member'));
+                    const avatarDisplayName =
+                      person.nickname && person.name === `@${person.nickname}` ? null : person.name;
+                    const tooltip = isCursorVisible
+                      ? t('presence.jumpToCursor', { name: displayName })
+                      : displayName;
+                    return (
+                      <button
+                        key={person.user_id}
+                        type="button"
+                        onClick={() => {
+                          const pos = getCursorPosition(person.user_id);
+                          if (!pos) return;
+                          handleMinimapNavigate(pos.x, pos.y);
+                        }}
+                        title={tooltip}
+                        className={`relative rounded-full ring-2 ring-white transition-transform ${
+                          isCursorVisible
+                            ? 'cursor-pointer hover:scale-110 hover:z-10'
+                            : 'cursor-default'
+                        }`}
+                      >
+                        <UserAvatar
+                          userId={person.user_id}
+                          displayName={avatarDisplayName}
+                          nickname={person.nickname}
+                          avatarUrl={person.avatar_url}
+                          size={22}
+                          title={tooltip}
+                        />
+                      </button>
+                    );
+                  })}
+                  {onlineUsers.length > 5 && (() => {
+                    const extra = onlineUsers.slice(5);
+                    const extraNames = extra
+                      .map((p) => p.name || (p.nickname ? `@${p.nickname}` : t('common.member')))
+                      .join(', ');
+                    return (
+                      <span
+                        title={t('presence.moreOnlineTooltip', { names: extraNames })}
+                        aria-label={t('presence.moreOnlineCount', { count: extra.length })}
+                        className="inline-flex items-center justify-center min-w-[22px] h-[22px] px-1 rounded-full bg-neutral-100 border border-neutral-200 ring-2 ring-white text-[10px] font-semibold text-neutral-600 select-none shrink-0"
+                      >
+                        +{extra.length}
+                      </span>
+                    );
+                  })()}
+                </div>
+                <span className="w-1 h-1 rounded-full bg-neutral-300 shrink-0" />
+              </>
+            )}
 
             {/* Button "Share" (Owner or Editor) or "Members" (Viewer) */}
             {(currentRoomRole === 'owner' || currentRoomRole === 'editor' || isPersonalRoot || isOfflineDemo) ? (
@@ -15011,6 +15798,7 @@ export const Canvas: React.FC<CanvasProps> = ({
         currentRoomCards={cards}
         onFocusCard={handleFocusCardById}
         onAgentUsedCards={handleAgentUsedCards}
+        onFlyToCards={handleFlyToAgentCards}
         selectedCardIds={effectiveSelectedCardIds}
         onApplyClientActions={handleApplyClientActions}
         roomMembers={currentRoomId ? roomsMembers[currentRoomId] || [] : []}
@@ -15226,6 +16014,30 @@ export const Canvas: React.FC<CanvasProps> = ({
           }
         }}
       />
+
+      {/* Top Banner when room link has no access */}
+      {linkAccessBannerVisible && (
+        <div
+          id="room-link-no-access-banner"
+          role="alert"
+          className="fixed top-14 left-1/2 -translate-x-1/2 z-50 max-w-lg w-[calc(100%-2rem)] px-4 py-3 bg-amber-50 border border-amber-300 text-amber-950 rounded-2xl shadow-lg flex items-center gap-3 animate-in fade-in slide-in-from-top-2 duration-200"
+        >
+          <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
+          <span className="text-xs font-medium leading-snug flex-1">
+            {t('roomLinks.noRoomAccessBanner')}
+          </span>
+          <button
+            type="button"
+            id="btn-close-link-no-access-banner"
+            onClick={dismissLinkAccessBanner}
+            title={t('common.close')}
+            aria-label={t('common.close')}
+            className="p-1 rounded-lg text-amber-700 hover:text-amber-950 hover:bg-amber-100 transition-colors cursor-pointer shrink-0"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
 
       {/* Toast Notification Banner */}
       {toastState && (
