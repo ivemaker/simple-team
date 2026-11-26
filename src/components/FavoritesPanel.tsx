@@ -500,6 +500,7 @@ export const FavoritesPanel: React.FC<FavoritesPanelProps> = ({
   return (
     <aside
       id="favorites-panel"
+      data-ui-chrome="right"
       data-no-canvas-zoom="true"
       aria-label={t('favorites.panelAria')}
       onPointerDown={(e) => e.stopPropagation()}

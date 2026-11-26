@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { X } from 'lucide-react';
+import { useSafeViewport } from '../hooks/useSafeViewport';
 import { PING_SIGNALS, PingSignalIcon, PingSignalType } from '../utils/pingSignals';
 
 interface PingDaisyMenuProps {
@@ -62,14 +63,24 @@ export const PingDaisyMenu: React.FC<PingDaisyMenuProps> = ({
   onCancel,
 }) => {
   const { t } = useTranslation();
+  const safeRect = useSafeViewport();
   const [hoveredSignal, setHoveredSignal] = useState<PingSignalType | null>(null);
   const hoveredRef = React.useRef<PingSignalType | null>(null);
 
-  const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
-  const vh = typeof window !== 'undefined' ? window.innerHeight : 720;
-  const pad = WHEEL_RADIUS + 20;
-  const cx = Math.min(Math.max(screenX, pad), Math.max(pad, vw - pad));
-  const cy = Math.min(Math.max(screenY, pad), Math.max(pad, vh - pad));
+  // Shift center so the entire circle stays inside safe viewport bounds
+  const minCx = safeRect.left + WHEEL_RADIUS;
+  const maxCx = safeRect.right - WHEEL_RADIUS;
+  const minCy = safeRect.top + WHEEL_RADIUS;
+  const maxCy = safeRect.bottom - WHEEL_RADIUS;
+
+  const cx =
+    minCx <= maxCx
+      ? Math.min(Math.max(screenX, minCx), maxCx)
+      : (safeRect.left + safeRect.right) / 2;
+  const cy =
+    minCy <= maxCy
+      ? Math.min(Math.max(screenY, minCy), maxCy)
+      : (safeRect.top + safeRect.bottom) / 2;
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -103,29 +114,26 @@ export const PingDaisyMenu: React.FC<PingDaisyMenuProps> = ({
       }
     };
 
-    const handleBlur = () => {
+    const handleCancelOrBlur = () => {
       onCancel();
     };
 
     window.addEventListener('pointermove', handleMove);
     window.addEventListener('pointerup', handleUp);
     window.addEventListener('pointercancel', handleCancelOrBlur);
-    window.addEventListener('blur', handleBlur);
-
-    function handleCancelOrBlur() {
-      onCancel();
-    }
+    window.addEventListener('blur', handleCancelOrBlur);
 
     return () => {
       window.removeEventListener('pointermove', handleMove);
       window.removeEventListener('pointerup', handleUp);
       window.removeEventListener('pointercancel', handleCancelOrBlur);
-      window.removeEventListener('blur', handleBlur);
+      window.removeEventListener('blur', handleCancelOrBlur);
     };
   }, [mode, cx, cy, onSelect, onCancel]);
 
   const size = WHEEL_RADIUS * 2 + 40;
   const center = size / 2;
+  const wheelDiameter = WHEEL_RADIUS * 2;
 
   return (
     <div
@@ -144,6 +152,7 @@ export const PingDaisyMenu: React.FC<PingDaisyMenuProps> = ({
         mode === 'touch' ? 'pointer-events-auto bg-black/5' : 'pointer-events-none'
       }`}
     >
+      {/* Outer wrapper strictly handles centering via translate(-50%, -50%) without animations */}
       <div
         style={{
           position: 'fixed',
@@ -153,113 +162,113 @@ export const PingDaisyMenu: React.FC<PingDaisyMenuProps> = ({
           height: `${size}px`,
           transform: 'translate(-50%, -50%)',
         }}
-        className="animate-in fade-in zoom-in-90 duration-120"
       >
-        {/* Radial ring & sector highlight */}
-        <svg
-          width={size}
-          height={size}
-          viewBox={`0 0 ${size} ${size}`}
-          className="absolute inset-0 pointer-events-none"
-        >
-          <circle
-            cx={center}
-            cy={center}
-            r={WHEEL_RADIUS}
-            fill="rgba(255, 255, 255, 0.92)"
-            stroke="rgba(229, 229, 229, 0.95)"
-            strokeWidth="1.5"
-            className="drop-shadow-[0_10px_28px_rgba(0,0,0,0.16)]"
+        {/* Inner wrapper runs fade + scale appear animation without overriding centering */}
+        <div className="relative w-full h-full ping-daisy-appear">
+          {/* Circular white background with thin border & box-shadow (no SVG drop-shadow filter) */}
+          <div
+            style={{
+              width: `${wheelDiameter}px`,
+              height: `${wheelDiameter}px`,
+              left: `${center - WHEEL_RADIUS}px`,
+              top: `${center - WHEEL_RADIUS}px`,
+            }}
+            className="absolute rounded-full bg-white/95 border border-neutral-200/95 shadow-[0_10px_28px_rgba(0,0,0,0.16)] pointer-events-none"
           />
+
+          {/* SVG sectors overlay only (no filters) */}
+          <svg
+            width={size}
+            height={size}
+            viewBox={`0 0 ${size} ${size}`}
+            className="absolute inset-0 pointer-events-none"
+          >
+            {PING_SIGNALS.map((sig) => {
+              const active = hoveredSignal === sig.id;
+              return (
+                <path
+                  key={`wedge-${sig.id}`}
+                  d={buildWedgePath(center, CENTER_DEADZONE + 2, WHEEL_RADIUS - 3, sig.angleDeg, 35)}
+                  fill={active ? 'rgba(59, 130, 246, 0.14)' : 'transparent'}
+                  stroke={active ? 'rgba(59, 130, 246, 0.35)' : 'transparent'}
+                  strokeWidth="1"
+                />
+              );
+            })}
+            <circle
+              cx={center}
+              cy={center}
+              r={CENTER_DEADZONE}
+              fill={hoveredSignal === null ? 'rgba(245, 245, 245, 0.98)' : 'rgba(255, 255, 255, 0.96)'}
+              stroke="rgba(212, 212, 212, 0.9)"
+              strokeWidth="1"
+            />
+          </svg>
+
+          {/* Center cancel hub */}
+          <button
+            type="button"
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={(e) => {
+              e.stopPropagation();
+              onCancel();
+            }}
+            title={t('ping.cancel')}
+            aria-label={t('ping.cancel')}
+            style={{
+              left: `${center}px`,
+              top: `${center}px`,
+              transform: 'translate(-50%, -50%)',
+            }}
+            className={`absolute w-11 h-11 rounded-full flex items-center justify-center transition-colors ${
+              mode === 'touch' ? 'pointer-events-auto cursor-pointer hover:bg-neutral-100' : 'pointer-events-none'
+            } ${hoveredSignal === null ? 'text-neutral-700' : 'text-neutral-400'}`}
+          >
+            <X className="w-4 h-4" />
+          </button>
+
+          {/* 5 Signal petals */}
           {PING_SIGNALS.map((sig) => {
-            const active = hoveredSignal === sig.id;
+            const rad = (sig.angleDeg * Math.PI) / 180;
+            const px = center + PETAL_RADIUS * Math.cos(rad);
+            const py = center + PETAL_RADIUS * Math.sin(rad);
+            const isHovered = hoveredSignal === sig.id;
+
             return (
-              <path
-                key={`wedge-${sig.id}`}
-                d={buildWedgePath(center, CENTER_DEADZONE + 2, WHEEL_RADIUS - 3, sig.angleDeg, 35)}
-                fill={active ? 'rgba(59, 130, 246, 0.14)' : 'transparent'}
-                stroke={active ? 'rgba(59, 130, 246, 0.35)' : 'transparent'}
-                strokeWidth="1"
-              />
+              <button
+                key={sig.id}
+                type="button"
+                role="menuitem"
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onSelect(sig.id);
+                }}
+                style={{
+                  left: `${px}px`,
+                  top: `${py}px`,
+                  transform: `translate(-50%, -50%) scale(${isHovered ? 1.08 : 1})`,
+                }}
+                className={`absolute flex flex-col items-center justify-center gap-0.5 px-2 py-1.5 rounded-xl transition-transform duration-100 ${
+                  mode === 'touch' ? 'pointer-events-auto cursor-pointer active:scale-95' : 'pointer-events-none'
+                } ${isHovered ? 'text-blue-600' : 'text-neutral-700'}`}
+              >
+                <span
+                  className={`w-7 h-7 rounded-full flex items-center justify-center border transition-colors ${
+                    isHovered
+                      ? 'bg-blue-600 text-white border-blue-600 shadow-sm'
+                      : 'bg-white text-neutral-700 border-neutral-200/90 shadow-2xs'
+                  }`}
+                >
+                  <PingSignalIcon signal={sig.id} className="w-3.5 h-3.5" />
+                </span>
+                <span className="text-[10px] font-semibold leading-none whitespace-nowrap">
+                  {t(sig.labelKey)}
+                </span>
+              </button>
             );
           })}
-          <circle
-            cx={center}
-            cy={center}
-            r={CENTER_DEADZONE}
-            fill={hoveredSignal === null ? 'rgba(245, 245, 245, 0.98)' : 'rgba(255, 255, 255, 0.96)'}
-            stroke="rgba(212, 212, 212, 0.9)"
-            strokeWidth="1"
-          />
-        </svg>
-
-        {/* Center cancel hub */}
-        <button
-          type="button"
-          onPointerDown={(e) => e.stopPropagation()}
-          onClick={(e) => {
-            e.stopPropagation();
-            onCancel();
-          }}
-          title={t('ping.cancel')}
-          aria-label={t('ping.cancel')}
-          style={{
-            left: `${center}px`,
-            top: `${center}px`,
-            transform: 'translate(-50%, -50%)',
-          }}
-          className={`absolute w-11 h-11 rounded-full flex items-center justify-center transition-colors ${
-            mode === 'touch' ? 'pointer-events-auto cursor-pointer hover:bg-neutral-100' : 'pointer-events-none'
-          } ${hoveredSignal === null ? 'text-neutral-700' : 'text-neutral-400'}`}
-        >
-          <X className="w-4 h-4" />
-        </button>
-
-        {/* 5 Signal petals */}
-        {PING_SIGNALS.map((sig) => {
-          const rad = (sig.angleDeg * Math.PI) / 180;
-          const px = center + PETAL_RADIUS * Math.cos(rad);
-          const py = center + PETAL_RADIUS * Math.sin(rad);
-          const isHovered = hoveredSignal === sig.id;
-
-          return (
-            <button
-              key={sig.id}
-              type="button"
-              role="menuitem"
-              onPointerDown={(e) => e.stopPropagation()}
-              onClick={(e) => {
-                e.stopPropagation();
-                onSelect(sig.id);
-              }}
-              style={{
-                left: `${px}px`,
-                top: `${py}px`,
-                transform: `translate(-50%, -50%) scale(${isHovered ? 1.08 : 1})`,
-              }}
-              className={`absolute flex flex-col items-center justify-center gap-0.5 px-2 py-1.5 rounded-xl transition-transform duration-100 ${
-                mode === 'touch' ? 'pointer-events-auto cursor-pointer active:scale-95' : 'pointer-events-none'
-              } ${
-                isHovered
-                  ? 'text-blue-600'
-                  : 'text-neutral-700'
-              }`}
-            >
-              <span
-                className={`w-7 h-7 rounded-full flex items-center justify-center border transition-colors ${
-                  isHovered
-                    ? 'bg-blue-600 text-white border-blue-600 shadow-sm'
-                    : 'bg-white text-neutral-700 border-neutral-200/90 shadow-2xs'
-                }`}
-              >
-                <PingSignalIcon signal={sig.id} className="w-3.5 h-3.5" />
-              </span>
-              <span className="text-[10px] font-semibold leading-none whitespace-nowrap">
-                {t(sig.labelKey)}
-              </span>
-            </button>
-          );
-        })}
+        </div>
       </div>
     </div>
   );

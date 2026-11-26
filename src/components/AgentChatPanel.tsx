@@ -752,6 +752,7 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
       <aside
         ref={panelRef}
         id="agent-chat-panel"
+        data-ui-chrome="right"
         data-no-canvas-zoom="true"
         aria-label={t('agent.roomAgentAria')}
         onPointerDown={(e) => e.stopPropagation()}

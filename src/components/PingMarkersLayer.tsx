@@ -1,6 +1,7 @@
 import React, { useEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ChevronRight } from 'lucide-react';
+import { getSafeViewportSnapshot, subscribeSafeViewport } from '../hooks/useSafeViewport';
 import { getCameraSnapshot, subscribeCamera } from '../utils/cameraStore';
 import { getPingSignalLabel, PingSignalIcon, PingSignalType } from '../utils/pingSignals';
 
@@ -16,6 +17,8 @@ export interface ActivePingMarker {
   };
   createdAt: number;
   expiresAt: number;
+  persistent?: boolean;
+  fadeMs?: number;
 }
 
 interface PingMarkersLayerProps {
@@ -23,6 +26,15 @@ interface PingMarkersLayerProps {
   onFocusPoint: (worldX: number, worldY: number) => void;
   hidden?: boolean;
 }
+
+interface CachedEdgeTransform {
+  sx: number;
+  sy: number;
+  safeKey: string;
+}
+
+const EDGE_ARROW_HALF_W = 24;
+const EDGE_ARROW_HALF_H = 16;
 
 export const PingMarkersLayer: React.FC<PingMarkersLayerProps> = ({
   pings,
@@ -32,32 +44,44 @@ export const PingMarkersLayer: React.FC<PingMarkersLayerProps> = ({
   const { t } = useTranslation();
   const markerRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const edgeRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const prevEdgePosRef = useRef<Map<string, CachedEdgeTransform>>(new Map());
   const pingsRef = useRef<ActivePingMarker[]>(pings);
   pingsRef.current = pings;
+
+  useEffect(() => {
+    const activeIds = new Set(pings.map((p) => p.id));
+    prevEdgePosRef.current.forEach((_val, id) => {
+      if (!activeIds.has(id)) {
+        prevEdgePosRef.current.delete(id);
+      }
+    });
+  }, [pings]);
 
   useEffect(() => {
     if (hidden || pings.length === 0) return;
 
     const updateDOM = () => {
       const cam = getCameraSnapshot();
-      const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
-      const vh = typeof window !== 'undefined' ? window.innerHeight : 720;
+      const safeRect = getSafeViewportSnapshot();
+      const safeKey = `${safeRect.left}|${safeRect.top}|${safeRect.right}|${safeRect.bottom}`;
 
-      const minVisX = 24;
-      const maxVisX = vw - 24;
-      const minVisY = 62;
-      const maxVisY = vh - 24;
+      const minEdgeX = Math.min(safeRect.right, safeRect.left + EDGE_ARROW_HALF_W);
+      const maxEdgeX = Math.max(minEdgeX, safeRect.right - EDGE_ARROW_HALF_W);
+      const minEdgeY = Math.min(safeRect.bottom, safeRect.top + EDGE_ARROW_HALF_H);
+      const maxEdgeY = Math.max(minEdgeY, safeRect.bottom - EDGE_ARROW_HALF_H);
 
-      const edgePadX = 28;
-      const edgePadTop = 68;
-      const edgePadBottom = 28;
+      const safeCx = (safeRect.left + safeRect.right) / 2;
+      const safeCy = (safeRect.top + safeRect.bottom) / 2;
 
       for (const ping of pingsRef.current) {
         const sx = ping.x * cam.scale + cam.x;
         const sy = ping.y * cam.scale + cam.y;
 
         const isVisible =
-          sx >= minVisX && sx <= maxVisX && sy >= minVisY && sy <= maxVisY;
+          sx >= safeRect.left &&
+          sx <= safeRect.right &&
+          sy >= safeRect.top &&
+          sy <= safeRect.bottom;
 
         const markerEl = markerRefs.current.get(ping.id);
         const edgeEl = edgeRefs.current.get(ping.id);
@@ -66,48 +90,100 @@ export const PingMarkersLayer: React.FC<PingMarkersLayerProps> = ({
           if (markerEl) {
             markerEl.style.display = 'block';
             markerEl.style.transform = `translate3d(${sx}px, ${sy}px, 0)`;
+
+            // Keep marker label inside safeRect (flip vertically / shift horizontally if needed)
+            const labelEl = markerEl.querySelector('[data-ping-label="true"]') as HTMLElement | null;
+            if (labelEl) {
+              const labelW = labelEl.offsetWidth || 140;
+              const labelH = labelEl.offsetHeight || 24;
+
+              // Default below marker badge
+              let offsetY = 20;
+              if (sy + offsetY + labelH > safeRect.bottom) {
+                const aboveOffset = -(20 + labelH);
+                if (sy + aboveOffset >= safeRect.top) {
+                  offsetY = aboveOffset;
+                } else {
+                  offsetY = safeRect.bottom - labelH - sy;
+                }
+              }
+              if (sy + offsetY < safeRect.top) {
+                const belowOffset = 20;
+                if (sy + belowOffset + labelH <= safeRect.bottom) {
+                  offsetY = belowOffset;
+                } else {
+                  offsetY = safeRect.top - sy;
+                }
+              }
+
+              const minLabelCenterX = safeRect.left + labelW / 2;
+              const maxLabelCenterX = safeRect.right - labelW / 2;
+              const clampedCenterX =
+                minLabelCenterX <= maxLabelCenterX
+                  ? Math.min(Math.max(sx, minLabelCenterX), maxLabelCenterX)
+                  : safeCx;
+              const offsetX = clampedCenterX - sx;
+
+              labelEl.style.transform = `translate3d(${offsetX}px, ${offsetY}px, 0) translateX(-50%)`;
+            }
           }
           if (edgeEl) {
             edgeEl.style.display = 'none';
           }
+          prevEdgePosRef.current.delete(ping.id);
         } else {
           if (markerEl) {
             markerEl.style.display = 'none';
           }
           if (edgeEl) {
-            const cx = vw / 2;
-            const cy = vh / 2;
-            const dx = sx - cx;
-            const dy = sy - cy;
-            const angleRad = Math.atan2(dy, dx);
-            const angleDeg = (angleRad * 180) / Math.PI;
-
-            const halfW = Math.max(40, cx - edgePadX);
-            const halfTop = Math.max(40, cy - edgePadTop);
-            const halfBottom = Math.max(40, vh - edgePadBottom - cy);
-
-            const cos = Math.cos(angleRad);
-            const sin = Math.sin(angleRad);
-
-            let tScale = Infinity;
-            if (Math.abs(cos) > 1e-5) {
-              tScale = Math.min(tScale, halfW / Math.abs(cos));
-            }
-            if (sin > 1e-5) {
-              tScale = Math.min(tScale, halfBottom / sin);
-            } else if (sin < -1e-5) {
-              tScale = Math.min(tScale, halfTop / -sin);
-            }
-
-            const ex = Math.min(Math.max(cx + cos * tScale, edgePadX), vw - edgePadX);
-            const ey = Math.min(Math.max(cy + sin * tScale, edgePadTop), vh - edgePadBottom);
-
+            const wasHidden = edgeEl.style.display === 'none' || !edgeEl.style.display;
             edgeEl.style.display = 'flex';
-            edgeEl.style.transform = `translate3d(${ex}px, ${ey}px, 0) translate(-50%, -50%)`;
 
-            const arrowNode = edgeEl.querySelector('[data-edge-arrow="true"]') as HTMLElement | null;
-            if (arrowNode) {
-              arrowNode.style.transform = `rotate(${angleDeg}deg)`;
+            const prev = prevEdgePosRef.current.get(ping.id);
+            const movedLessThanThreshold =
+              !wasHidden &&
+              prev !== undefined &&
+              prev.safeKey === safeKey &&
+              Math.abs(sx - prev.sx) < 1 &&
+              Math.abs(sy - prev.sy) < 1;
+
+            if (!movedLessThanThreshold) {
+              const dx = sx - safeCx;
+              const dy = sy - safeCy;
+              const angleRad = Math.atan2(dy, dx);
+              const angleDeg = (angleRad * 180) / Math.PI;
+
+              const halfRight = Math.max(20, maxEdgeX - safeCx);
+              const halfLeft = Math.max(20, safeCx - minEdgeX);
+              const halfTop = Math.max(20, safeCy - minEdgeY);
+              const halfBottom = Math.max(20, maxEdgeY - safeCy);
+
+              const cos = Math.cos(angleRad);
+              const sin = Math.sin(angleRad);
+
+              let tScale = Infinity;
+              if (cos > 1e-5) {
+                tScale = Math.min(tScale, halfRight / cos);
+              } else if (cos < -1e-5) {
+                tScale = Math.min(tScale, halfLeft / -cos);
+              }
+              if (sin > 1e-5) {
+                tScale = Math.min(tScale, halfBottom / sin);
+              } else if (sin < -1e-5) {
+                tScale = Math.min(tScale, halfTop / -sin);
+              }
+
+              const ex = Math.min(Math.max(safeCx + cos * tScale, minEdgeX), maxEdgeX);
+              const ey = Math.min(Math.max(safeCy + sin * tScale, minEdgeY), maxEdgeY);
+
+              edgeEl.style.transform = `translate3d(${Math.round(ex)}px, ${Math.round(ey)}px, 0) translate(-50%, -50%)`;
+
+              const arrowNode = edgeEl.querySelector('[data-edge-arrow="true"]') as HTMLElement | null;
+              if (arrowNode) {
+                arrowNode.style.transform = `rotate(${angleDeg}deg)`;
+              }
+
+              prevEdgePosRef.current.set(ping.id, { sx, sy, safeKey });
             }
           }
         }
@@ -116,40 +192,54 @@ export const PingMarkersLayer: React.FC<PingMarkersLayerProps> = ({
 
     updateDOM();
     const unsubCam = subscribeCamera(updateDOM);
+    const unsubSafe = subscribeSafeViewport(updateDOM);
     window.addEventListener('resize', updateDOM);
 
-    // Smooth fade-out check over the last 450ms before 6s expiration
+    // Smooth fade-out check over the last fadeMs (default 500ms) for non-persistent markers
     let rafId: number | null = null;
     const tickOpacity = () => {
       const now = Date.now();
       let anyFading = false;
       for (const ping of pingsRef.current) {
-        const remaining = ping.expiresAt - now;
-        const opacity = remaining < 450 ? Math.max(0, remaining / 450) : 1;
-        if (remaining < 450) anyFading = true;
+        let opacity = 1;
+        if (!ping.persistent) {
+          const fadeMs = ping.fadeMs ?? 500;
+          const remaining = ping.expiresAt - now;
+          opacity = remaining < fadeMs ? Math.max(0, remaining / fadeMs) : 1;
+          if (remaining < fadeMs + 80) anyFading = true;
+        }
 
         const markerEl = markerRefs.current.get(ping.id);
         if (markerEl) markerEl.style.opacity = String(opacity);
         const edgeEl = edgeRefs.current.get(ping.id);
         if (edgeEl) edgeEl.style.opacity = String(opacity);
       }
-      if (pingsRef.current.length > 0 && (anyFading || pingsRef.current.some((p) => p.expiresAt - now <= 550))) {
+
+      if (anyFading && pingsRef.current.length > 0) {
         rafId = requestAnimationFrame(tickOpacity);
       }
     };
 
-    const fadeStartDelay = Math.max(
-      0,
-      Math.min(...pings.map((p) => p.expiresAt - Date.now() - 480))
-    );
-    const fadeTimer = window.setTimeout(() => {
-      rafId = requestAnimationFrame(tickOpacity);
-    }, fadeStartDelay);
+    // Set initial opacities immediately (ensuring persistent pings stay at 1)
+    tickOpacity();
+
+    const nonPersistent = pings.filter((p) => !p.persistent);
+    let fadeTimer: number | null = null;
+    if (nonPersistent.length > 0) {
+      const fadeStartDelay = Math.max(
+        0,
+        Math.min(...nonPersistent.map((p) => p.expiresAt - Date.now() - ((p.fadeMs ?? 500) + 40)))
+      );
+      fadeTimer = window.setTimeout(() => {
+        rafId = requestAnimationFrame(tickOpacity);
+      }, fadeStartDelay);
+    }
 
     return () => {
       unsubCam();
+      unsubSafe();
       window.removeEventListener('resize', updateDOM);
-      window.clearTimeout(fadeTimer);
+      if (fadeTimer !== null) window.clearTimeout(fadeTimer);
       if (rafId !== null) cancelAnimationFrame(rafId);
     };
   }, [pings, hidden]);
@@ -211,9 +301,10 @@ export const PingMarkersLayer: React.FC<PingMarkersLayerProps> = ({
                 <PingSignalIcon signal={ping.signal} className="w-4 h-4" />
               </div>
 
-              {/* Label pill */}
+              {/* Label pill positioned dynamically inside safe viewport */}
               <div
-                className="absolute left-0 top-5 -translate-x-1/2 px-2.5 py-1 rounded-full text-[11px] font-semibold text-white shadow-md whitespace-nowrap max-w-[220px] truncate ring-1 ring-white/80"
+                data-ping-label="true"
+                className="absolute left-0 top-0 px-2.5 py-1 rounded-full text-[11px] font-semibold text-white shadow-md whitespace-nowrap max-w-[220px] truncate ring-1 ring-white/80"
                 style={{
                   backgroundColor: ping.user.color,
                   textShadow: '0 1px 1px rgba(0,0,0,0.18)',
@@ -223,7 +314,7 @@ export const PingMarkersLayer: React.FC<PingMarkersLayerProps> = ({
               </div>
             </div>
 
-            {/* Off-screen edge arrow indicator */}
+            {/* Off-screen edge arrow indicator: outer handles position only, inner handles hover effects */}
             <button
               type="button"
               ref={(el) => {
@@ -251,17 +342,21 @@ export const PingMarkersLayer: React.FC<PingMarkersLayerProps> = ({
                 left: 0,
                 top: 0,
                 display: 'none',
-                backgroundColor: ping.user.color,
                 willChange: 'transform, opacity',
               }}
-              className="pointer-events-auto cursor-pointer items-center gap-1 px-2 py-1.5 rounded-full text-white shadow-lg ring-2 ring-white hover:scale-105 active:scale-95 transition-transform"
+              className="group pointer-events-auto cursor-pointer bg-transparent p-0 border-0"
             >
-              <PingSignalIcon signal={ping.signal} className="w-3.5 h-3.5 shrink-0" />
               <span
-                data-edge-arrow="true"
-                className="inline-flex items-center justify-center shrink-0"
+                style={{ backgroundColor: ping.user.color }}
+                className="inline-flex items-center gap-1 px-2 py-1.5 rounded-full text-white shadow-lg ring-2 ring-white transition-[transform,box-shadow] duration-150 group-hover:scale-105 group-hover:shadow-xl group-active:scale-95"
               >
-                <ChevronRight className="w-3.5 h-3.5" />
+                <PingSignalIcon signal={ping.signal} className="w-3.5 h-3.5 shrink-0" />
+                <span
+                  data-edge-arrow="true"
+                  className="inline-flex items-center justify-center shrink-0"
+                >
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </span>
               </span>
             </button>
           </React.Fragment>

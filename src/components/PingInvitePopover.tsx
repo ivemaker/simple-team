@@ -1,6 +1,7 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Check, Loader2, X } from 'lucide-react';
+import { useSafeViewport } from '../hooks/useSafeViewport';
 import { getSupabase } from '../lib/supabase';
 import { translateDbError } from '../i18n/dbErrors';
 import { Profile } from '../types';
@@ -21,6 +22,8 @@ interface PingInvitePopoverProps {
 
 const AUTO_CLOSE_MS = 8_000;
 const MAX_PING_RECIPIENTS = 10;
+const POPOVER_WIDTH = 248;
+const MARKER_GAP = 28;
 
 export const PingInvitePopover: React.FC<PingInvitePopoverProps> = ({
   roomId,
@@ -34,9 +37,13 @@ export const PingInvitePopover: React.FC<PingInvitePopoverProps> = ({
 }) => {
   const { t } = useTranslation();
   const cam = useCameraTransform();
+  const safeRect = useSafeViewport();
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [isSending, setIsSending] = useState(false);
+  const [measuredHeight, setMeasuredHeight] = useState<number>(0);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
   const idleTimerRef = useRef<number | null>(null);
+  const lastMoveResetAtRef = useRef<number>(0);
 
   const resetIdleTimer = useCallback(() => {
     if (idleTimerRef.current) {
@@ -58,6 +65,7 @@ export const PingInvitePopover: React.FC<PingInvitePopoverProps> = ({
     };
   }, [resetIdleTimer]);
 
+  // Close on Escape
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -66,9 +74,35 @@ export const PingInvitePopover: React.FC<PingInvitePopoverProps> = ({
         onClose();
       }
     };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => window.removeEventListener('keydown', handleKeyDown, true);
   }, [onClose]);
+
+  // Close on click outside popover
+  useEffect(() => {
+    const handleOutsidePointerDown = (e: PointerEvent) => {
+      if (popoverRef.current && !popoverRef.current.contains(e.target as Node)) {
+        onClose();
+      }
+    };
+    window.addEventListener('pointerdown', handleOutsidePointerDown, true);
+    return () => window.removeEventListener('pointerdown', handleOutsidePointerDown, true);
+  }, [onClose]);
+
+  // Measure actual rendered height for accurate vertical clamping inside safeRect
+  useLayoutEffect(() => {
+    const el = popoverRef.current;
+    if (!el) return;
+    const updateHeight = () => {
+      const h = el.offsetHeight;
+      if (h > 0) setMeasuredHeight(h);
+    };
+    updateHeight();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(updateHeight);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [absentMembers.length]);
 
   if (absentMembers.length === 0) return null;
 
@@ -116,25 +150,44 @@ export const PingInvitePopover: React.FC<PingInvitePopoverProps> = ({
     }
   };
 
-  // Position near marker in screen space, clamped within viewport bounds
-  const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
-  const vh = typeof window !== 'undefined' ? window.innerHeight : 720;
-  const popWidth = 248;
-  const estHeight = Math.min(290, 96 + absentMembers.length * 36);
+  // Position near marker inside safeRect: default right of marker, else left, else above
+  const popWidth = POPOVER_WIDTH;
+  const estHeight = measuredHeight || Math.min(290, 96 + absentMembers.length * 36);
 
   const sx = worldX * cam.scale + cam.x;
   const sy = worldY * cam.scale + cam.y;
 
-  const preferRight = sx + 28 + popWidth <= vw - 16;
-  const rawLeft = preferRight ? sx + 28 : sx - 28 - popWidth;
-  const left = Math.min(Math.max(rawLeft, 16), Math.max(16, vw - popWidth - 16));
-  const top = Math.min(Math.max(sy - 18, 68), Math.max(68, vh - estHeight - 16));
+  const fitsRight = sx + MARKER_GAP + popWidth <= safeRect.right;
+  const fitsLeft = sx - MARKER_GAP - popWidth >= safeRect.left;
+
+  let rawLeft: number;
+  let rawTop: number;
+
+  if (fitsRight) {
+    rawLeft = sx + MARKER_GAP;
+    rawTop = sy - 18;
+  } else if (fitsLeft) {
+    rawLeft = sx - MARKER_GAP - popWidth;
+    rawTop = sy - 18;
+  } else {
+    // Neither right nor left fits cleanly: place above (or below if top edge tight)
+    rawLeft = sx - popWidth / 2;
+    const aboveTop = sy - MARKER_GAP - estHeight;
+    rawTop = aboveTop >= safeRect.top ? aboveTop : sy + MARKER_GAP;
+  }
+
+  const maxLeft = Math.max(safeRect.left, safeRect.right - popWidth);
+  const maxTop = Math.max(safeRect.top, safeRect.bottom - estHeight);
+
+  const left = Math.min(Math.max(rawLeft, safeRect.left), maxLeft);
+  const top = Math.min(Math.max(rawTop, safeRect.top), maxTop);
 
   const selectedCount = selectedIds.size;
   const atLimit = selectedCount >= MAX_PING_RECIPIENTS;
 
   return (
     <div
+      ref={popoverRef}
       data-snapshot-ignore="true"
       data-drag-ignore="true"
       data-no-canvas-zoom="true"
@@ -142,13 +195,24 @@ export const PingInvitePopover: React.FC<PingInvitePopoverProps> = ({
         e.stopPropagation();
         resetIdleTimer();
       }}
+      onPointerEnter={() => {
+        lastMoveResetAtRef.current = Date.now();
+        resetIdleTimer();
+      }}
+      onPointerMove={() => {
+        const now = Date.now();
+        if (now - lastMoveResetAtRef.current >= 400) {
+          lastMoveResetAtRef.current = now;
+          resetIdleTimer();
+        }
+      }}
       onClick={(e) => e.stopPropagation()}
       onWheel={(e) => e.stopPropagation()}
       onKeyDown={resetIdleTimer}
       style={{
         position: 'fixed',
-        left: `${left}px`,
-        top: `${top}px`,
+        left: `${Math.round(left)}px`,
+        top: `${Math.round(top)}px`,
         width: `${popWidth}px`,
       }}
       className="z-[65] bg-white/95 backdrop-blur-md border border-neutral-200/90 rounded-2xl shadow-[0_12px_36px_rgba(0,0,0,0.16)] overflow-hidden select-none animate-in fade-in zoom-in-95 duration-150"

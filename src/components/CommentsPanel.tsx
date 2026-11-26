@@ -1289,6 +1289,7 @@ export const CommentsPanel: React.FC<CommentsPanelProps> = ({
     <aside
       ref={panelRef}
       id="comments-panel"
+      data-ui-chrome="right"
       data-no-canvas-zoom="true"
       aria-label={t('comments.panelAria')}
       onPointerDown={(e) => e.stopPropagation()}

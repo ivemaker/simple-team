@@ -1241,6 +1241,8 @@ export const Canvas: React.FC<CanvasProps> = ({
 
   const [activePings, setActivePings] = useState<ActivePingMarker[]>([]);
   const pingTimersRef = useRef<Map<string, number>>(new Map());
+  const roomMembersLoadedRoomIdRef = useRef<string | null>(null);
+  const pingInviteSeqRef = useRef(0);
   const [pingDaisy, setPingDaisy] = useState<{
     screenX: number;
     screenY: number;
@@ -1253,7 +1255,12 @@ export const Canvas: React.FC<CanvasProps> = ({
     signal: PingSignalType;
     worldX: number;
     worldY: number;
+    markerId: string;
   } | null>(null);
+  const pingInvitePopoverRef = useRef(pingInvitePopover);
+  pingInvitePopoverRef.current = pingInvitePopover;
+  const pendingAuthorMarkerIdRef = useRef<string | null>(null);
+
   const pendingPingFocusRef = useRef<{
     roomId: string;
     x: number;
@@ -1271,10 +1278,13 @@ export const Canvas: React.FC<CanvasProps> = ({
       signal: PingSignalType,
       worldX: number,
       worldY: number,
-      user: { user_id: string; name: string; color: string }
-    ) => {
+      user: { user_id: string; name: string; color: string },
+      options?: { persistent?: boolean; fadeMs?: number }
+    ): string => {
       const now = Date.now();
       const id = `ping-${now}-${Math.random().toString(36).slice(2, 7)}`;
+      const isPersistent = Boolean(options?.persistent);
+      const fadeMs = options?.fadeMs ?? 500;
       const marker: ActivePingMarker = {
         id,
         signal,
@@ -1282,20 +1292,66 @@ export const Canvas: React.FC<CanvasProps> = ({
         y: worldY,
         user,
         createdAt: now,
-        expiresAt: now + 6000,
+        expiresAt: isPersistent ? now + 60_000 : now + 6000,
+        persistent: isPersistent,
+        fadeMs,
       };
       setActivePings((prev) => [...prev, marker]);
-      const timerId = window.setTimeout(() => {
-        pingTimersRef.current.delete(id);
-        setActivePings((prev) => prev.filter((p) => p.id !== id));
-      }, 6000);
-      pingTimersRef.current.set(id, timerId);
+      if (!isPersistent) {
+        const timerId = window.setTimeout(() => {
+          pingTimersRef.current.delete(id);
+          setActivePings((prev) => prev.filter((p) => p.id !== id));
+        }, 6000);
+        pingTimersRef.current.set(id, timerId);
+      }
+      return id;
     },
     []
   );
 
+  const releasePingMarker = useCallback((markerId: string, delayMs: number, fadeMs = 500) => {
+    const existingTimer = pingTimersRef.current.get(markerId);
+    if (existingTimer) {
+      window.clearTimeout(existingTimer);
+      pingTimersRef.current.delete(markerId);
+    }
+    const targetExpiresAt = Date.now() + delayMs;
+    setActivePings((prev) =>
+      prev.map((p) =>
+        p.id === markerId
+          ? {
+              ...p,
+              persistent: false,
+              expiresAt: targetExpiresAt,
+              fadeMs,
+            }
+          : p
+      )
+    );
+    const timerId = window.setTimeout(() => {
+      pingTimersRef.current.delete(markerId);
+      setActivePings((prev) => prev.filter((p) => p.id !== markerId));
+    }, delayMs);
+    pingTimersRef.current.set(markerId, timerId);
+  }, []);
+
+  const closePingInvitePopover = useCallback(() => {
+    pingInviteSeqRef.current += 1;
+    const currentMarkerId =
+      pingInvitePopoverRef.current?.markerId ?? pendingAuthorMarkerIdRef.current;
+    pendingAuthorMarkerIdRef.current = null;
+    pingInvitePopoverRef.current = null;
+    setPingInvitePopover(null);
+    if (currentMarkerId) {
+      releasePingMarker(currentMarkerId, 500, 500);
+    }
+  }, [releasePingMarker]);
+
   useEffect(() => {
+    pingInviteSeqRef.current += 1;
+    pendingAuthorMarkerIdRef.current = null;
     setPingDaisy(null);
+    pingInvitePopoverRef.current = null;
     setPingInvitePopover(null);
     pingTimersRef.current.forEach((tid) => window.clearTimeout(tid));
     pingTimersRef.current.clear();
@@ -1343,6 +1399,9 @@ export const Canvas: React.FC<CanvasProps> = ({
     },
   });
 
+  const onlineUsersRef = useRef(onlineUsers);
+  onlineUsersRef.current = onlineUsers;
+
   const absentRoomMembers = useMemo(() => {
     if (!userId || isOfflineDemo) return [];
     const onlineIds = new Set(onlineUsers.map((u) => u.user_id));
@@ -1355,6 +1414,11 @@ export const Canvas: React.FC<CanvasProps> = ({
       setPingDaisy(null);
       if (!currentDaisy || !currentRoomId || !userId || isOfflineDemo) return;
 
+      // Close previous invite popover (and fade its marker) before placing the new signal
+      closePingInvitePopover();
+
+      const seq = ++pingInviteSeqRef.current;
+      const targetRoomId = currentRoomId;
       const selfName = getPersonLabel(
         {
           id: userId,
@@ -1367,22 +1431,70 @@ export const Canvas: React.FC<CanvasProps> = ({
       );
 
       sendPingBroadcast(signal, currentDaisy.worldX, currentDaisy.worldY);
-      spawnPingMarker(signal, currentDaisy.worldX, currentDaisy.worldY, {
-        user_id: userId,
-        name: selfName,
-        color: userColor(userId),
-      });
+      const markerId = spawnPingMarker(
+        signal,
+        currentDaisy.worldX,
+        currentDaisy.worldY,
+        {
+          user_id: userId,
+          name: selfName,
+          color: userColor(userId),
+        },
+        { persistent: true, fadeMs: 500 }
+      );
+      pendingAuthorMarkerIdRef.current = markerId;
 
-      if (absentRoomMembers.length > 0) {
-        setPingInvitePopover({
-          roomId: currentRoomId,
-          signal,
-          worldX: currentDaisy.worldX,
-          worldY: currentDaisy.worldY,
-        });
-      } else {
-        setPingInvitePopover(null);
+      if (roomMembersLoadedRoomIdRef.current === targetRoomId) {
+        pendingAuthorMarkerIdRef.current = null;
+        if (absentRoomMembers.length > 0) {
+          setPingInvitePopover({
+            roomId: targetRoomId,
+            signal,
+            worldX: currentDaisy.worldX,
+            worldY: currentDaisy.worldY,
+            markerId,
+          });
+        } else {
+          releasePingMarker(markerId, 6000, 500);
+        }
+        return;
       }
+
+      // Members for this room are not loaded yet: fetch via get_room_members, then show popover if anyone is absent
+      void fetchSingleRoomMembers(targetRoomId).then((data) => {
+        if (seq !== pingInviteSeqRef.current || currentRoomIdRef.current !== targetRoomId) {
+          return;
+        }
+        pendingAuthorMarkerIdRef.current = null;
+        const membersList: Profile[] = Array.isArray(data)
+          ? data.map((m: any) => ({
+              id: m.id || m.user_id,
+              email: m.email || null,
+              display_name: m.display_name ?? null,
+              nickname: m.nickname ?? null,
+              avatar_url: m.avatar_url ?? null,
+              name: m.display_name || null,
+            }))
+          : [];
+        roomMembersLoadedRoomIdRef.current = targetRoomId;
+        setRoomMembers(membersList);
+
+        const onlineIds = new Set(onlineUsersRef.current.map((u) => u.user_id));
+        const absent = membersList.filter(
+          (m) => m.id && m.id !== userId && !onlineIds.has(m.id)
+        );
+        if (absent.length > 0) {
+          setPingInvitePopover({
+            roomId: targetRoomId,
+            signal,
+            worldX: currentDaisy.worldX,
+            worldY: currentDaisy.worldY,
+            markerId,
+          });
+        } else {
+          releasePingMarker(markerId, 6000, 500);
+        }
+      });
     },
     [
       pingDaisy,
@@ -1392,9 +1504,11 @@ export const Canvas: React.FC<CanvasProps> = ({
       myProfile,
       userEmail,
       t,
+      closePingInvitePopover,
       sendPingBroadcast,
       spawnPingMarker,
       absentRoomMembers.length,
+      releasePingMarker,
     ]
   );
 
@@ -1857,6 +1971,20 @@ export const Canvas: React.FC<CanvasProps> = ({
 
   // Room Snapshot for Sketch Background state
   const [isSnapshotMode, setIsSnapshotMode] = useState(false);
+
+  useEffect(() => {
+    if (!pingInvitePopover) return;
+    if (isSnapshotMode) {
+      closePingInvitePopover();
+      return;
+    }
+    if (
+      roomMembersLoadedRoomIdRef.current === pingInvitePopover.roomId &&
+      absentRoomMembers.length === 0
+    ) {
+      closePingInvitePopover();
+    }
+  }, [pingInvitePopover, absentRoomMembers.length, isSnapshotMode, closePingInvitePopover]);
   const [snapshotTargetCardId, setSnapshotTargetCardId] = useState<string | null>(null);
   const savedCameraBeforeSnapshotRef = useRef<CanvasTransform | null>(null);
   const snapshotFrameRef = useRef<HTMLDivElement | null>(null);
@@ -3946,9 +4074,12 @@ export const Canvas: React.FC<CanvasProps> = ({
 
   // Current room members list (fetched ONCE on entering room, re-fetched only on share/role change)
   useEffect(() => {
+    roomMembersLoadedRoomIdRef.current = null;
     if (!currentRoomId || isOfflineDemo) return;
+    setRoomMembers([]);
     let isMounted = true;
-    fetchSingleRoomMembers(currentRoomId).then((data) => {
+    const targetRoomId = currentRoomId;
+    fetchSingleRoomMembers(targetRoomId).then((data) => {
       if (isMounted && Array.isArray(data)) {
         const membersList: Profile[] = data.map((m: any) => ({
           id: m.id || m.user_id,
@@ -3958,6 +4089,7 @@ export const Canvas: React.FC<CanvasProps> = ({
           avatar_url: m.avatar_url ?? null,
           name: m.display_name || null,
         }));
+        roomMembersLoadedRoomIdRef.current = targetRoomId;
         setRoomMembers(membersList);
       }
     });
@@ -14824,9 +14956,9 @@ export const Canvas: React.FC<CanvasProps> = ({
           worldX={pingInvitePopover.worldX}
           worldY={pingInvitePopover.worldY}
           absentMembers={absentRoomMembers}
-          onClose={() => setPingInvitePopover(null)}
+          onClose={closePingInvitePopover}
           onSent={(count) => {
-            setPingInvitePopover(null);
+            closePingInvitePopover();
             showToast(t('ping.sentToast', { count }));
           }}
           onError={(msg) => {
@@ -14943,7 +15075,10 @@ export const Canvas: React.FC<CanvasProps> = ({
       {!isSnapshotMode && (
         <div className={`absolute top-4 left-5 right-5 flex items-center justify-between pointer-events-none ${showProfileMenu || showNotificationsMenu ? 'z-[60]' : 'z-40'}`}>
           {/* Left: SimpleTeam, Breadcrumbs & Share */}
-          <div className="flex items-center gap-2.5 bg-white/90 backdrop-blur-xs px-3.5 py-2 rounded-lg border border-neutral-200/80 shadow-[0_1px_3px_rgba(0,0,0,0.02)] pointer-events-auto">
+          <div
+            data-ui-chrome="top"
+            className="flex items-center gap-2.5 bg-white/90 backdrop-blur-xs px-3.5 py-2 rounded-lg border border-neutral-200/80 shadow-[0_1px_3px_rgba(0,0,0,0.02)] pointer-events-auto"
+          >
             <button
               type="button"
               onClick={() => {
@@ -15077,7 +15212,7 @@ export const Canvas: React.FC<CanvasProps> = ({
           </div>
 
           {/* Right: Notifications Bell & User Profile */}
-          <div className="flex items-center gap-2 pointer-events-auto">
+          <div data-ui-chrome="top" className="flex items-center gap-2 pointer-events-auto">
             {!isOfflineDemo && userId && (
               <NotificationsMenu
                 isOpen={showNotificationsMenu}
@@ -15306,7 +15441,10 @@ export const Canvas: React.FC<CanvasProps> = ({
 
       {/* Left Edge: Vertical Tool Panel (Sticker & Comments) */}
       {!isSnapshotMode && (
-        <div className="fixed left-4 top-1/2 -translate-y-1/2 z-40 flex flex-col items-center gap-1 bg-white/90 backdrop-blur-xs p-1 rounded-xl border border-neutral-200/80 shadow-[0_2px_8px_rgba(0,0,0,0.04)] pointer-events-auto">
+        <div
+          data-ui-chrome="left"
+          className="fixed left-4 top-1/2 -translate-y-1/2 z-40 flex flex-col items-center gap-1 bg-white/90 backdrop-blur-xs p-1 rounded-xl border border-neutral-200/80 shadow-[0_2px_8px_rgba(0,0,0,0.04)] pointer-events-auto"
+        >
           {/* Sticker */}
           {canEditRoom && (
             <div className="relative group flex items-center">
@@ -15425,7 +15563,10 @@ export const Canvas: React.FC<CanvasProps> = ({
 
       {/* Right Edge: Vertical Quick Action Panel (My tasks, Chat, Memory map) */}
       {!isSnapshotMode && (
-        <div className="fixed right-4 top-1/2 -translate-y-1/2 z-40 flex flex-col items-center gap-1 bg-white/90 backdrop-blur-xs p-1 rounded-xl border border-neutral-200/80 shadow-[0_2px_8px_rgba(0,0,0,0.04)] pointer-events-auto">
+        <div
+          data-ui-chrome="right"
+          className="fixed right-4 top-1/2 -translate-y-1/2 z-40 flex flex-col items-center gap-1 bg-white/90 backdrop-blur-xs p-1 rounded-xl border border-neutral-200/80 shadow-[0_2px_8px_rgba(0,0,0,0.04)] pointer-events-auto"
+        >
           {/* Tasks */}
           <div className="relative group flex items-center">
             <button
@@ -15531,7 +15672,10 @@ export const Canvas: React.FC<CanvasProps> = ({
 
       {/* Bottom Right Controls - Zoom, Reset, Undo, Redo */}
       {!isSnapshotMode && (
-        <div className="absolute bottom-5 right-5 flex items-center gap-1.5 bg-white/90 backdrop-blur-xs p-1 rounded-lg border border-neutral-200/80 shadow-[0_1px_3px_rgba(0,0,0,0.02)] pointer-events-auto z-40">
+        <div
+          data-ui-chrome="bottom"
+          className="absolute bottom-5 right-5 flex items-center gap-1.5 bg-white/90 backdrop-blur-xs p-1 rounded-lg border border-neutral-200/80 shadow-[0_1px_3px_rgba(0,0,0,0.02)] pointer-events-auto z-40"
+        >
           <button
             id="btn-undo-action"
             onClick={handleUndo}
@@ -15585,7 +15729,7 @@ export const Canvas: React.FC<CanvasProps> = ({
 
       {/* Site Version Badge (Bottom Left) */}
       {!isSnapshotMode && (
-        <div className="fixed bottom-4 left-4 z-40 pointer-events-auto">
+        <div data-ui-chrome="bottom" className="fixed bottom-4 left-4 z-40 pointer-events-auto">
           <div className="flex items-center gap-1.5 bg-white/90 backdrop-blur-xs px-2.5 py-1.5 rounded-xl border border-neutral-200/80 shadow-[0_2px_8px_rgba(0,0,0,0.04)] text-xs font-medium text-neutral-600 select-none">
             <span className="font-semibold text-neutral-800 hidden xs:inline">SimpleTeam 2027</span>
             <span className="font-semibold text-neutral-800 xs:hidden">SimpleTeam</span>
@@ -15597,7 +15741,10 @@ export const Canvas: React.FC<CanvasProps> = ({
 
       {/* Center Hints Pill Badge */}
       {!isSnapshotMode && (
-        <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 pointer-events-auto flex items-center gap-2 bg-white/90 backdrop-blur-xs px-3 py-1.5 rounded-xl border border-neutral-200/80 shadow-[0_2px_8px_rgba(0,0,0,0.04)] text-xs text-neutral-600 select-none">
+        <div
+          data-ui-chrome="bottom"
+          className="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 pointer-events-auto flex items-center gap-2 bg-white/90 backdrop-blur-xs px-3 py-1.5 rounded-xl border border-neutral-200/80 shadow-[0_2px_8px_rgba(0,0,0,0.04)] text-xs text-neutral-600 select-none"
+        >
           <span className="font-medium text-neutral-700 truncate max-w-[220px] sm:max-w-none">
             {t(`canvas.hints.${randomHintKey}`)}
           </span>
