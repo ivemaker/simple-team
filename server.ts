@@ -14436,13 +14436,33 @@ ${bodyFormatted}
     }
   });
 
-  // Vite middleware for development
+  // Vite middleware for development (bind port 3000 immediately while Vite initializes)
   if (process.env.NODE_ENV !== 'production') {
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
+    let resolvedViteMiddlewares: express.RequestHandler | null = null;
+    const vitePromise = createViteServer({
+      server: {
+        middlewareMode: true,
+        ...(process.env.DISABLE_HMR === 'true' ? { hmr: false, watch: null } : {}),
+      },
       appType: 'spa',
+    })
+      .then((vite) => {
+        resolvedViteMiddlewares = vite.middlewares as unknown as express.RequestHandler;
+        return resolvedViteMiddlewares;
+      })
+      .catch((err) => {
+        console.error('Failed to initialize Vite dev middleware:', err);
+        throw err;
+      });
+
+    app.use((req, res, next) => {
+      if (resolvedViteMiddlewares) {
+        return resolvedViteMiddlewares(req, res, next);
+      }
+      vitePromise
+        .then((middlewares) => middlewares(req, res, next))
+        .catch(next);
     });
-    app.use(vite.middlewares);
   } else {
     const distPath = path.join(process.cwd(), 'dist');
     app.use(express.static(distPath));
@@ -14456,4 +14476,7 @@ ${bodyFormatted}
   });
 }
 
-startServer();
+startServer().catch((err) => {
+  console.error('Failed to start SimpleTeam server:', err);
+  process.exit(1);
+});

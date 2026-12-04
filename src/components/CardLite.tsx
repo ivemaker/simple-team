@@ -26,6 +26,7 @@ import {
 } from '../utils/cardTranslationPieces';
 import { useCardShowOriginal } from '../utils/translationJobs';
 import { useExpandedBodiesMap } from '../lib/expandedBodiesStorage';
+import type { ClaimedCardHolder } from '../hooks/useRoomPresence';
 
 const SKELETON_STRIPES_BG =
   'repeating-linear-gradient(to bottom, rgba(229,229,229,0.85) 0, rgba(229,229,229,0.85) calc(8px * var(--lite-title-scale, 1)), transparent calc(8px * var(--lite-title-scale, 1)), transparent calc(20px * var(--lite-title-scale, 1)))';
@@ -50,6 +51,7 @@ export interface CardLiteProps {
   onSelect?: (id: string, isShift?: boolean) => void;
   onOpenRoom?: (card: Card, cardDomRect: DOMRect | null) => void;
   openCommentsCount?: number;
+  claimedHolder?: ClaimedCardHolder | null;
 }
 
 const CardLiteComponent: React.FC<CardLiteProps> = ({
@@ -72,6 +74,7 @@ const CardLiteComponent: React.FC<CardLiteProps> = ({
   onSelect,
   onOpenRoom,
   openCommentsCount = 0,
+  claimedHolder = null,
 }) => {
   const { t, i18n } = useTranslation();
   const uiLang: TextLang = i18n.language === 'ru' ? 'ru' : 'en';
@@ -201,16 +204,25 @@ const CardLiteComponent: React.FC<CardLiteProps> = ({
           : undefined,
         width: `${effectiveWidth}px`,
         height: `${effectiveHeight}px`,
+        ...(claimedHolder
+          ? {
+              borderWidth: '2px',
+              borderStyle: 'solid',
+              borderColor: claimedHolder.color,
+            }
+          : {}),
       }}
-      className={`group bg-white rounded-lg border flex flex-col select-none touch-none overflow-hidden relative cursor-grab ${
-        isHighlighted ? 'card-focus-highlight ' : ''
-      }${
+      className={`group bg-white rounded-lg border flex flex-col select-none touch-none overflow-hidden relative ${
+        claimedHolder ? 'cursor-not-allowed' : 'cursor-grab'
+      } ${isHighlighted ? 'card-focus-highlight ' : ''}${
         hasArrivalHighlight
           ? isReducedMotionHighlight
             ? 'arrival-glow-static '
             : 'arrival-glow-animated '
           : ''
-      }border-neutral-200/90 hover:border-neutral-300 shadow-[0_1px_4px_rgba(0,0,0,0.02)] z-10`}
+      }${
+        claimedHolder ? '' : 'border-neutral-200/90 hover:border-neutral-300 '
+      }shadow-[0_1px_4px_rgba(0,0,0,0.02)] z-10`}
     >
       {isStickerCaptureHighlighted && (
         <div className="absolute inset-0 z-30 pointer-events-none rounded-lg border-2 border-indigo-500 bg-indigo-500/[0.06]" />

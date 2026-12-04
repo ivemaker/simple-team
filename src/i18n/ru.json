@@ -1395,5 +1395,16 @@
     "sending": "Отправка…",
     "sentToast": "Позвали: {{count}}",
     "maxLimitHint": "До 10 человек"
+  },
+  "occupied": {
+    "title": "Сейчас с карточкой работает {{name}}",
+    "body": "Изменять её нельзя, пока {{name}} её не отпустит. Можно попросить освободить.",
+    "askToRelease": "Попросить освободить",
+    "askToReleaseCooldown": "Попросить освободить ({{seconds}}с)",
+    "ok": "Ок",
+    "requestSent": "Запрос отправлен",
+    "releaseRequestToast": "{{name}} просит освободить «{{title}}»",
+    "releaseNow": "Освободить",
+    "later": "Позже"
   }
 }

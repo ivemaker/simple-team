@@ -41,16 +41,22 @@ interface TaskStatusPillProps {
   status: TaskStatus | null | undefined;
   onChange?: (next: TaskStatus) => void;
   interactive?: boolean;
+  blocked?: boolean;
+  onBlockedClick?: () => void;
   size?: 'sm' | 'md';
   compact?: boolean;
+  onOpenChange?: (open: boolean) => void;
 }
 
 export const TaskStatusPill: React.FC<TaskStatusPillProps> = ({
   status,
   onChange,
   interactive = true,
+  blocked = false,
+  onBlockedClick,
   size = 'sm',
   compact = false,
+  onOpenChange,
 }) => {
   const { t } = useTranslation();
   const [isOpen, setIsOpen] = useState(false);
@@ -60,10 +66,19 @@ export const TaskStatusPill: React.FC<TaskStatusPillProps> = ({
   const currentLabel = t(config.labelKey, config.defaultLabel);
   const IconComponent = config.icon;
 
+  const updateOpen = (next: boolean) => {
+    setIsOpen(next);
+    onOpenChange?.(next);
+  };
+
   const handleClick = (e: React.MouseEvent) => {
     e.stopPropagation();
+    if (blocked) {
+      onBlockedClick?.();
+      return;
+    }
     if (!interactive || !onChange) return;
-    setIsOpen((prev) => !prev);
+    updateOpen(!isOpen);
   };
 
   const sizeClasses = compact
@@ -78,17 +93,19 @@ export const TaskStatusPill: React.FC<TaskStatusPillProps> = ({
         ref={btnRef}
         type="button"
         data-drag-ignore="true"
-        disabled={!interactive}
+        disabled={!interactive && !blocked}
         onClick={handleClick}
         title={
-          interactive
+          interactive || blocked
             ? `${t('tasks.statusColumn', 'Status')}: ${currentLabel}`
             : `${t('tasks.statusColumn', 'Status')}: ${currentLabel}`
         }
         className={`inline-flex items-center justify-center font-medium rounded-full border transition-all select-none whitespace-nowrap shrink-0 ${
           sizeClasses
         } ${config.baseClass} ${
-          interactive
+          blocked
+            ? 'cursor-not-allowed'
+            : interactive
             ? `${config.hoverClass} cursor-pointer active:scale-95`
             : 'cursor-default pointer-events-none'
         }`}
@@ -97,10 +114,10 @@ export const TaskStatusPill: React.FC<TaskStatusPillProps> = ({
         {!compact && <span>{currentLabel}</span>}
       </button>
 
-      {interactive && (
+      {interactive && !blocked && (
         <CardPopover
           isOpen={isOpen}
-          onClose={() => setIsOpen(false)}
+          onClose={() => updateOpen(false)}
           anchorRef={btnRef}
           placement="bottom"
           align="start"
@@ -120,7 +137,7 @@ export const TaskStatusPill: React.FC<TaskStatusPillProps> = ({
                   type="button"
                   onClick={() => {
                     onChange?.(st);
-                    setIsOpen(false);
+                    updateOpen(false);
                   }}
                   className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-left transition-colors cursor-pointer ${
                     isSelected ? 'bg-neutral-100 font-semibold text-neutral-900' : 'text-neutral-700 hover:bg-neutral-50'

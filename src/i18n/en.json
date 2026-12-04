@@ -1379,5 +1379,16 @@
     "sending": "Sending…",
     "sentToast": "Pinged: {{count}}",
     "maxLimitHint": "Up to 10 people"
+  },
+  "occupied": {
+    "title": "{{name}} is currently editing this card",
+    "body": "You cannot edit it until {{name}} releases it. You can ask them to release it.",
+    "askToRelease": "Ask to release",
+    "askToReleaseCooldown": "Ask to release ({{seconds}}s)",
+    "ok": "OK",
+    "requestSent": "Request sent",
+    "releaseRequestToast": "{{name}} asks to release \"{{title}}\"",
+    "releaseNow": "Release",
+    "later": "Later"
   }
 }

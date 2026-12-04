@@ -49,7 +49,10 @@ import {
   Table,
   Box,
   MessageSquare,
+  Star,
+  Link,
 } from 'lucide-react';
+import type { ClaimedCardHolder } from '../hooks/useRoomPresence';
 import { ConfirmDialog } from './ConfirmDialog';
 import { UploadCommentDialog } from './UploadCommentDialog';
 import {
@@ -193,6 +196,10 @@ import { getSupabase } from '../lib/supabase';
 import { getNextAvailableCardTitle } from '../lib/cardTitleService';
 import { ATTACHMENT_SELECT_COLUMNS, mapAttachmentRow } from '../lib/cardMediaService';
 import { useExpandedBodiesMap, setBodyExpandedLocal } from '../lib/expandedBodiesStorage';
+import {
+  incrementMountedCardItem,
+  decrementMountedCardItem,
+} from '../utils/perfMetrics';
 
 // Detect touch device once
 const isTouchDevice =
@@ -306,6 +313,12 @@ interface CardItemProps {
   isParentStickerLocked?: boolean;
   openCommentsCount?: number;
   onOpenComments?: (cardId: string) => void;
+  claimedHolder?: ClaimedCardHolder | null;
+  onBlockedAction?: (cardId: string) => void;
+  onEditingActivityChange?: (cardId: string, active: boolean) => void;
+  isFavorite?: boolean;
+  onToggleFavorite?: (card: Card) => void;
+  onCopyCardLink?: (card: Card) => void;
 }
 
 const MAX_FILE_SIZE = 50 * 1024 * 1024; // 50MB
@@ -381,8 +394,20 @@ const CardItemComponent: React.FC<CardItemProps> = ({
   isParentStickerLocked = false,
   openCommentsCount = 0,
   onOpenComments,
+  claimedHolder = null,
+  onBlockedAction,
+  onEditingActivityChange,
+  isFavorite = false,
+  onToggleFavorite,
+  onCopyCardLink,
 }) => {
   const { t, i18n: i18nInstance } = useTranslation();
+  useEffect(() => {
+    incrementMountedCardItem();
+    return () => {
+      decrementMountedCardItem();
+    };
+  }, []);
   const effectiveScale = scaleRef?.current ?? scale ?? 1;
 
   // Parse clean text body and metadata
@@ -421,12 +446,12 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
 }
 
   useEffect(() => {
-    if (autoSelectTitle && canEdit && variant !== 'shared') {
+    if (autoSelectTitle && canEdit && variant !== 'shared' && !claimedHolder) {
       setIsEditingTitle(true);
     } else {
       setIsEditingTitle(false);
     }
-  }, [autoSelectTitle, canEdit, variant]);
+  }, [autoSelectTitle, canEdit, variant, claimedHolder]);
 
   useEffect(() => {
     if (isEditingTitle && titleInputRef.current) {
@@ -616,6 +641,15 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
     setActiveItemPickerId(itemId);
   }, []);
 
+  const handleRowBlockedAction = useCallback(() => {
+    onBlockedAction?.(card.id);
+  }, [onBlockedAction, card.id]);
+
+  const cardEffectiveDue = useMemo(
+    () => computeEffectiveDue(card.due_at, checklist).effectiveDue,
+    [card.due_at, checklist]
+  );
+
   const [noticeMessage, setNoticeMessage] = useState<string | null>(null);
 
   // Google Table attach state
@@ -699,14 +733,22 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
   const isCardLockedByTranslation = useIsCardTranslationRunning(effectiveCardId);
   const isTranslationRunning = Boolean(translationJob?.running) || isCardLockedByTranslation;
   const showOriginal = useCardShowOriginal(userId, effectiveCardId);
+  const isClaimed = Boolean(claimedHolder);
+  const canNormallyEdit =
+    variant !== 'shared' &&
+    canEdit !== false &&
+    !isTranslationRunning &&
+    !isParentStickerLocked;
   const canToggleItems =
     (isSharedPin ? (accessRole === 'editor' && canEdit !== false) : (canEdit !== false)) &&
-    !isTranslationRunning;
+    !isTranslationRunning &&
+    !isClaimed;
   const canEditContent = canToggleItems && !isParentStickerLocked;
   const canEditStructure =
     (isSharedPin ? false : (canEdit !== false)) &&
     !isTranslationRunning &&
-    !isParentStickerLocked;
+    !isParentStickerLocked &&
+    !isClaimed;
   const isEditable = canEditContent;
   const isTask = card.type === 'task';
   const canEditTask = canEditContent;
@@ -770,7 +812,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
   };
 
   useEffect(() => {
-    if (isTranslationRunning || isParentStickerLocked) {
+    if (isTranslationRunning || isParentStickerLocked || isClaimed) {
       setIsEditingTitle(false);
       setIsBodyFocused(false);
       setEditingTitleGroupId(null);
@@ -778,8 +820,20 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
       setIsLabelPickerOpen(false);
       setIsDatePickerOpen(false);
       setIsCardAssigneeMenuOpen(false);
+      setOpenMenuKey(null);
+      setOpenItemAssigneeKey(null);
+      setActiveItemPickerId(null);
+      setIsTableModalOpen(false);
+      setIsDrawingModalOpen(false);
+      setPendingCropFile(null);
+      setPendingUploadComment(null);
+      setPendingCropSource(null);
+      setPendingCropCoverFile(null);
+      setDropChoicePending(null);
+      setConfirmDeleteGroup(null);
+      setIsRescheduleModalOpen(false);
     }
-  }, [isTranslationRunning, isParentStickerLocked]);
+  }, [isTranslationRunning, isParentStickerLocked, isClaimed]);
 
   const cardEffective = computeEffectiveDue(card.due_at, checklist);
   const cardOverdue = isTaskOverdue(cardEffective.effectiveDue, card.status);
@@ -3266,6 +3320,38 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
   const [dropChoicePending, setDropChoicePending] = useState<{ files: File[] } | null>(null);
   const [rememberDropChoice, setRememberDropChoice] = useState(false);
 
+  const isAnyLocalEditing = Boolean(
+    isEditingTitle ||
+      isBodyFocused ||
+      editingTitleGroupId ||
+      isAttachMenuOpen ||
+      isLabelPickerOpen ||
+      isDatePickerOpen ||
+      isCardAssigneeMenuOpen ||
+      openMenuKey ||
+      openItemAssigneeKey ||
+      activeItemPickerId ||
+      isTableModalOpen ||
+      isDrawingModalOpen ||
+      pendingCropFile ||
+      pendingUploadComment ||
+      pendingCropSource ||
+      pendingCropCoverFile ||
+      dropChoicePending ||
+      confirmDeleteGroup ||
+      isRescheduleModalOpen
+  );
+
+  useEffect(() => {
+    onEditingActivityChange?.(card.id, isAnyLocalEditing);
+  }, [card.id, isAnyLocalEditing, onEditingActivityChange]);
+
+  useEffect(() => {
+    return () => {
+      onEditingActivityChange?.(card.id, false);
+    };
+  }, [card.id, onEditingActivityChange]);
+
   const handleReplaceCoverFile = async (file: File | Blob, additionalFiles?: File[]) => {
     if (file.size > MAX_FILE_SIZE) {
       setUploadError(t("card.fileTooLarge50Mb"));
@@ -3427,6 +3513,9 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
     if (!canEditStructure) {
       e.preventDefault();
       e.stopPropagation();
+      if (isClaimed && canNormallyEdit) {
+        onBlockedAction?.(card.id);
+      }
       return;
     }
     e.preventDefault();
@@ -3578,6 +3667,12 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
   // Resizing logic
   const handlePointerDownResize = (e: React.PointerEvent) => {
     if (isParentStickerLocked) return;
+    if (isClaimed) {
+      e.stopPropagation();
+      e.preventDefault();
+      onBlockedAction?.(card.id);
+      return;
+    }
     e.stopPropagation();
     e.preventDefault();
 
@@ -3653,6 +3748,12 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
 
   const handleResetAutoHeight = (e: React.MouseEvent) => {
     if (isParentStickerLocked) return;
+    if (isClaimed) {
+      e.stopPropagation();
+      e.preventDefault();
+      onBlockedAction?.(card.id);
+      return;
+    }
     e.stopPropagation();
     e.preventDefault();
 
@@ -3745,8 +3846,15 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
           height: `${effectiveHeight}px`,
           willChange: activeIsDragging ? 'transform' : 'auto',
           pointerEvents: activeIsDragging ? 'none' : undefined,
+          ...(claimedHolder && !isDragOver
+            ? {
+                borderWidth: '2px',
+                borderStyle: 'solid',
+                borderColor: claimedHolder.color,
+              }
+            : {}),
         }}
-        className={`group bg-white rounded-lg border transition-shadow duration-150 flex flex-col select-none touch-none overflow-hidden relative ${
+        className={`group bg-white rounded-lg border transition-shadow duration-150 flex flex-col select-none touch-none overflow-hidden relative [contain:layout_paint_style] ${
           isCardTargetOfItemDrop || isCardTargetOfDropInside ? 'ring-2 ring-blue-500 ring-offset-2 border-blue-500 shadow-md ' : ''
         }${
           isHighlighted ? 'card-focus-highlight ' : ''
@@ -3764,8 +3872,10 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
             : isAttachMenuOpen
             ? 'border-neutral-300 shadow-[0_4px_16px_rgba(0,0,0,0.06)] z-50'
             : isSelected
-            ? 'border-blue-500 ring-1 ring-blue-500 shadow-none z-20 cursor-grab'
-            : 'border-neutral-200/90 hover:border-neutral-300 shadow-[0_1px_4px_rgba(0,0,0,0.02)] hover:shadow-[0_2px_6px_rgba(0,0,0,0.04)] z-10 cursor-grab'
+            ? `border-blue-500 ring-1 ring-blue-500 shadow-none z-20 ${isClaimed ? 'cursor-not-allowed' : 'cursor-grab'}`
+            : `${claimedHolder ? '' : 'border-neutral-200/90 hover:border-neutral-300 '}shadow-[0_1px_4px_rgba(0,0,0,0.02)] hover:shadow-[0_2px_6px_rgba(0,0,0,0.04)] z-10 ${
+                isClaimed ? 'cursor-not-allowed' : 'cursor-grab'
+              }`
         }`}
       >
         {/* Highlight overlay when card center falls inside drawn sticker box */}
@@ -3831,6 +3941,20 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
           {/* Card Media Header (Image, Video, Audio or Document) */}
           {cardMedia && (
           <div className="w-full relative overflow-hidden rounded-t-[7px] bg-neutral-50 border-b border-neutral-100 group/media select-none">
+            {claimedHolder && (
+              <div
+                style={{ borderColor: claimedHolder.color }}
+                className="absolute top-2 left-2 z-20 pointer-events-none inline-flex items-center gap-1 pl-0.5 pr-1.5 py-0.5 rounded-full bg-white/95 backdrop-blur-xs border shadow-xs max-w-[150px]"
+              >
+                <UserAvatar person={claimedHolder} userId={claimedHolder.userId} size={14} />
+                <span
+                  className="text-[10px] font-semibold leading-none truncate"
+                  style={{ color: claimedHolder.color }}
+                >
+                  {claimedHolder.name}
+                </span>
+              </div>
+            )}
             {/* 1. Media Visual / Player Container */}
             <div
               className={`w-full relative ${isTouchDevice ? 'cursor-pointer' : ''}`}
@@ -4045,12 +4169,16 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                     : 'opacity-0 group-hover/media:opacity-100'
                 }`}
               >
-                {isMediaImage && canEditStructure && (
+                {isMediaImage && (canEditStructure || (isClaimed && canNormallyEdit)) && (
                   <button
                     type="button"
                     data-drag-ignore="true"
                     onClick={(e) => {
                       e.stopPropagation();
+                      if (isClaimed) {
+                        onBlockedAction?.(card.id);
+                        return;
+                      }
                       setPendingCropSource({
                         url: cardMedia.url,
                         name: cardMedia.name,
@@ -4060,21 +4188,29 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                       });
                     }}
                     title={t("card.cropImage")}
-                    className="p-1 rounded-md bg-black/60 hover:bg-black/80 text-white backdrop-blur-xs transition-colors cursor-pointer shadow-xs"
+                    className={`p-1 rounded-md bg-black/60 hover:bg-black/80 text-white backdrop-blur-xs transition-colors shadow-xs ${
+                      isClaimed ? 'cursor-not-allowed' : 'cursor-pointer'
+                    }`}
                   >
                     <Crop className="w-3.5 h-3.5" />
                   </button>
                 )}
-                {canEditStructure && (
+                {(canEditStructure || (isClaimed && canNormallyEdit)) && (
                   <button
                     type="button"
                     data-drag-ignore="true"
                     onClick={(e) => {
                       e.stopPropagation();
+                      if (isClaimed) {
+                        onBlockedAction?.(card.id);
+                        return;
+                      }
                       replaceCoverInputRef.current?.click();
                     }}
                     title={t("card.replaceCover")}
-                    className="p-1 rounded-md bg-black/60 hover:bg-black/80 text-white backdrop-blur-xs transition-colors cursor-pointer shadow-xs"
+                    className={`p-1 rounded-md bg-black/60 hover:bg-black/80 text-white backdrop-blur-xs transition-colors shadow-xs ${
+                      isClaimed ? 'cursor-not-allowed' : 'cursor-pointer'
+                    }`}
                   >
                     <ImageUp className="w-3.5 h-3.5" />
                   </button>
@@ -4095,16 +4231,22 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                 >
                   <Eye className="w-3.5 h-3.5" />
                 </button>
-                {canEditStructure && (
+                {(canEditStructure || (isClaimed && canNormallyEdit)) && (
                   <button
                     type="button"
                     data-drag-ignore="true"
                     onClick={(e) => {
                       e.stopPropagation();
+                      if (isClaimed) {
+                        onBlockedAction?.(card.id);
+                        return;
+                      }
                       handleDeleteAttachment(0);
                     }}
                     title={t("card.deleteMedia")}
-                    className="p-1 rounded-md bg-black/60 hover:bg-red-600 text-white backdrop-blur-xs transition-colors cursor-pointer shadow-xs"
+                    className={`p-1 rounded-md bg-black/60 hover:bg-red-600 text-white backdrop-blur-xs transition-colors shadow-xs ${
+                      isClaimed ? 'cursor-not-allowed' : 'cursor-pointer'
+                    }`}
                   >
                     <X className="w-3.5 h-3.5" />
                   </button>
@@ -4143,7 +4285,11 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
         )}
 
         {/* Top bar with title and action buttons */}
-        <div className={`flex items-center justify-between px-3.5 ${variant === 'shared' ? 'pt-1' : 'pt-2'} pb-0.5 shrink-0 relative cursor-grab`}>
+        <div
+          className={`flex items-center justify-between px-3.5 ${variant === 'shared' ? 'pt-1' : 'pt-2'} pb-0.5 shrink-0 relative ${
+            isClaimed ? 'cursor-not-allowed' : 'cursor-grab'
+          }`}
+        >
           <div className="flex-1 mr-1.5 flex items-center min-w-0">
             {variant === 'shared' ? (
               <div
@@ -4207,7 +4353,9 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
               />
             ) : (
               <div
-                className="w-full text-sm font-semibold text-neutral-900 truncate select-none leading-tight py-0.5 cursor-grab"
+                className={`w-full text-sm font-semibold text-neutral-900 truncate select-none leading-tight py-0.5 ${
+                  isClaimed ? 'cursor-not-allowed' : 'cursor-grab'
+                }`}
                 title={canEditContent ? t("card.titleTooltip") : (displayTitle || "")}
                 onDoubleClick={(e) => {
                   setIsEditingTitle(false);
@@ -4222,6 +4370,21 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
           </div>
 
           <div className="flex items-center gap-1 shrink-0 relative">
+            {claimedHolder && !cardMedia && (
+              <div
+                style={{ borderColor: claimedHolder.color }}
+                className="pointer-events-none inline-flex items-center gap-1 pl-0.5 pr-1.5 py-0.5 rounded-full bg-white border shadow-2xs max-w-[110px] shrink-0"
+              >
+                <UserAvatar person={claimedHolder} userId={claimedHolder.userId} size={14} />
+                <span
+                  className="text-[10px] font-semibold leading-none truncate"
+                  style={{ color: claimedHolder.color }}
+                >
+                  {claimedHolder.name}
+                </span>
+              </div>
+            )}
+
             {/* Open comments badge */}
             {openCommentsCount > 0 && (
               <button
@@ -4270,8 +4433,8 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
               </div>
             )}
 
-            {/* Actions: Pencil, Attach dropdown menu, Task Toggle (normal cards only, gated by isEditable) */}
-            {variant !== 'shared' && isEditable && (
+            {/* Actions: Pencil, Attach dropdown menu, Task Toggle (normal cards only, gated by isEditable/blocked) */}
+            {variant !== 'shared' && (isEditable || (isClaimed && canNormallyEdit)) && (
               <div className="flex items-center gap-0.5 shrink-0 relative">
                 {/* Pencil icon button to rename card */}
                 {!isEditingTitle && (
@@ -4281,6 +4444,10 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                     data-drag-ignore="true"
                     onClick={(e) => {
                       e.stopPropagation();
+                      if (isClaimed) {
+                        onBlockedAction?.(card.id);
+                        return;
+                      }
                       setIsEditingTitle(true);
                       setTimeout(() => {
                         titleInputRef.current?.focus();
@@ -4288,7 +4455,9 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                       }, 10);
                     }}
                     title={t("card.renameCard")}
-                    className="opacity-0 group-hover:opacity-100 transition-opacity p-1 text-neutral-400 hover:text-neutral-800 hover:bg-neutral-100 rounded cursor-pointer shrink-0"
+                    className={`opacity-0 group-hover:opacity-100 transition-opacity p-1 text-neutral-400 hover:text-neutral-800 hover:bg-neutral-100 rounded shrink-0 ${
+                      isClaimed ? 'cursor-not-allowed' : 'cursor-pointer'
+                    }`}
                   >
                     <Pencil className="w-3.5 h-3.5" />
                   </button>
@@ -4304,11 +4473,17 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                     disabled={isUploading}
                     onClick={(e) => {
                       e.stopPropagation();
+                      if (isClaimed) {
+                        onBlockedAction?.(card.id);
+                        return;
+                      }
                       setIsAttachMenuOpen((prev) => !prev);
                     }}
                     title={t("card.attachTooltip")}
-                    className={`p-1 rounded cursor-pointer transition-opacity ${
-                      isAttachMenuOpen
+                    className={`p-1 rounded transition-opacity ${
+                      isClaimed ? 'cursor-not-allowed' : 'cursor-pointer'
+                    } ${
+                      isAttachMenuOpen && !isClaimed
                         ? 'bg-neutral-100 text-neutral-900 opacity-100'
                         : 'text-neutral-400 hover:text-neutral-800 hover:bg-neutral-100 opacity-0 group-hover:opacity-100'
                     }`}
@@ -4321,23 +4496,25 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                   </button>
 
                   {/* Attach Dropdown Menu */}
-                  <AttachmentMenu
-                    isOpen={isAttachMenuOpen}
-                    anchorRef={attachBtnRef}
-                    onClose={() => setIsAttachMenuOpen(false)}
-                    onSelectMedia={() => mediaInputRef.current?.click()}
-                    onSelectFile={() => fileInputRef.current?.click()}
-                    onSelectSketch={() => setIsDrawingModalOpen(true)}
-                    onSelectChecklist={handleAddNewChecklistGroup}
-                    onSelectTable={() => {
-                      setTableUrlInput('');
-                      setTableError(null);
-                      setTableAttachMode(cardMedia ? 'cover' : 'inside');
-                      setIsTableModalOpen(true);
-                    }}
-                    idPrefix={card.id}
-                    className="absolute right-0 top-7"
-                  />
+                  {!isClaimed && (
+                    <AttachmentMenu
+                      isOpen={isAttachMenuOpen}
+                      anchorRef={attachBtnRef}
+                      onClose={() => setIsAttachMenuOpen(false)}
+                      onSelectMedia={() => mediaInputRef.current?.click()}
+                      onSelectFile={() => fileInputRef.current?.click()}
+                      onSelectSketch={() => setIsDrawingModalOpen(true)}
+                      onSelectChecklist={handleAddNewChecklistGroup}
+                      onSelectTable={() => {
+                        setTableUrlInput('');
+                        setTableError(null);
+                        setTableAttachMode(cardMedia ? 'cover' : 'inside');
+                        setIsTableModalOpen(true);
+                      }}
+                      idPrefix={card.id}
+                      className="absolute right-0 top-7"
+                    />
+                  )}
                 </div>
 
                 {/* Task toggle button */}
@@ -4345,9 +4522,18 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                   type="button"
                   id={`card-toggle-task-${card.id}`}
                   data-drag-ignore="true"
-                  onClick={handleToggleTask}
+                  onClick={(e) => {
+                    if (isClaimed) {
+                      e.stopPropagation();
+                      onBlockedAction?.(card.id);
+                      return;
+                    }
+                    handleToggleTask(e);
+                  }}
                   title={isTask ? t("card.unmarkTask") : t("card.markTask")}
-                  className={`p-1 rounded cursor-pointer transition-opacity ${
+                  className={`p-1 rounded transition-opacity ${
+                    isClaimed ? 'cursor-not-allowed' : 'cursor-pointer'
+                  } ${
                     isTask
                       ? 'opacity-100 text-blue-500 hover:text-blue-600 hover:bg-blue-50'
                       : 'opacity-0 group-hover:opacity-100 text-neutral-400 hover:text-blue-500 hover:bg-neutral-100'
@@ -4463,7 +4649,13 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
           ) : !isBodyFocused ? (
             <div
               id={`card-body-preview-${card.id}`}
+              data-drag-ignore={isClaimed && canNormallyEdit ? 'true' : undefined}
               onClick={(e) => {
+                if (isClaimed && canNormallyEdit) {
+                  e.stopPropagation();
+                  onBlockedAction?.(card.id);
+                  return;
+                }
                 if (!isEditable || isBodyProcessing) return;
                 setProcessingFailed(false);
                 previewBodyHeightRef.current = e.currentTarget.offsetHeight;
@@ -4479,8 +4671,12 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                   }
                 }, 10);
               }}
-              className={`w-full text-sm text-neutral-600 select-text transition-colors ${
-                !isEditable || isBodyProcessing ? 'cursor-default opacity-85' : 'cursor-text hover:text-neutral-800'
+              className={`w-full text-sm text-neutral-600 transition-colors ${
+                isClaimed && canNormallyEdit
+                  ? 'cursor-not-allowed opacity-85 select-none'
+                  : !isEditable || isBodyProcessing
+                  ? 'cursor-default opacity-85 select-text'
+                  : 'cursor-text hover:text-neutral-800 select-text'
               }`}
               style={{
                 wordBreak: 'break-word',
@@ -4660,7 +4856,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                   <div
                     key={group.id}
                     data-checklist-group-container={group.id}
-                    className="flex flex-col gap-1 border-b border-neutral-100/60 pb-1.5 last:border-b-0 [contain:layout_style]"
+                    className="flex flex-col gap-1 border-b border-neutral-100/60 pb-1.5 last:border-b-0 [contain:layout_paint_style]"
                   >
                     {/* List Group Header */}
                     <div
@@ -4701,14 +4897,21 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                           />
                         ) : (
                           <span
-                            onClick={() => {
+                            onClick={(e) => {
+                              if (variant !== 'shared' && isClaimed && canNormallyEdit) {
+                                e.stopPropagation();
+                                onBlockedAction?.(card.id);
+                                return;
+                              }
                               if (variant !== 'shared' && isEditable) {
                                 setEditingTitleGroupId(group.id);
                                 setTitleInputValues((prev) => ({ ...prev, [group.id]: group.title }));
                               }
                             }}
                             className={`truncate font-semibold transition-colors ${
-                              variant !== 'shared' && isEditable
+                              variant !== 'shared' && isClaimed && canNormallyEdit
+                                ? 'cursor-not-allowed'
+                                : variant !== 'shared' && isEditable
                                 ? 'cursor-pointer hover:text-neutral-900'
                                 : 'cursor-default'
                             }`}
@@ -4730,15 +4933,21 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                         <span>
                           {doneItems}/{totalItems}
                         </span>
-                        {variant !== 'shared' && isEditable && (
+                        {variant !== 'shared' && (isEditable || (isClaimed && canNormallyEdit)) && (
                           <button
                             type="button"
                             data-drag-ignore="true"
                             onClick={(e) => {
                               e.stopPropagation();
+                              if (isClaimed) {
+                                onBlockedAction?.(card.id);
+                                return;
+                              }
                               handleDeleteChecklistGroup(group.id);
                             }}
-                            className="opacity-0 group-hover/listhead:opacity-100 p-0.5 text-neutral-300 hover:text-rose-600 hover:bg-rose-50 rounded transition-opacity cursor-pointer shrink-0"
+                            className={`opacity-0 group-hover/listhead:opacity-100 p-0.5 text-neutral-300 hover:text-rose-600 hover:bg-rose-50 rounded transition-opacity shrink-0 ${
+                              isClaimed ? 'cursor-not-allowed' : 'cursor-pointer'
+                            }`}
                             title={t("card.deleteChecklistTooltip")}
                           >
                             <Trash2 className="w-3 h-3" />
@@ -4762,83 +4971,101 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                     {/* Group Items (if not collapsed) */}
                     {!isCollapsed && (
                       <div className="flex flex-col gap-1 pr-0.5">
-                        {displayedItems.map((item, idx) => {
-                          const isThisItemDragged =
-                            Boolean(activeChecklistDrag?.isDragging &&
-                            activeChecklistDrag.srcCardId === card.id &&
-                            activeChecklistDrag.item.id === item.id);
-                          const showInsertBefore = Boolean(isGroupSlotTarget && slotPosition === idx);
-                          const showInsertAfter = Boolean(isGroupSlotTarget && idx === displayedItems.length - 1 && slotPosition !== null && slotPosition >= displayedItems.length);
-                          const isThisItemHighlighted = highlightedItemId === item.id;
-                          const isMenuOpen = openMenuKey === `${group.id}:${item.id}`;
-                          const isAssigneeOpen = openItemAssigneeKey === `${group.id}:${item.id}`;
-                          const isDatePickerOpen = activeItemPickerId === item.id;
-                          const translatedItemText =
-                            !showOriginal && item.card_id
-                              ? getValidChecklistEntryTranslation(
-                                  card.checklist_translations,
-                                  uiLang,
-                                  item.card_id,
-                                  item.text
-                                )
-                              : null;
-
-                          return (
-                            <ChecklistItemRow
-                              key={item._clientId || item.id || `chk-${group.id}-${idx}`}
-                              item={item}
-                              displayText={translatedItemText ?? item.text}
-                              groupId={group.id}
-                              cardId={card.id}
-                              idx={idx}
-                              totalVisibleItems={visibleItems.length}
-                              isTask={isTask}
-                              canEdit={canEdit && !isTranslationRunning && !isParentStickerLocked}
-                              canEditContent={canEditContent}
-                              canToggleItems={canToggleItems}
-                              isEditable={isEditable}
-                              variant={variant}
-                              cardWidth={effectiveWidth}
-                              cardTitle={card.title || t("card.cardFallback")}
-                              cardDueAt={card.due_at}
-                              effectiveDue={computeEffectiveDue(card.due_at, checklist).effectiveDue}
-                              isThisItemDragged={isThisItemDragged}
-                              showInsertBefore={showInsertBefore}
-                              showInsertAfter={showInsertAfter}
-                              isThisItemHighlighted={isThisItemHighlighted}
-                              isOpenMenu={isMenuOpen}
-                              showMoveSubmenu={showMoveSubmenu}
-                              cardSearchQuery={cardSearchQuery}
-                              isOpenAssignee={isAssigneeOpen}
-                              isOpenDatePicker={isDatePickerOpen}
-                              checklist={checklist}
-                              existingCards={existingCards}
-                              assigneeOptions={assigneeOptions}
-                              assigneeDisplay={item.assignee_id ? getAssigneeDisplay(item.assignee_id) : undefined}
-                              registerInputRef={registerInputRef}
-                              registerMenuBtnRef={registerMenuBtnRef}
-                              registerAssigneeBtnRef={registerAssigneeBtnRef}
-                              onStartDragChecklistItem={onStartDragChecklistItem}
-                              onToggleChecklistItem={handleToggleChecklistItem}
-                              onFocusItem={handleFocusItem}
-                              onChecklistTextChange={handleChecklistTextChange}
-                              onChecklistTextBlur={handleChecklistTextBlur}
-                              onChecklistKeyDown={handleChecklistKeyDown}
-                              onToggleItemTask={handleToggleItemTask}
-                              onOpenMenu={handleOpenMenu}
-                              setShowMoveSubmenu={setShowMoveSubmenu}
-                              setCardSearchQuery={setCardSearchQuery}
-                              onExtractItem={handleExtractItem}
-                              onMoveItem={handleMoveItem}
-                              onDeleteChecklistItem={handleDeleteChecklistItem}
-                              onItemStatusChange={handleItemStatusChange}
-                              onOpenItemAssignee={handleOpenItemAssignee}
-                              onItemAssigneeChange={handleItemAssigneeChange}
-                              onOpenDatePicker={handleOpenDatePicker}
-                              onItemDatesSave={handleItemDatesSave}
-                            />
+                        {(() => {
+                          const isListDragActive = Boolean(
+                            (activeChecklistDrag?.isDragging &&
+                              ((activeChecklistDrag.srcCardId === card.id &&
+                                activeChecklistDrag.groupId === group.id) ||
+                                (activeChecklistDrag.target?.targetCardId === card.id &&
+                                  activeChecklistDrag.target?.targetListId === group.id))) ||
+                              (activeCardDragHoverTarget &&
+                                activeCardDragHoverTarget.targetCardId === card.id &&
+                                activeCardDragHoverTarget.targetListId === group.id)
                           );
-                        })}
+                          return displayedItems.map((item, idx) => {
+                            const isThisItemDragged =
+                              Boolean(activeChecklistDrag?.isDragging &&
+                              activeChecklistDrag.srcCardId === card.id &&
+                              activeChecklistDrag.item.id === item.id);
+                            const showInsertBefore = Boolean(isGroupSlotTarget && slotPosition === idx);
+                            const showInsertAfter = Boolean(isGroupSlotTarget && idx === displayedItems.length - 1 && slotPosition !== null && slotPosition >= displayedItems.length);
+                            const isThisItemHighlighted = highlightedItemId === item.id;
+                            const rowKey = `${group.id}:${item.id}`;
+                            const isMenuOpen = openMenuKey === rowKey;
+                            const isAssigneeOpen = openItemAssigneeKey === rowKey;
+                            const isDatePickerOpen = activeItemPickerId === item.id;
+                            const isFocusRequested = focusItemKey === rowKey;
+                            const translatedItemText =
+                              !showOriginal && item.card_id
+                                ? getValidChecklistEntryTranslation(
+                                    card.checklist_translations,
+                                    uiLang,
+                                    item.card_id,
+                                    item.text
+                                  )
+                                : null;
+
+                            return (
+                              <ChecklistItemRow
+                                key={item._clientId || item.id || `chk-${group.id}-${idx}`}
+                                item={item}
+                                displayText={translatedItemText ?? item.text}
+                                groupId={group.id}
+                                cardId={card.id}
+                                idx={idx}
+                                totalVisibleItems={visibleItems.length}
+                                isTask={isTask}
+                                canEdit={canNormallyEdit}
+                                canEditContent={canEditContent}
+                                canToggleItems={canToggleItems}
+                                isEditable={isEditable}
+                                variant={variant}
+                                isOccupied={isClaimed}
+                                onBlockedAction={handleRowBlockedAction}
+                                cardWidth={effectiveWidth}
+                                cardTitle={card.title || t("card.cardFallback")}
+                                cardDueAt={card.due_at}
+                                effectiveDue={cardEffectiveDue}
+                                isThisItemDragged={isThisItemDragged}
+                                showInsertBefore={showInsertBefore}
+                                showInsertAfter={showInsertAfter}
+                                isThisItemHighlighted={isThisItemHighlighted}
+                                isOpenMenu={isMenuOpen}
+                                showMoveSubmenu={showMoveSubmenu}
+                                cardSearchQuery={cardSearchQuery}
+                                isOpenAssignee={isAssigneeOpen}
+                                isOpenDatePicker={isDatePickerOpen}
+                                isListDragActive={isListDragActive}
+                                isFocusRequested={isFocusRequested}
+                                checklist={checklist}
+                                existingCards={existingCards}
+                                assigneeOptions={assigneeOptions}
+                                assigneeDisplay={item.assignee_id ? getAssigneeDisplay(item.assignee_id) : undefined}
+                                registerInputRef={registerInputRef}
+                                registerMenuBtnRef={registerMenuBtnRef}
+                                registerAssigneeBtnRef={registerAssigneeBtnRef}
+                                onStartDragChecklistItem={onStartDragChecklistItem}
+                                onToggleChecklistItem={handleToggleChecklistItem}
+                                onFocusItem={handleFocusItem}
+                                onChecklistTextChange={handleChecklistTextChange}
+                                onChecklistTextBlur={handleChecklistTextBlur}
+                                onChecklistKeyDown={handleChecklistKeyDown}
+                                onToggleItemTask={handleToggleItemTask}
+                                onOpenMenu={handleOpenMenu}
+                                setShowMoveSubmenu={setShowMoveSubmenu}
+                                setCardSearchQuery={setCardSearchQuery}
+                                onExtractItem={handleExtractItem}
+                                onMoveItem={handleMoveItem}
+                                onDeleteChecklistItem={handleDeleteChecklistItem}
+                                onItemStatusChange={handleItemStatusChange}
+                                onOpenItemAssignee={handleOpenItemAssignee}
+                                onItemAssigneeChange={handleItemAssigneeChange}
+                                onOpenDatePicker={handleOpenDatePicker}
+                                onItemDatesSave={handleItemDatesSave}
+                              />
+                            );
+                          });
+                        })()}
 
                         {/* Show all / Collapse button for long checklists (> 40 visible items) */}
                         {isLongList && (
@@ -4872,15 +5099,24 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                         )}
 
                         {/* Add Item Button for Group */}
-                        {isEditable && (
+                        {(isEditable || (isClaimed && canNormallyEdit)) && (
                           <button
                             ref={(el) => {
                               addItemBtnRefs.current[group.id] = el;
                             }}
                             type="button"
                             data-drag-ignore="true"
-                            onClick={() => handleAddChecklistItem(group.id)}
-                            className="mt-0.5 flex items-center gap-1 text-[11px] font-medium text-neutral-500 hover:text-neutral-800 hover:bg-neutral-100 px-1.5 py-0.5 rounded cursor-pointer transition-colors w-fit"
+                            onClick={(e) => {
+                              if (isClaimed) {
+                                e.stopPropagation();
+                                onBlockedAction?.(card.id);
+                                return;
+                              }
+                              handleAddChecklistItem(group.id);
+                            }}
+                            className={`mt-0.5 flex items-center gap-1 text-[11px] font-medium text-neutral-500 hover:text-neutral-800 hover:bg-neutral-100 px-1.5 py-0.5 rounded transition-colors w-fit ${
+                              isClaimed ? 'cursor-not-allowed' : 'cursor-pointer'
+                            }`}
                           >
                             <Plus className="w-3 h-3" />
                             <span>{t("checklist.item")}</span>
@@ -4997,6 +5233,8 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
               status={card.status}
               compact={effectiveWidth < 380}
               interactive={isEditable}
+              blocked={isClaimed && canNormallyEdit}
+              onBlockedClick={() => onBlockedAction?.(card.id)}
               onChange={
                 !isEditable
                   ? undefined
@@ -5006,7 +5244,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
             />
 
             {/* Assignee control: read-only badge for shared or viewer, dropdown for editor */}
-            {!isEditable ? (
+            {!isEditable && !(isClaimed && canNormallyEdit) ? (
               card.assignee_id ? (
                 (() => {
                   const disp = getAssigneeDisplay(card.assignee_id, card.assignee_email);
@@ -5032,9 +5270,15 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                     data-drag-ignore="true"
                     onClick={(e) => {
                       e.stopPropagation();
+                      if (isClaimed) {
+                        onBlockedAction?.(card.id);
+                        return;
+                      }
                       setIsCardAssigneeMenuOpen((prev) => !prev);
                     }}
-                    className={`flex items-center gap-1.5 transition-colors cursor-pointer shrink-0 ${
+                    className={`flex items-center gap-1.5 transition-colors shrink-0 ${
+                      isClaimed ? 'cursor-not-allowed' : 'cursor-pointer'
+                    } ${
                       card.assignee_id
                         ? 'border-neutral-200 bg-white text-neutral-800 shadow-2xs'
                         : 'border-neutral-200/90 bg-neutral-50 hover:bg-neutral-100 text-neutral-500'
@@ -5057,74 +5301,76 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                     )}
                   </button>
 
-                  <CardPopover
-                    isOpen={isCardAssigneeMenuOpen}
-                    onClose={() => setIsCardAssigneeMenuOpen(false)}
-                    anchorRef={cardAssigneeBtnRef}
-                    placement="bottom"
-                    align="start"
-                  >
-                    <div className="w-52 max-h-60 overflow-y-auto bg-white/95 backdrop-blur-md rounded-xl border border-neutral-200/90 shadow-xl p-1 flex flex-col gap-0.5 text-xs select-none animate-in fade-in zoom-in-95 duration-100">
-                      <div className="px-2 py-1 text-[10px] font-semibold text-neutral-400 uppercase tracking-wider">
-                        {t("card.assignTooltip")}
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onUpdateCardFields?.(
-                            card.id,
-                            { assignee_id: null },
-                            { assignee_id: card.assignee_id }
-                          );
-                          setIsCardAssigneeMenuOpen(false);
-                        }}
-                        className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-left transition-colors cursor-pointer ${
-                          !card.assignee_id ? 'bg-neutral-100 font-semibold text-neutral-900' : 'text-neutral-700 hover:bg-neutral-50'
-                        }`}
-                      >
-                        <div className="flex items-center gap-2">
-                          <User className="w-3.5 h-3.5 text-neutral-400" />
-                          <span>{t("card.noAssignee")}</span>
+                  {!isClaimed && (
+                    <CardPopover
+                      isOpen={isCardAssigneeMenuOpen}
+                      onClose={() => setIsCardAssigneeMenuOpen(false)}
+                      anchorRef={cardAssigneeBtnRef}
+                      placement="bottom"
+                      align="start"
+                    >
+                      <div className="w-52 max-h-60 overflow-y-auto bg-white/95 backdrop-blur-md rounded-xl border border-neutral-200/90 shadow-xl p-1 flex flex-col gap-0.5 text-xs select-none animate-in fade-in zoom-in-95 duration-100">
+                        <div className="px-2 py-1 text-[10px] font-semibold text-neutral-400 uppercase tracking-wider">
+                          {t("card.assignTooltip")}
                         </div>
-                        {!card.assignee_id && <Check className="w-3.5 h-3.5 text-neutral-800" />}
-                      </button>
-                      {assigneeOptions.map((p) => {
-                        const isSelected = card.assignee_id === p.id;
-                        const label = getPersonLabel(p, t("common.member"));
-                        const tip = getPersonTooltip(p, t("common.member"));
-                        return (
-                          <button
-                            key={p.id}
-                            type="button"
-                            onClick={() => {
-                              onUpdateCardFields?.(
-                                card.id,
-                                { assignee_id: p.id },
-                                { assignee_id: card.assignee_id }
-                              );
-                              setIsCardAssigneeMenuOpen(false);
-                            }}
-                            title={tip}
-                            className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-left transition-colors cursor-pointer ${
-                              isSelected ? 'bg-neutral-100 font-semibold text-neutral-900' : 'text-neutral-700 hover:bg-neutral-50'
-                            }`}
-                          >
-                            <div className="flex items-center gap-2 min-w-0">
-                              <UserAvatar person={p} userId={p.id} size={16} />
-                              <span className="truncate">{label}</span>
-                            </div>
-                            {isSelected && <Check className="w-3.5 h-3.5 text-neutral-800 shrink-0" />}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </CardPopover>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onUpdateCardFields?.(
+                              card.id,
+                              { assignee_id: null },
+                              { assignee_id: card.assignee_id }
+                            );
+                            setIsCardAssigneeMenuOpen(false);
+                          }}
+                          className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-left transition-colors cursor-pointer ${
+                            !card.assignee_id ? 'bg-neutral-100 font-semibold text-neutral-900' : 'text-neutral-700 hover:bg-neutral-50'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2">
+                            <User className="w-3.5 h-3.5 text-neutral-400" />
+                            <span>{t("card.noAssignee")}</span>
+                          </div>
+                          {!card.assignee_id && <Check className="w-3.5 h-3.5 text-neutral-800" />}
+                        </button>
+                        {assigneeOptions.map((p) => {
+                          const isSelected = card.assignee_id === p.id;
+                          const label = getPersonLabel(p, t("common.member"));
+                          const tip = getPersonTooltip(p, t("common.member"));
+                          return (
+                            <button
+                              key={p.id}
+                              type="button"
+                              onClick={() => {
+                                onUpdateCardFields?.(
+                                  card.id,
+                                  { assignee_id: p.id },
+                                  { assignee_id: card.assignee_id }
+                                );
+                                setIsCardAssigneeMenuOpen(false);
+                              }}
+                              title={tip}
+                              className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-left transition-colors cursor-pointer ${
+                                isSelected ? 'bg-neutral-100 font-semibold text-neutral-900' : 'text-neutral-700 hover:bg-neutral-50'
+                              }`}
+                            >
+                              <div className="flex items-center gap-2 min-w-0">
+                                <UserAvatar person={p} userId={p.id} size={16} />
+                                <span className="truncate">{label}</span>
+                              </div>
+                              {isSelected && <Check className="w-3.5 h-3.5 text-neutral-800 shrink-0" />}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </CardPopover>
+                  )}
                 </div>
               );
             })()}
 
             {/* Due date / date range control: read-only badge for shared, popover button for normal */}
-            {!isEditable ? (
+            {!isEditable && !(isClaimed && canNormallyEdit) ? (
               cardDateInfo.display ? (
                 <div
                   className={`flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] select-none shrink-0 ${
@@ -5146,9 +5392,18 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                   type="button"
                   id={`task-due-date-${card.id}`}
                   data-drag-ignore="true"
-                  onClick={handleOpenCardDatePicker}
+                  onClick={(e) => {
+                    if (isClaimed) {
+                      e.stopPropagation();
+                      onBlockedAction?.(card.id);
+                      return;
+                    }
+                    handleOpenCardDatePicker(e);
+                  }}
                   title={t("card.setDueTooltip")}
-                  className={`flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] transition-colors cursor-pointer shrink-0 ${
+                  className={`flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] transition-colors shrink-0 ${
+                    isClaimed ? 'cursor-not-allowed' : 'cursor-pointer'
+                  } ${
                     cardOverdue
                       ? 'bg-rose-50 border-rose-300 text-rose-700 font-medium'
                       : cardDateInfo.display
@@ -5164,21 +5419,23 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                   )}
                 </button>
 
-                <DateTimePickerPopover
-                  isOpen={isDatePickerOpen}
-                  onClose={() => setIsDatePickerOpen(false)}
-                  initialStartAt={card.start_at}
-                  initialDueAt={card.due_at}
-                  initialHasStartTime={card.has_start_time}
-                  initialHasDueTime={card.has_due_time}
-                  maxAllowedDue={maxAllowedDue}
-                  maxAllowedTitle={maxAllowedTitle}
-                  parentCardId={parentCardId}
-                  onSave={(dates) => {
-                    handleSaveCardDates(dates);
-                    setIsDatePickerOpen(false);
-                  }}
-                />
+                {!isClaimed && (
+                  <DateTimePickerPopover
+                    isOpen={isDatePickerOpen}
+                    onClose={() => setIsDatePickerOpen(false)}
+                    initialStartAt={card.start_at}
+                    initialDueAt={card.due_at}
+                    initialHasStartTime={card.has_start_time}
+                    initialHasDueTime={card.has_due_time}
+                    maxAllowedDue={maxAllowedDue}
+                    maxAllowedTitle={maxAllowedTitle}
+                    parentCardId={parentCardId}
+                    onSave={(dates) => {
+                      handleSaveCardDates(dates);
+                      setIsDatePickerOpen(false);
+                    }}
+                  />
+                )}
               </div>
             )}
           </div>
@@ -5255,8 +5512,57 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
             </div>
           )}
 
-          {/* Right actions: Translate button, Color palette button and resize handle */}
+          {/* Right actions: Allowed actions when claimed, Translate button, Color palette button and resize handle */}
           <div className="flex items-center gap-0.5 shrink-0 ml-auto">
+            {isClaimed && onOpenComments && openCommentsCount === 0 && (
+              <button
+                type="button"
+                data-drag-ignore="true"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenComments(card.id);
+                }}
+                title={t('comments.openCardComments')}
+                className="p-0.5 text-neutral-400 hover:text-neutral-900 hover:bg-neutral-100 rounded transition-all cursor-pointer opacity-0 group-hover:opacity-100"
+              >
+                <MessageSquare className="w-3.5 h-3.5" />
+              </button>
+            )}
+
+            {isClaimed && onToggleFavorite && (
+              <button
+                type="button"
+                data-drag-ignore="true"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onToggleFavorite(card);
+                }}
+                title={isFavorite ? t('favorites.removeTooltip', 'Remove from favorites') : t('favorites.addTooltip', 'Add to favorites')}
+                className={`p-0.5 hover:bg-neutral-100 rounded transition-all cursor-pointer ${
+                  isFavorite
+                    ? 'text-amber-500 opacity-100'
+                    : 'text-neutral-400 hover:text-neutral-900 opacity-0 group-hover:opacity-100'
+                }`}
+              >
+                <Star className={`w-3.5 h-3.5 ${isFavorite ? 'fill-amber-400 text-amber-500' : ''}`} />
+              </button>
+            )}
+
+            {isClaimed && onCopyCardLink && (
+              <button
+                type="button"
+                data-drag-ignore="true"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onCopyCardLink(card);
+                }}
+                title={t('links.copyCardLink', 'Copy link to card')}
+                className="p-0.5 text-neutral-400 hover:text-neutral-900 hover:bg-neutral-100 rounded transition-all cursor-pointer opacity-0 group-hover:opacity-100"
+              >
+                <Link className="w-3.5 h-3.5" />
+              </button>
+            )}
+
             {!isOfflineDemo && (
               <CardTranslationButton
                 cardId={effectiveCardId}
@@ -5271,7 +5577,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
               />
             )}
 
-            {isEditable && (
+            {(isEditable || (isClaimed && canNormallyEdit)) && (
               <div className="relative flex items-center">
                 <button
                   ref={paletteBtnRef}
@@ -5280,10 +5586,16 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                   data-drag-ignore="true"
                   onClick={(e) => {
                     e.stopPropagation();
+                    if (isClaimed) {
+                      onBlockedAction?.(card.id);
+                      return;
+                    }
                     setIsLabelPickerOpen((prev) => !prev);
                   }}
                   title={currentLabel ? t("card.cardColorTooltip", { name: currentLabel.name }) : t("card.pickCardColor")}
-                  className={`p-0.5 text-neutral-400 hover:text-neutral-900 hover:bg-neutral-100 rounded transition-all cursor-pointer flex items-center justify-center ${
+                  className={`p-0.5 text-neutral-400 hover:text-neutral-900 hover:bg-neutral-100 rounded transition-all flex items-center justify-center ${
+                    isClaimed ? 'cursor-not-allowed' : 'cursor-pointer'
+                  } ${
                     currentLabel
                       ? 'opacity-80 hover:opacity-100'
                       : 'opacity-0 group-hover:opacity-100'
@@ -5295,7 +5607,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                   />
                 </button>
 
-                {isLabelPickerOpen && (
+                {isLabelPickerOpen && !isClaimed && (
                   <LabelPicker
                     anchorRef={paletteBtnRef}
                     currentLabelId={card.label_id}
@@ -5316,13 +5628,15 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
             )}
 
             {/* Resize handle at bottom right */}
-            {isEditable && !isColumnMember && !isParentStickerLocked && (
+            {(isEditable || (isClaimed && canNormallyEdit)) && !isColumnMember && !isParentStickerLocked && (
               <div
                 data-drag-ignore="true"
                 onPointerDown={handlePointerDownResize}
                 onDoubleClick={handleResetAutoHeight}
                 title={t("card.fitToContent")}
-                className="touch-none w-4 h-4 cursor-nwse-resize flex items-center justify-end p-0.5 group/resize select-none shrink-0"
+                className={`touch-none w-4 h-4 flex items-center justify-end p-0.5 group/resize select-none shrink-0 ${
+                  isClaimed ? 'cursor-not-allowed' : 'cursor-nwse-resize'
+                }`}
               >
                 <div className="w-1.5 h-1.5 rounded-full bg-neutral-300 group-hover/resize:bg-neutral-600 transition-colors" />
               </div>

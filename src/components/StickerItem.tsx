@@ -1,10 +1,12 @@
 import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Card, StickerLayout } from '../types';
-import { Palette, ListTodo, Settings2, Check, Plus, Minimize2, Lock, LockOpen, MessageSquare } from 'lucide-react';
+import { Palette, ListTodo, Settings2, Check, Plus, Minimize2, Lock, LockOpen, MessageSquare, Star, Link } from 'lucide-react';
 import { CardPopover } from './CardPopover';
 import { STICKER_HEADER_HEIGHT, STICKER_PADDING } from '../utils/arrangeUnits';
 import { CardTranslationButton } from './CardTranslationButton';
+import { UserAvatar } from '../utils/userColor';
+import type { ClaimedCardHolder } from '../hooks/useRoomPresence';
 import type { TextLang } from '../utils/textLang';
 import {
   getValidCardTitleTranslation,
@@ -75,6 +77,13 @@ interface StickerItemProps {
   onFitToContent?: (stickerId: string) => void;
   openCommentsCount?: number;
   onOpenComments?: (cardId: string) => void;
+  claimedHolder?: ClaimedCardHolder | null;
+  memberClaimedHolder?: ClaimedCardHolder | null;
+  onBlockedAction?: (cardId: string, holder?: ClaimedCardHolder) => void;
+  onEditingActivityChange?: (cardId: string, active: boolean) => void;
+  isFavorite?: boolean;
+  onToggleFavorite?: (card: Card) => void;
+  onCopyCardLink?: (card: Card) => void;
 }
 
 const PALETTE_COLORS = [
@@ -162,6 +171,13 @@ const StickerItemComponent: React.FC<StickerItemProps> = ({
   onFitToContent,
   openCommentsCount = 0,
   onOpenComments,
+  claimedHolder = null,
+  memberClaimedHolder = null,
+  onBlockedAction,
+  onEditingActivityChange,
+  isFavorite = false,
+  onToggleFavorite,
+  onCopyCardLink,
 }) => {
   const { t, i18n } = useTranslation();
   const uiLang: TextLang = i18n.language === 'ru' ? 'ru' : 'en';
@@ -174,6 +190,9 @@ const StickerItemComponent: React.FC<StickerItemProps> = ({
   const showOriginalIds = useShowOriginalCardIds(userId);
   const stickerOwnShowOriginal = showOriginalIds.has(card.id);
   const effectiveCanEdit = canEdit && !isTranslationRunning;
+  const isClaimed = Boolean(claimedHolder);
+  const activeMoveBlockedHolder = claimedHolder || memberClaimedHolder || null;
+  const canMutateSticker = effectiveCanEdit && !isClaimed;
 
   const allTargetCards = useMemo(() => [card, ...memberCards], [card, memberCards]);
   const allTargetIds = useMemo(() => allTargetCards.map((c) => c.id), [allTargetCards]);
@@ -300,19 +319,30 @@ const StickerItemComponent: React.FC<StickerItemProps> = ({
   }, [isEditingTitle]);
 
   useEffect(() => {
-    if (isTranslationRunning) {
+    if (isTranslationRunning || isClaimed) {
       setIsEditingTitle(false);
       setIsColorPickerOpen(false);
       setIsLayoutMenuOpen(false);
     }
-  }, [isTranslationRunning]);
+  }, [isTranslationRunning, isClaimed]);
+
+  const isAnyLocalEditing = isEditingTitle || isColorPickerOpen || isLayoutMenuOpen;
+  useEffect(() => {
+    onEditingActivityChange?.(card.id, isAnyLocalEditing);
+  }, [card.id, isAnyLocalEditing, onEditingActivityChange]);
 
   useEffect(() => {
-    if (externalEditNonce > 0 && externalEditNonce !== lastExternalEditNonceRef.current && effectiveCanEdit) {
+    return () => {
+      onEditingActivityChange?.(card.id, false);
+    };
+  }, [card.id, onEditingActivityChange]);
+
+  useEffect(() => {
+    if (externalEditNonce > 0 && externalEditNonce !== lastExternalEditNonceRef.current && canMutateSticker) {
       lastExternalEditNonceRef.current = externalEditNonce;
       setIsEditingTitle(true);
     }
-  }, [externalEditNonce, effectiveCanEdit]);
+  }, [externalEditNonce, canMutateSticker]);
 
   // Handle closing color popover and saving changes once to DB with undo logging
   const handleCloseColorPicker = useCallback(() => {
@@ -365,6 +395,10 @@ const StickerItemComponent: React.FC<StickerItemProps> = ({
   const handleResizePointerDown = (e: React.PointerEvent) => {
     if (!effectiveCanEdit || e.button !== 0) return;
     e.stopPropagation();
+    if (isClaimed && claimedHolder) {
+      onBlockedAction?.(card.id, claimedHolder);
+      return;
+    }
 
     const startX = e.clientX;
     const startY = e.clientY;
@@ -496,14 +530,22 @@ const StickerItemComponent: React.FC<StickerItemProps> = ({
           width: `${card.width || 480}px`,
           height: `${card.height || 320}px`,
           backgroundColor: bgRgba,
-          borderColor: isLocked && !isHighlighted ? undefined : borderRgba,
+          ...(claimedHolder
+            ? {
+                borderWidth: '2px',
+                borderStyle: 'solid',
+                borderColor: claimedHolder.color,
+              }
+            : {
+                borderColor: isLocked && !isHighlighted ? undefined : borderRgba,
+              }),
           pointerEvents: 'none',
           transition: isPositionTransitioning
             ? 'left 280ms cubic-bezier(0.32, 0.72, 0, 1), top 280ms cubic-bezier(0.32, 0.72, 0, 1), width 280ms cubic-bezier(0.32, 0.72, 0, 1), height 280ms cubic-bezier(0.32, 0.72, 0, 1)'
             : undefined,
         }}
         className={`rounded-2xl border transition-shadow select-none group ${
-          isLocked && !isHighlighted ? 'border-amber-400/60' : ''
+          !claimedHolder && isLocked && !isHighlighted ? 'border-amber-400/60' : ''
         } ${
           isFocusHighlighted ? 'sticker-focus-highlight ' : ''
         }${
@@ -514,13 +556,32 @@ const StickerItemComponent: React.FC<StickerItemProps> = ({
             : ''
         }`}
       >
+        {claimedHolder && (
+          <div
+            style={{
+              borderColor: claimedHolder.color,
+              backgroundColor: '#ffffff',
+              pointerEvents: 'none',
+            }}
+            className="absolute -top-3 right-3 z-30 inline-flex items-center gap-1.5 pl-1 pr-2 py-0.5 rounded-full border-2 shadow-sm max-w-[180px]"
+          >
+            <UserAvatar person={claimedHolder} userId={claimedHolder.userId} size={16} />
+            <span
+              className="text-[11px] font-semibold leading-none truncate"
+              style={{ color: claimedHolder.color }}
+            >
+              {claimedHolder.name}
+            </span>
+          </div>
+        )}
+
         {/* Top Banner (Height 40px) */}
         <div
           style={{
             backgroundColor: headerRgba,
             borderBottomColor: hexToRgba(currentColor, 0.4),
             pointerEvents: 'auto',
-            cursor: canEdit ? 'grab' : 'default',
+            cursor: activeMoveBlockedHolder ? 'not-allowed' : canEdit ? 'grab' : 'default',
           }}
           onPointerDown={(e) => {
             if (isEditingTitle) return;
@@ -533,7 +594,11 @@ const StickerItemComponent: React.FC<StickerItemProps> = ({
               return;
             }
             e.stopPropagation();
-            if (effectiveCanEdit) {
+            if (isClaimed && claimedHolder) {
+              onBlockedAction?.(card.id, claimedHolder);
+              return;
+            }
+            if (canMutateSticker) {
               setIsEditingTitle(true);
             }
           }}
@@ -569,10 +634,14 @@ const StickerItemComponent: React.FC<StickerItemProps> = ({
                 data-drag-ignore="true"
                 onDoubleClick={(e) => {
                   e.stopPropagation();
-                  if (!effectiveCanEdit) return;
+                  if (isClaimed && claimedHolder) {
+                    onBlockedAction?.(card.id, claimedHolder);
+                    return;
+                  }
+                  if (!canMutateSticker) return;
                   setIsEditingTitle(true);
                 }}
-                title={effectiveCanEdit ? t('sticker.doubleClickRename', 'Double click to rename') : undefined}
+                title={canMutateSticker ? t('sticker.doubleClickRename', 'Double click to rename') : undefined}
                 style={
                   isLiteZoomMode
                     ? {
@@ -581,7 +650,13 @@ const StickerItemComponent: React.FC<StickerItemProps> = ({
                       }
                     : undefined
                 }
-                className={`text-neutral-800 truncate cursor-text hover:text-neutral-950 transition-colors ${
+                className={`text-neutral-800 truncate transition-colors ${
+                  isClaimed
+                    ? 'cursor-not-allowed'
+                    : canMutateSticker
+                    ? 'cursor-text hover:text-neutral-950'
+                    : 'cursor-default'
+                } ${
                   isLiteZoomMode ? 'font-bold' : 'text-xs font-semibold'
                 }`}
               >
@@ -590,13 +665,14 @@ const StickerItemComponent: React.FC<StickerItemProps> = ({
             )}
           </div>
 
-          {/* Header Right Controls: Comments Badge, Translate Button, Lock Toggle & Layout Mode Switcher */}
+          {/* Header Right Controls: Comments Badge, Allowed Actions (when claimed), Translate Button, Lock Toggle & Layout Mode Switcher */}
           {(effectiveCanEdit ||
             isLocked ||
+            isClaimed ||
             openCommentsCount > 0 ||
             (!isOfflineDemo && (aggregateTranslationState.hasForeignText || isTranslationRunning))) && (
             <div className="flex items-center gap-1 shrink-0 ml-2">
-              {openCommentsCount > 0 && (
+              {openCommentsCount > 0 ? (
                 <button
                   type="button"
                   id={`sticker-comments-badge-${card.id}`}
@@ -614,6 +690,69 @@ const StickerItemComponent: React.FC<StickerItemProps> = ({
                 >
                   <MessageSquare className="w-3 h-3 shrink-0" />
                   <span className="tabular-nums">{openCommentsCount > 99 ? '99+' : openCommentsCount}</span>
+                </button>
+              ) : (
+                isClaimed && onOpenComments && (
+                  <button
+                    type="button"
+                    data-drag-ignore="true"
+                    data-no-rename="true"
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onDoubleClick={(e) => e.stopPropagation()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onOpenComments(card.id);
+                    }}
+                    title={t('comments.openStickerComments')}
+                    aria-label={t('comments.openStickerComments')}
+                    className={`p-1 rounded-lg hover:bg-black/10 text-neutral-600 hover:text-neutral-900 transition-all cursor-pointer ${
+                      isHovered ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
+                    }`}
+                  >
+                    <MessageSquare className="w-3.5 h-3.5" />
+                  </button>
+                )
+              )}
+
+              {isClaimed && onToggleFavorite && (
+                <button
+                  type="button"
+                  data-drag-ignore="true"
+                  data-no-rename="true"
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onDoubleClick={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onToggleFavorite(card);
+                  }}
+                  title={isFavorite ? t('favorites.removeTooltip', 'Remove from favorites') : t('favorites.addTooltip', 'Add to favorites')}
+                  className={`p-1 rounded-lg hover:bg-black/10 transition-all cursor-pointer ${
+                    isFavorite
+                      ? 'text-amber-500 opacity-100'
+                      : `text-neutral-600 hover:text-neutral-900 ${isHovered ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'}`
+                  }`}
+                >
+                  <Star className={`w-3.5 h-3.5 ${isFavorite ? 'fill-amber-400 text-amber-500' : ''}`} />
+                </button>
+              )}
+
+              {isClaimed && onCopyCardLink && (
+                <button
+                  type="button"
+                  data-drag-ignore="true"
+                  data-no-rename="true"
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onDoubleClick={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onCopyCardLink(card);
+                  }}
+                  title={t('links.copyCardLink', 'Copy link to card')}
+                  className={`p-1 rounded-lg hover:bg-black/10 text-neutral-600 hover:text-neutral-900 transition-all cursor-pointer ${
+                    isHovered ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
+                  }`}
+                >
+                  <Link className="w-3.5 h-3.5" />
                 </button>
               )}
 
@@ -642,6 +781,10 @@ const StickerItemComponent: React.FC<StickerItemProps> = ({
                   onDoubleClick={(e) => e.stopPropagation()}
                   onClick={(e) => {
                     e.stopPropagation();
+                    if (isClaimed && claimedHolder) {
+                      onBlockedAction?.(card.id, claimedHolder);
+                      return;
+                    }
                     onUpdateCardFields(
                       card.id,
                       { sticker_locked: !isLocked },
@@ -655,8 +798,12 @@ const StickerItemComponent: React.FC<StickerItemProps> = ({
                   }
                   className={
                     isLocked
-                      ? 'p-1 rounded-full bg-amber-500 hover:bg-amber-600 text-white shadow-2xs transition-all cursor-pointer opacity-100'
-                      : `p-1 rounded-lg hover:bg-black/10 text-neutral-600 hover:text-neutral-900 transition-all cursor-pointer ${
+                      ? `p-1 rounded-full bg-amber-500 hover:bg-amber-600 text-white shadow-2xs transition-all opacity-100 ${
+                          isClaimed ? 'cursor-not-allowed' : 'cursor-pointer'
+                        }`
+                      : `p-1 rounded-lg hover:bg-black/10 text-neutral-600 hover:text-neutral-900 transition-all ${
+                          isClaimed ? 'cursor-not-allowed' : 'cursor-pointer'
+                        } ${
                           isSelected || isHovered
                             ? 'opacity-100'
                             : 'opacity-0 group-hover:opacity-100'
@@ -691,10 +838,16 @@ const StickerItemComponent: React.FC<StickerItemProps> = ({
                     onPointerDown={(e) => e.stopPropagation()}
                     onClick={(e) => {
                       e.stopPropagation();
+                      if (isClaimed && claimedHolder) {
+                        onBlockedAction?.(card.id, claimedHolder);
+                        return;
+                      }
                       setIsLayoutMenuOpen((prev) => !prev);
                     }}
                     title={t('sticker.layoutMode', 'Sticker layout')}
-                    className={`p-1 rounded-lg hover:bg-black/10 text-neutral-600 hover:text-neutral-900 transition-all cursor-pointer ${
+                    className={`p-1 rounded-lg hover:bg-black/10 text-neutral-600 hover:text-neutral-900 transition-all ${
+                      isClaimed ? 'cursor-not-allowed' : 'cursor-pointer'
+                    } ${
                       isSelected || isHovered || isLayoutMenuOpen
                         ? 'opacity-100'
                         : 'opacity-0 group-hover:opacity-100'
@@ -788,6 +941,10 @@ const StickerItemComponent: React.FC<StickerItemProps> = ({
             onDoubleClick={(e) => e.stopPropagation()}
             onClick={(e) => {
               e.stopPropagation();
+              if (isClaimed && claimedHolder) {
+                onBlockedAction?.(card.id, claimedHolder);
+                return;
+              }
               onAddCardToColumn?.(card.id);
             }}
             style={{
@@ -816,7 +973,9 @@ const StickerItemComponent: React.FC<StickerItemProps> = ({
                 ? 'rgba(255, 255, 255, 0.42)'
                 : 'transparent',
             }}
-            className={`rounded-lg px-3.5 flex items-center gap-1.5 text-xs font-medium transition-all duration-[120ms] cursor-pointer select-none ${
+            className={`rounded-lg px-3.5 flex items-center gap-1.5 text-xs font-medium transition-all duration-[120ms] select-none ${
+              isClaimed ? 'cursor-not-allowed' : 'cursor-pointer'
+            } ${
               isColumnEndDropActive
                 ? 'text-blue-600 opacity-100'
                 : isColumnEmpty || isHovered
@@ -849,6 +1008,10 @@ const StickerItemComponent: React.FC<StickerItemProps> = ({
                   id={`btn-sticker-color-${card.id}`}
                   onClick={(e) => {
                     e.stopPropagation();
+                    if (isClaimed && claimedHolder) {
+                      onBlockedAction?.(card.id, claimedHolder);
+                      return;
+                    }
                     if (!isColorPickerOpen) {
                       initialColorRef.current = card.sticker_color || '#6366f1';
                       initialOpacityRef.current = card.sticker_opacity ?? 0.2;
@@ -860,7 +1023,9 @@ const StickerItemComponent: React.FC<StickerItemProps> = ({
                     }
                   }}
                   title={t('sticker.colorAndOpacity', 'Color and opacity')}
-                  className="w-6 h-6 rounded-lg bg-white/90 hover:bg-white text-neutral-700 shadow-xs border border-neutral-200/80 flex items-center justify-center cursor-pointer transition-all hover:scale-105"
+                  className={`w-6 h-6 rounded-lg bg-white/90 hover:bg-white text-neutral-700 shadow-xs border border-neutral-200/80 flex items-center justify-center transition-all hover:scale-105 ${
+                    isClaimed ? 'cursor-not-allowed' : 'cursor-pointer'
+                  }`}
                 >
                   <Palette className="w-3.5 h-3.5" />
                 </button>
@@ -924,7 +1089,11 @@ const StickerItemComponent: React.FC<StickerItemProps> = ({
                 onPointerDown={handleResizePointerDown}
                 title={t('sticker.resize', 'Resize')}
                 className={`touch-none w-6 h-6 rounded-lg bg-white/90 hover:bg-white text-neutral-700 shadow-xs border border-neutral-200/80 flex items-center justify-center transition-all hover:scale-105 ${
-                  isColumn ? 'cursor-ew-resize' : 'cursor-nwse-resize'
+                  isClaimed
+                    ? 'cursor-not-allowed'
+                    : isColumn
+                    ? 'cursor-ew-resize'
+                    : 'cursor-nwse-resize'
                 }`}
               >
                 <svg

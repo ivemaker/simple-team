@@ -6,6 +6,32 @@ import { Profile } from '../types';
 import { getPersonLabel, userColor } from '../utils/userColor';
 import { parsePingSignal, PingSignalType } from '../utils/pingSignals';
 
+export interface RoomClaimPayload {
+  ids: string[];
+  since: Record<string, number>;
+}
+
+export interface ClaimedCardHolder {
+  userId: string;
+  name: string;
+  nickname: string | null;
+  avatar_url: string | null;
+  color: string;
+  since: number;
+}
+
+export interface IncomingReleaseRequest {
+  cardId: string;
+  targetUserId: string;
+  fromUser: {
+    user_id: string;
+    name: string;
+    nickname: string | null;
+    avatar_url: string | null;
+    color: string;
+  };
+}
+
 export interface RoomPresenceUser {
   user_id: string;
   name: string;
@@ -13,6 +39,7 @@ export interface RoomPresenceUser {
   avatar_url: string | null;
   color: string;
   since: string;
+  claim?: RoomClaimPayload | null;
 }
 
 export interface RemoteCursorEntry {
@@ -57,13 +84,61 @@ interface UseRoomPresenceOptions {
   roomMembers?: Profile[];
   enabled?: boolean;
   onPingReceived?: (ping: IncomingRoomPing) => void;
+  onReleaseRequestReceived?: (request: IncomingReleaseRequest) => void;
 }
 
 const VISIBILITY_UNTRACK_DELAY_MS = 60_000;
 const CURSOR_THROTTLE_MS = 50; // max 20 Hz
+const CLAIM_THROTTLE_MS = 150;
 export const CURSOR_IDLE_TIMEOUT_MS = 5_000;
 export const CURSOR_IDLE_FADE_MS = 500;
 export const CURSOR_LEAVE_FADE_MS = 180;
+
+function normalizeClaimPayload(
+  ids: string[],
+  since: Record<string, number>
+): { payload: RoomClaimPayload; sig: string } {
+  const uniqueIds = Array.from(
+    new Set(ids.filter((id): id is string => typeof id === 'string' && id.trim().length > 0))
+  );
+  const cleanSince: Record<string, number> = {};
+  for (const id of uniqueIds) {
+    const val = since[id];
+    if (typeof val === 'number' && Number.isFinite(val)) {
+      cleanSince[id] = val;
+    }
+  }
+  const sig = [...uniqueIds]
+    .sort()
+    .map((id) => `${id}@${cleanSince[id] ?? 0}`)
+    .join('|');
+  return {
+    payload: { ids: uniqueIds, since: cleanSince },
+    sig,
+  };
+}
+
+function areClaimedMapsEqual(
+  a: Map<string, ClaimedCardHolder>,
+  b: Map<string, ClaimedCardHolder>
+): boolean {
+  if (a.size !== b.size) return false;
+  for (const [key, valA] of a.entries()) {
+    const valB = b.get(key);
+    if (!valB) return false;
+    if (
+      valA.userId !== valB.userId ||
+      valA.since !== valB.since ||
+      valA.name !== valB.name ||
+      valA.color !== valB.color ||
+      valA.avatar_url !== valB.avatar_url ||
+      valA.nickname !== valB.nickname
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
 
 export function useRoomPresence({
   roomId,
@@ -73,17 +148,33 @@ export function useRoomPresence({
   roomMembers = [],
   enabled = true,
   onPingReceived,
+  onReleaseRequestReceived,
 }: UseRoomPresenceOptions) {
   const onPingReceivedRef = useRef(onPingReceived);
   onPingReceivedRef.current = onPingReceived;
+  const onReleaseRequestReceivedRef = useRef(onReleaseRequestReceived);
+  onReleaseRequestReceivedRef.current = onReleaseRequestReceived;
+
   const [onlineUsers, setOnlineUsers] = useState<RoomPresenceUser[]>([]);
   const [visibleCursorUserIds, setVisibleCursorUserIds] = useState<Set<string>>(() => new Set());
+  const [claimedCardsMap, setClaimedCardsMap] = useState<Map<string, ClaimedCardHolder>>(
+    () => new Map()
+  );
+  const claimedCardsMapRef = useRef<Map<string, ClaimedCardHolder>>(claimedCardsMap);
+  claimedCardsMapRef.current = claimedCardsMap;
 
   const channelRef = useRef<RealtimeChannel | null>(null);
   const isSubscribedRef = useRef(false);
   const isUntrackedByHiddenRef = useRef(false);
+  const isClaimClearedByHiddenRef = useRef(false);
   const visibilityTimerRef = useRef<number | null>(null);
   const sinceRef = useRef<string>(new Date().toISOString());
+
+  // Card claim state & throttle refs
+  const claimRef = useRef<RoomClaimPayload>({ ids: [], since: {} });
+  const claimThrottleTimerRef = useRef<number | null>(null);
+  const lastClaimTrackAtRef = useRef(0);
+  const lastTrackedClaimSigRef = useRef('');
 
   // Cursor broadcast throttle refs
   const lastSentAtRef = useRef(0);
@@ -147,6 +238,7 @@ export function useRoomPresence({
       avatar_url: cleanAvatar,
       color: userColor(userId),
       since: sinceRef.current,
+      claim: isClaimClearedByHiddenRef.current ? { ids: [], since: {} } : claimRef.current,
     };
   }, [profile?.display_name, profile?.nickname, profile?.avatar_url, userEmail, userId]);
 
@@ -182,14 +274,21 @@ export function useRoomPresence({
     sinceRef.current = new Date().toISOString();
     isSubscribedRef.current = false;
     isUntrackedByHiddenRef.current = false;
+    isClaimClearedByHiddenRef.current = typeof document !== 'undefined' ? document.hidden : false;
     cursorActiveRef.current = false;
     lastSentAtRef.current = 0;
     lastSentPosRef.current = null;
     pendingPosRef.current = null;
+    lastClaimTrackAtRef.current = 0;
+    lastTrackedClaimSigRef.current = '';
 
     if (throttleTimerRef.current) {
       window.clearTimeout(throttleTimerRef.current);
       throttleTimerRef.current = null;
+    }
+    if (claimThrottleTimerRef.current) {
+      window.clearTimeout(claimThrottleTimerRef.current);
+      claimThrottleTimerRef.current = null;
     }
     if (visibilityTimerRef.current) {
       window.clearTimeout(visibilityTimerRef.current);
@@ -198,6 +297,7 @@ export function useRoomPresence({
 
     setOnlineUsers([]);
     onlineUsersRef.current = [];
+    setClaimedCardsMap((prev) => (prev.size === 0 ? prev : new Map()));
     clearAllCursors();
 
     if (!enabled || !roomId || !userId || !isSupabaseConfigured()) {
@@ -212,6 +312,23 @@ export function useRoomPresence({
 
     const handleVisibilityChange = () => {
       if (document.hidden) {
+        // Immediately release own card claims when tab loses focus
+        isClaimClearedByHiddenRef.current = true;
+        claimRef.current = { ids: [], since: {} };
+        lastTrackedClaimSigRef.current = '';
+        if (claimThrottleTimerRef.current) {
+          window.clearTimeout(claimThrottleTimerRef.current);
+          claimThrottleTimerRef.current = null;
+        }
+        if (activeChannel && isSubscribedRef.current && !isUntrackedByHiddenRef.current && !cancelled) {
+          try {
+            lastClaimTrackAtRef.current = performance.now();
+            void activeChannel.track(buildPayloadRef.current()).catch(() => {});
+          } catch {
+            // silent
+          }
+        }
+
         if (visibilityTimerRef.current) {
           window.clearTimeout(visibilityTimerRef.current);
         }
@@ -228,6 +345,7 @@ export function useRoomPresence({
           }
         }, VISIBILITY_UNTRACK_DELAY_MS);
       } else {
+        isClaimClearedByHiddenRef.current = false;
         if (visibilityTimerRef.current) {
           window.clearTimeout(visibilityTimerRef.current);
           visibilityTimerRef.current = null;
@@ -286,6 +404,7 @@ export function useRoomPresence({
           if (cancelled || !activeChannel) return;
           const rawState = activeChannel.presenceState<Partial<RoomPresenceUser>>();
           const deduped = new Map<string, RoomPresenceUser>();
+          const userClaims = new Map<string, Map<string, number>>();
 
           for (const [key, metas] of Object.entries(rawState)) {
             if (!Array.isArray(metas)) continue;
@@ -331,6 +450,30 @@ export function useRoomPresence({
                   since: metaSince < existing.since ? metaSince : existing.since,
                 });
               }
+
+              const metaClaim = meta?.claim;
+              if (metaClaim && Array.isArray(metaClaim.ids) && metaClaim.ids.length > 0) {
+                const parsedPresenceMs = Date.parse(metaSince);
+                const fallbackSinceMs = Number.isFinite(parsedPresenceMs) ? parsedPresenceMs : Date.now();
+                let uMap = userClaims.get(uid);
+                if (!uMap) {
+                  uMap = new Map<string, number>();
+                  userClaims.set(uid, uMap);
+                }
+                for (const rawCid of metaClaim.ids) {
+                  if (typeof rawCid !== 'string' || !rawCid.trim()) continue;
+                  const cid = rawCid.trim();
+                  const rawCardSince = metaClaim.since?.[cid];
+                  const cardSince =
+                    typeof rawCardSince === 'number' && Number.isFinite(rawCardSince)
+                      ? rawCardSince
+                      : fallbackSinceMs;
+                  const prevCardSince = uMap.get(cid);
+                  if (prevCardSince === undefined || cardSince < prevCardSince) {
+                    uMap.set(cid, cardSince);
+                  }
+                }
+              }
             }
           }
 
@@ -341,6 +484,34 @@ export function useRoomPresence({
 
           onlineUsersRef.current = nextUsers;
           setOnlineUsers(nextUsers);
+
+          // Resolve remote card claims (winner = smaller since, tiebreak on smaller user_id)
+          const nextClaimed = new Map<string, ClaimedCardHolder>();
+          for (const [uid, uClaimMap] of userClaims.entries()) {
+            const uMeta = deduped.get(uid);
+            if (!uMeta) continue;
+            for (const [cid, cardSince] of uClaimMap.entries()) {
+              const existing = nextClaimed.get(cid);
+              if (
+                !existing ||
+                cardSince < existing.since ||
+                (cardSince === existing.since && uid < existing.userId)
+              ) {
+                nextClaimed.set(cid, {
+                  userId: uid,
+                  name: uMeta.name,
+                  nickname: uMeta.nickname,
+                  avatar_url: uMeta.avatar_url,
+                  color: uMeta.color,
+                  since: cardSince,
+                });
+              }
+            }
+          }
+          if (!areClaimedMapsEqual(claimedCardsMapRef.current, nextClaimed)) {
+            claimedCardsMapRef.current = nextClaimed;
+            setClaimedCardsMap(nextClaimed);
+          }
 
           // Update any active cursors' metadata or fade out cursors of users who left
           const onlineSet = new Set(nextUsers.map((u) => u.user_id));
@@ -461,13 +632,49 @@ export function useRoomPresence({
               },
             });
           })
+          .on('broadcast', { event: 'release_request' }, (msg: { payload?: any }) => {
+            if (cancelled) return;
+            const p = msg?.payload;
+            if (!p || typeof p.cardId !== 'string' || typeof p.targetUserId !== 'string') return;
+            if (p.targetUserId !== userId) return;
+            const senderId = typeof p.fromUser?.user_id === 'string' ? p.fromUser.user_id : '';
+            if (!senderId || senderId === userId) return;
+
+            const fallbackMeta = resolveCursorMeta(senderId);
+            const senderName =
+              typeof p.fromUser?.name === 'string' && p.fromUser.name.trim()
+                ? p.fromUser.name.trim()
+                : fallbackMeta.name;
+            const senderColor =
+              typeof p.fromUser?.color === 'string' && p.fromUser.color.trim()
+                ? p.fromUser.color.trim()
+                : fallbackMeta.color;
+
+            onReleaseRequestReceivedRef.current?.({
+              cardId: p.cardId,
+              targetUserId: p.targetUserId,
+              fromUser: {
+                user_id: senderId,
+                name: senderName,
+                nickname: typeof p.fromUser?.nickname === 'string' ? p.fromUser.nickname : null,
+                avatar_url: typeof p.fromUser?.avatar_url === 'string' ? p.fromUser.avatar_url : null,
+                color: senderColor,
+              },
+            });
+          })
           .subscribe((status) => {
             if (cancelled) return;
             if (status === 'SUBSCRIBED') {
               isSubscribedRef.current = true;
               if (!isUntrackedByHiddenRef.current) {
                 try {
-                  void channel.track(buildPayloadRef.current()).catch(() => {});
+                  const payload = buildPayloadRef.current();
+                  lastTrackedClaimSigRef.current = normalizeClaimPayload(
+                    payload.claim?.ids || [],
+                    payload.claim?.since || {}
+                  ).sig;
+                  lastClaimTrackAtRef.current = performance.now();
+                  void channel.track(payload).catch(() => {});
                 } catch {
                   // silent
                 }
@@ -477,6 +684,8 @@ export function useRoomPresence({
               isSubscribedRef.current = false;
               onlineUsersRef.current = [];
               setOnlineUsers([]);
+              claimedCardsMapRef.current = new Map();
+              setClaimedCardsMap(new Map());
               clearAllCursors();
             }
           });
@@ -504,6 +713,10 @@ export function useRoomPresence({
       if (throttleTimerRef.current) {
         window.clearTimeout(throttleTimerRef.current);
         throttleTimerRef.current = null;
+      }
+      if (claimThrottleTimerRef.current) {
+        window.clearTimeout(claimThrottleTimerRef.current);
+        claimThrottleTimerRef.current = null;
       }
 
       if (activeChannel) {
@@ -535,6 +748,57 @@ export function useRoomPresence({
       // silent
     }
   }, [buildSelfPresencePayload]);
+
+  const flushClaimTrack = useCallback(() => {
+    const channel = channelRef.current;
+    if (!channel || !isSubscribedRef.current || isUntrackedByHiddenRef.current) return;
+    const payload = buildPayloadRef.current();
+    const { sig } = normalizeClaimPayload(
+      payload.claim?.ids || [],
+      payload.claim?.since || {}
+    );
+    lastTrackedClaimSigRef.current = sig;
+    lastClaimTrackAtRef.current = performance.now();
+    try {
+      void channel.track(payload).catch(() => {});
+    } catch {
+      // silent
+    }
+  }, []);
+
+  const updateClaim = useCallback(
+    (ids: string[], since: Record<string, number>) => {
+      const hiddenNow = typeof document !== 'undefined' && document.hidden;
+      const effectiveIds = hiddenNow ? [] : ids;
+      const effectiveSince = hiddenNow ? {} : since;
+      const { payload, sig } = normalizeClaimPayload(effectiveIds, effectiveSince);
+      claimRef.current = payload;
+
+      if (!channelRef.current || !isSubscribedRef.current || isUntrackedByHiddenRef.current) {
+        return;
+      }
+      if (sig === lastTrackedClaimSigRef.current && !claimThrottleTimerRef.current) {
+        return;
+      }
+
+      const now = performance.now();
+      const elapsed = now - lastClaimTrackAtRef.current;
+      if (elapsed >= CLAIM_THROTTLE_MS) {
+        if (claimThrottleTimerRef.current) {
+          window.clearTimeout(claimThrottleTimerRef.current);
+          claimThrottleTimerRef.current = null;
+        }
+        flushClaimTrack();
+      } else if (!claimThrottleTimerRef.current) {
+        const wait = Math.max(0, CLAIM_THROTTLE_MS - elapsed);
+        claimThrottleTimerRef.current = window.setTimeout(() => {
+          claimThrottleTimerRef.current = null;
+          flushClaimTrack();
+        }, wait);
+      }
+    },
+    [flushClaimTrack]
+  );
 
   const flushCursorBroadcast = useCallback(
     (x: number, y: number) => {
@@ -706,13 +970,50 @@ export function useRoomPresence({
     [userId]
   );
 
+  const sendReleaseRequest = useCallback(
+    (cardId: string, targetUserId: string): boolean => {
+      const channel = channelRef.current;
+      if (!channel || !isSubscribedRef.current || !userId || !cardId || !targetUserId) {
+        return false;
+      }
+
+      const selfMeta = buildPayloadRef.current();
+      try {
+        void channel
+          .send({
+            type: 'broadcast',
+            event: 'release_request',
+            payload: {
+              cardId,
+              targetUserId,
+              fromUser: {
+                user_id: selfMeta.user_id,
+                name: selfMeta.name,
+                nickname: selfMeta.nickname,
+                avatar_url: selfMeta.avatar_url,
+                color: selfMeta.color,
+              },
+            },
+          })
+          .catch(() => {});
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    [userId]
+  );
+
   return {
     onlineUsers,
     visibleCursorUserIds,
     cursorStore,
+    claimedCardsMap,
+    updateClaim,
     sendCursorMove,
     sendCursorLeave,
     getCursorPosition,
     sendPingBroadcast,
+    sendReleaseRequest,
   };
 }
