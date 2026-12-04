@@ -1,5 +1,6 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { getSafeViewportSnapshot, subscribeSafeViewport } from '../hooks/useSafeViewport';
 import { getCameraSnapshot, subscribeCamera } from '../utils/cameraStore';
 
 export interface CardPopoverProps {
@@ -34,16 +35,14 @@ export const CardPopover: React.FC<CardPopoverProps> = ({
   const popoverRef = useRef<HTMLDivElement>(null);
   const [coords, setCoords] = useState<{ left: number; top: number } | null>(null);
 
-  // Compute position relative to viewport using anchor getBoundingClientRect
+  // Compute position relative to safe viewport using anchor getBoundingClientRect
   const updatePosition = () => {
     const anchorEl = anchorRef instanceof HTMLElement ? anchorRef : anchorRef?.current;
     if (!anchorEl || !popoverRef.current) return;
 
     const anchorRect = anchorEl.getBoundingClientRect();
     const popoverRect = popoverRef.current.getBoundingClientRect();
-    const winWidth = window.innerWidth;
-    const winHeight = window.innerHeight;
-    const pad = 8; // Margin from viewport edges
+    const safe = getSafeViewportSnapshot();
 
     let top = 0;
     let left = 0;
@@ -52,9 +51,9 @@ export const CardPopover: React.FC<CardPopoverProps> = ({
       top = anchorRect.top + (anchorRect.height - popoverRect.height) / 2;
       left = anchorRect.left + (anchorRect.width - popoverRect.width) / 2;
     } else {
-      // Vertical placement
-      const spaceBelow = winHeight - anchorRect.bottom - offset - pad;
-      const spaceAbove = anchorRect.top - offset - pad;
+      // Vertical placement within safe viewport
+      const spaceBelow = safe.bottom - anchorRect.bottom - offset;
+      const spaceAbove = anchorRect.top - offset - safe.top;
 
       let placeAbove = false;
       if (placement === 'top') {
@@ -79,8 +78,9 @@ export const CardPopover: React.FC<CardPopoverProps> = ({
       // Horizontal alignment
       let effectiveAlign = align;
       if (effectiveAlign === 'auto') {
-        // If anchor is in right half of screen, default to align 'end'
-        effectiveAlign = anchorRect.left + anchorRect.width / 2 > winWidth / 2 ? 'end' : 'start';
+        // If anchor is in right half of safe area, default to align 'end'
+        effectiveAlign =
+          anchorRect.left + anchorRect.width / 2 > (safe.left + safe.right) / 2 ? 'end' : 'start';
       }
 
       if (effectiveAlign === 'end') {
@@ -92,9 +92,11 @@ export const CardPopover: React.FC<CardPopoverProps> = ({
       }
     }
 
-    // Clamp inside viewport with pad
-    top = Math.max(pad, Math.min(winHeight - popoverRect.height - pad, top));
-    left = Math.max(pad, Math.min(winWidth - popoverRect.width - pad, left));
+    // Clamp inside safe viewport bounds
+    const maxTop = Math.max(safe.top, safe.bottom - popoverRect.height);
+    const maxLeft = Math.max(safe.left, safe.right - popoverRect.width);
+    top = Math.max(safe.top, Math.min(maxTop, top));
+    left = Math.max(safe.left, Math.min(maxLeft, left));
 
     setCoords({ left: Math.round(left), top: Math.round(top) });
   };
@@ -108,13 +110,23 @@ export const CardPopover: React.FC<CardPopoverProps> = ({
     }
     updatePosition();
 
-    if (typeof ResizeObserver !== 'undefined' && popoverRef.current) {
-      const ro = new ResizeObserver(() => {
-        updatePosition();
-      });
+    const ro =
+      typeof ResizeObserver !== 'undefined' && popoverRef.current
+        ? new ResizeObserver(() => {
+            updatePosition();
+          })
+        : null;
+    if (ro && popoverRef.current) {
       ro.observe(popoverRef.current);
-      return () => ro.disconnect();
     }
+    const unsubSafe = subscribeSafeViewport(() => {
+      updatePositionRef.current();
+    });
+
+    return () => {
+      ro?.disconnect();
+      unsubSafe();
+    };
   }, [isOpen, anchorRef, placement, align, offset]);
 
   // Event handlers to close popover
@@ -162,6 +174,7 @@ export const CardPopover: React.FC<CardPopoverProps> = ({
     window.addEventListener('room-changed', handleCardDragOrRoom as EventListener);
 
     let prevCamera = getCameraSnapshot();
+    let rafId: number | null = null;
     const unsubCamera = subscribeCamera(() => {
       const nextCamera = getCameraSnapshot();
       if (
@@ -174,13 +187,19 @@ export const CardPopover: React.FC<CardPopoverProps> = ({
       prevCamera = nextCamera;
       if (closeOnPanZoom) {
         onClose();
-      } else {
-        updatePositionRef.current();
+      } else if (rafId === null) {
+        rafId = window.requestAnimationFrame(() => {
+          rafId = null;
+          updatePositionRef.current();
+        });
       }
     });
 
     return () => {
       unsubCamera();
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+      }
       window.removeEventListener('pointerdown', handlePointerDownOutside, true);
       window.removeEventListener('keydown', handleKeyDown, true);
       window.removeEventListener('wheel', handlePanZoom, true);

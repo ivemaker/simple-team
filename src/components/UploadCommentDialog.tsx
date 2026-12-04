@@ -7,6 +7,7 @@ export const MAX_UPLOAD_COMMENT_LENGTH = 300;
 export interface UploadCommentDialogProps {
   isOpen: boolean;
   fileCount: number;
+  isLink?: boolean;
   onApply: (comment: string) => void;
   onSkip: () => void;
 }
@@ -14,6 +15,7 @@ export interface UploadCommentDialogProps {
 export const UploadCommentDialog: React.FC<UploadCommentDialogProps> = ({
   isOpen,
   fileCount,
+  isLink = false,
   onApply,
   onSkip,
 }) => {
@@ -68,10 +70,11 @@ export const UploadCommentDialog: React.FC<UploadCommentDialogProps> = ({
 
   if (!isOpen) return null;
 
-  const title =
-    fileCount > 1
-      ? t('uploadComment.titleMultiple', { count: fileCount })
-      : t('uploadComment.titleSingle');
+  const title = isLink
+    ? t('uploadComment.titleLink')
+    : fileCount > 1
+    ? t('uploadComment.titleMultiple', { count: fileCount })
+    : t('uploadComment.titleSingle');
 
   return createPortal(
     <div
@@ -97,7 +100,7 @@ export const UploadCommentDialog: React.FC<UploadCommentDialogProps> = ({
               rows={1}
               value={value}
               maxLength={MAX_UPLOAD_COMMENT_LENGTH}
-              placeholder={t('uploadComment.placeholder')}
+              placeholder={isLink ? t('uploadComment.placeholderLink') : t('uploadComment.placeholder')}
               onChange={(e) => {
                 const next = e.target.value.replace(/\r?\n/g, ' ');
                 setValue(next.slice(0, MAX_UPLOAD_COMMENT_LENGTH));

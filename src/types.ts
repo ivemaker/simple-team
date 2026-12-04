@@ -7,6 +7,7 @@ export interface Room {
   owner_id?: string | null;
   created_by?: string | null;
   created_at?: string;
+  link_preview_public?: boolean;
 }
 
 export interface RoomAccess {
@@ -68,6 +69,7 @@ export interface CardAttachment {
   table_snapshot?: TableSnapshot | null;
   snapshot_at?: string | null;
   is_processing?: boolean;
+  is_private?: boolean;
   createdAt?: string;
   createdNewCard?: boolean;
   targetRoomId?: string;

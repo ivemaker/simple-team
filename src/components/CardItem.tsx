@@ -51,6 +51,13 @@ import {
   MessageSquare,
   Star,
   Link,
+  Presentation,
+  ClipboardList,
+  File as FileIcon,
+  Lock,
+  ExternalLink,
+  RotateCw,
+  Link2,
 } from 'lucide-react';
 import type { ClaimedCardHolder } from '../hooks/useRoomPresence';
 import { ConfirmDialog } from './ConfirmDialog';
@@ -200,6 +207,13 @@ import {
   incrementMountedCardItem,
   decrementMountedCardItem,
 } from '../utils/perfMetrics';
+import {
+  parseGoogleLink,
+  getGoogleLinkKindFromAttachment,
+  getSafeGoogleExternalUrl,
+  isGoogleAttachmentPrivate,
+  isGenericGoogleAttachmentName,
+} from '../utils/googleLinks';
 
 // Detect touch device once
 const isTouchDevice =
@@ -496,6 +510,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
   } | null>(null);
   const [pendingUploadComment, setPendingUploadComment] = useState<{
     files: File[];
+    isLink?: boolean;
     onProceed: (userComment?: string | null) => void;
   } | null>(null);
   const [pendingCropSource, setPendingCropSource] = useState<{
@@ -652,11 +667,13 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
 
   const [noticeMessage, setNoticeMessage] = useState<string | null>(null);
 
-  // Google Table attach state
+  // Google Link attach state
   const [isTableModalOpen, setIsTableModalOpen] = useState(false);
   const [tableUrlInput, setTableUrlInput] = useState('');
+  const [googleCommentInput, setGoogleCommentInput] = useState('');
   const [tableAttachMode, setTableAttachMode] = useState<'cover' | 'inside'>('inside');
   const [isTableLoading, setIsTableLoading] = useState(false);
+  const [isRefreshingGoogleLink, setIsRefreshingGoogleLink] = useState(false);
   const [tableError, setTableError] = useState<string | null>(null);
 
   const initialContentRef = useRef({ title: card.title || '', body: parsedMeta.cleanBody });
@@ -906,20 +923,31 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
     [assigneeOptions, t]
   );
 
+  const googleLinkKind = cardMedia ? getGoogleLinkKindFromAttachment(cardMedia) : null;
   const isMediaTable = Boolean(
     cardMedia &&
-      (cardMedia.type === 'application/vnd.google-apps.spreadsheet' ||
+      (googleLinkKind === 'sheet' ||
+        cardMedia.type === 'application/vnd.google-apps.spreadsheet' ||
         Boolean(cardMedia.table_snapshot) ||
         cardMedia.url?.includes('docs.google.com/spreadsheets'))
   );
+  const isMediaGoogleLink = Boolean(cardMedia && googleLinkKind && !isMediaTable);
   const isMediaAudio = Boolean(
-    cardMedia && !isMediaTable && (isAudioAttachment(cardMedia) || (cardMedia.type && cardMedia.type.startsWith('audio/')))
+    cardMedia &&
+      !isMediaTable &&
+      !isMediaGoogleLink &&
+      (isAudioAttachment(cardMedia) || (cardMedia.type && cardMedia.type.startsWith('audio/')))
   );
-  const isMediaImage = Boolean(cardMedia && !isMediaTable && !isMediaAudio && isImageAttachment(cardMedia));
-  const isMediaVideo = Boolean(cardMedia && !isMediaTable && !isMediaAudio && isVideoAttachment(cardMedia));
+  const isMediaImage = Boolean(
+    cardMedia && !isMediaTable && !isMediaGoogleLink && !isMediaAudio && isImageAttachment(cardMedia)
+  );
+  const isMediaVideo = Boolean(
+    cardMedia && !isMediaTable && !isMediaGoogleLink && !isMediaAudio && isVideoAttachment(cardMedia)
+  );
   const isMediaText = Boolean(
     cardMedia &&
       !isMediaTable &&
+      !isMediaGoogleLink &&
       !isMediaAudio &&
       !isMediaImage &&
       !isMediaVideo &&
@@ -932,12 +960,14 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
   const isMediaPdf = Boolean(
     cardMedia &&
       !isMediaTable &&
+      !isMediaGoogleLink &&
       !isMediaText &&
       isPdfAttachment(cardMedia)
   );
   const isMediaGlb = Boolean(
     cardMedia &&
       !isMediaTable &&
+      !isMediaGoogleLink &&
       !isMediaAudio &&
       !isMediaImage &&
       !isMediaVideo &&
@@ -1783,32 +1813,39 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
   };
 
   const handleAttachGoogleTable = async () => {
-    if (!tableUrlInput.trim() || isTableLoading) return;
+    const trimmedUrl = tableUrlInput.trim();
+    if (!trimmedUrl || isTableLoading) return;
+    if (!parseGoogleLink(trimmedUrl)) {
+      setTableError(t("card.invalidGoogleLink"));
+      return;
+    }
     setIsTableLoading(true);
     setTableError(null);
 
     try {
       const supabase = getSupabase();
       const session = (await supabase?.auth.getSession())?.data.session;
-      const res = await fetch('/api/tables/google', {
+      const res = await fetch('/api/links/google', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${session?.access_token || ''}`,
         },
         body: JSON.stringify({
-          url: tableUrlInput.trim(),
+          url: trimmedUrl,
           card_id: card.id,
           mode: cardMedia && tableAttachMode === 'cover' ? 'cover' : undefined,
+          userComment: googleCommentInput.trim() || undefined,
         }),
       });
 
       const data = await res.json();
       if (!res.ok) {
-        setTableError(translateDbError(data.error) || t("card.tableAttachError"));
+        setTableError(translateDbError(data.error) || t("card.googleAttachError"));
       } else {
         setIsTableModalOpen(false);
         setTableUrlInput('');
+        setGoogleCommentInput('');
         markLocalHeightDirty();
         await reloadAttachments();
         onReloadRoom?.();
@@ -1817,6 +1854,88 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
       setTableError(translateDbError(err) || t("errors.networkError"));
     } finally {
       setIsTableLoading(false);
+    }
+  };
+
+  const handleAttachDroppedGoogleLink = async (
+    googleUrl: string,
+    mode?: 'cover' | 'inside',
+    userComment?: string | null
+  ) => {
+    setIsUploading(true);
+    setUploadError(null);
+    try {
+      const supabase = getSupabase();
+      const session = (await supabase?.auth.getSession())?.data.session;
+      const res = await fetch('/api/links/google', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${session?.access_token || ''}`,
+        },
+        body: JSON.stringify({
+          url: googleUrl,
+          card_id: card.id,
+          mode,
+          userComment: userComment?.trim() || undefined,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        onShowToast?.(translateDbError(data.error) || t("card.googleAttachError"));
+        return false;
+      }
+      markLocalHeightDirty();
+      await reloadAttachments();
+      onReloadRoom?.();
+      return true;
+    } catch (err: any) {
+      onShowToast?.(translateDbError(err) || t("card.googleAttachError"));
+      return false;
+    } finally {
+      setIsUploading(false);
+    }
+  };
+
+  const handleRefreshGoogleLink = async () => {
+    if (!cardMedia?.id || isRefreshingGoogleLink || isOfflineDemo) return;
+    if (isClaimed) {
+      onBlockedAction?.(card.id);
+      return;
+    }
+    setIsRefreshingGoogleLink(true);
+    try {
+      const supabase = getSupabase();
+      const session = (await supabase?.auth.getSession())?.data.session;
+      const res = await fetch('/api/links/google/refresh', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${session?.access_token || ''}`,
+        },
+        body: JSON.stringify({ attachment_id: cardMedia.id }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        onShowToast?.(translateDbError(data.error) || t("card.googleRefreshError"));
+        return;
+      }
+      const nextAtt: CardAttachment = {
+        ...cardMedia,
+        name: data.title || cardMedia.name,
+        description: data.description ?? cardMedia.description,
+        description_translations: data.description_translations ?? null,
+        is_private: Boolean(data.is_private),
+      };
+      setAttachments((prev) => prev.map((a, idx) => (idx === 0 || a.id === cardMedia.id ? nextAtt : a)));
+      markLocalHeightDirty();
+      await reloadAttachments();
+      onReloadRoom?.();
+      onShowToast?.(t("toasts.googleLinkRefreshed"));
+    } catch (err: any) {
+      onShowToast?.(translateDbError(err) || t("card.googleRefreshError"));
+    } finally {
+      setIsRefreshingGoogleLink(false);
     }
   };
 
@@ -3317,7 +3436,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
 
   // Cover replacement file input & drop choice state
   const replaceCoverInputRef = useRef<HTMLInputElement>(null);
-  const [dropChoicePending, setDropChoicePending] = useState<{ files: File[] } | null>(null);
+  const [dropChoicePending, setDropChoicePending] = useState<{ files: File[]; googleUrl?: string } | null>(null);
   const [rememberDropChoice, setRememberDropChoice] = useState(false);
 
   const isAnyLocalEditing = Boolean(
@@ -3453,7 +3572,8 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
     choice: 'cover' | 'inside',
     files: File[],
     remember: boolean,
-    userComment?: string | null
+    userComment?: string | null,
+    googleUrl?: string
   ) => {
     if (remember) {
       try {
@@ -3461,6 +3581,17 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
       } catch {}
     }
     setDropChoicePending(null);
+
+    if (googleUrl) {
+      const ok = await handleAttachDroppedGoogleLink(googleUrl, choice, userComment);
+      if (ok) {
+        onShowToast?.(
+          choice === 'cover' ? t("toasts.googleLinkMadeCover") : t("toasts.googleLinkPutInside"),
+          onUndoAction
+        );
+      }
+      return;
+    }
 
     if (choice === 'cover') {
       const coverFile = files[0];
@@ -3479,17 +3610,19 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
     }
   };
 
-  // Drag & drop files onto card
+  // Drag & drop files or external Google URLs onto card
   const handleDragOver = (e: React.DragEvent) => {
+    const hasFilesOrUri =
+      e.dataTransfer.types.includes('Files') || e.dataTransfer.types.includes('text/uri-list');
     if (!canEditStructure) {
-      if (e.dataTransfer.types.includes('Files')) {
+      if (hasFilesOrUri) {
         e.preventDefault();
         e.stopPropagation();
         e.dataTransfer.dropEffect = 'none';
       }
       return;
     }
-    if (e.dataTransfer.types.includes('Files')) {
+    if (hasFilesOrUri) {
       e.preventDefault();
       e.stopPropagation();
       setIsDragOver(true);
@@ -3498,7 +3631,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
 
   const handleDragLeave = (e: React.DragEvent) => {
     if (!canEditStructure) {
-      if (e.dataTransfer.types.includes('Files')) {
+      if (e.dataTransfer.types.includes('Files') || e.dataTransfer.types.includes('text/uri-list')) {
         e.preventDefault();
         e.stopPropagation();
       }
@@ -3509,24 +3642,79 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
     setIsDragOver(false);
   };
 
+  const extractDroppedGoogleUrl = (dt: DataTransfer): string | null => {
+    const uriList = dt.getData('text/uri-list') || '';
+    for (const rawLine of uriList.split(/\r?\n/)) {
+      const candidate = rawLine.trim();
+      if (!candidate || candidate.startsWith('#')) continue;
+      if (parseGoogleLink(candidate)) return candidate;
+    }
+    const plain = (dt.getData('text/plain') || '').trim();
+    if (plain && parseGoogleLink(plain)) return plain;
+    return null;
+  };
+
   const handleDrop = async (e: React.DragEvent) => {
+    const droppedFiles = Array.from(e.dataTransfer.files || []);
+    const droppedGoogleUrl = droppedFiles.length === 0 ? extractDroppedGoogleUrl(e.dataTransfer) : null;
+
     if (!canEditStructure) {
-      e.preventDefault();
-      e.stopPropagation();
-      if (isClaimed && canNormallyEdit) {
-        onBlockedAction?.(card.id);
+      if (droppedFiles.length > 0 || droppedGoogleUrl) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (isClaimed && canNormallyEdit) {
+          onBlockedAction?.(card.id);
+        }
       }
       return;
     }
+
+    if (droppedFiles.length === 0 && !droppedGoogleUrl) return;
     e.preventDefault();
     e.stopPropagation();
     setIsDragOver(false);
 
-    const files = Array.from(e.dataTransfer.files);
-    if (files.length === 0) return;
+    if (droppedGoogleUrl) {
+      if (!cardMedia) {
+        setPendingUploadComment({
+          files: [],
+          isLink: true,
+          onProceed: async (comment) => {
+            const ok = await handleAttachDroppedGoogleLink(droppedGoogleUrl, undefined, comment);
+            if (ok) {
+              onShowToast?.(t("toasts.insertedIntoTarget", { title: card.title || t("card.cardFallback") }), onUndoAction);
+            }
+          },
+        });
+        return;
+      }
+
+      const isAltPressed = e.altKey;
+      let savedChoice: string | null = null;
+      if (!isAltPressed) {
+        try {
+          savedChoice = localStorage.getItem('simpleteam.dropOnMediaCard');
+        } catch {}
+      }
+      if (savedChoice === 'cover' || savedChoice === 'inside') {
+        const chosen = savedChoice;
+        setPendingUploadComment({
+          files: [],
+          isLink: true,
+          onProceed: (comment) => {
+            void executeDropChoice(chosen, [], false, comment, droppedGoogleUrl);
+          },
+        });
+        return;
+      }
+
+      setRememberDropChoice(false);
+      setDropChoicePending({ files: [], googleUrl: droppedGoogleUrl });
+      return;
+    }
 
     const validFiles: File[] = [];
-    for (const f of files) {
+    for (const f of droppedFiles) {
       if (f.size <= MAX_FILE_SIZE) {
         validFiles.push(f);
       } else {
@@ -3965,10 +4153,14 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                     return;
                   }
                   e.stopPropagation();
+                  const enrichedMedia =
+                    isMediaGoogleLink && googleLinkKind && isGenericGoogleAttachmentName(cardMedia.name, cardMedia.url)
+                      ? { ...cardMedia, name: displayTitle || t(`card.googleKind.${googleLinkKind}`) }
+                      : cardMedia;
                   if (onPreviewMedia) {
-                    onPreviewMedia(cardMedia);
+                    onPreviewMedia(enrichedMedia);
                   } else {
-                    setPreviewAttachment(cardMedia);
+                    setPreviewAttachment(enrichedMedia);
                   }
                 }
               }}
@@ -4083,6 +4275,125 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                     </div>
                   )}
                 </div>
+              ) : isMediaGoogleLink && googleLinkKind ? (
+                (() => {
+                  const styleCfg = {
+                    doc: {
+                      bg: 'bg-blue-50/80 border-b border-blue-100/90',
+                      iconBox: 'bg-blue-100/80 text-blue-600 border-blue-200/70',
+                      kindText: 'text-blue-700/90',
+                      icon: <FileText className="w-4 h-4 shrink-0" />,
+                    },
+                    slides: {
+                      bg: 'bg-amber-50/80 border-b border-amber-100/90',
+                      iconBox: 'bg-amber-100/80 text-amber-600 border-amber-200/70',
+                      kindText: 'text-amber-700/90',
+                      icon: <Presentation className="w-4 h-4 shrink-0" />,
+                    },
+                    form: {
+                      bg: 'bg-purple-50/80 border-b border-purple-100/90',
+                      iconBox: 'bg-purple-100/80 text-purple-600 border-purple-200/70',
+                      kindText: 'text-purple-700/90',
+                      icon: <ClipboardList className="w-4 h-4 shrink-0" />,
+                    },
+                    drawing: {
+                      bg: 'bg-rose-50/80 border-b border-rose-100/90',
+                      iconBox: 'bg-rose-100/80 text-rose-600 border-rose-200/70',
+                      kindText: 'text-rose-700/90',
+                      icon: <PenTool className="w-4 h-4 shrink-0" />,
+                    },
+                    drive_file: {
+                      bg: 'bg-neutral-100/80 border-b border-neutral-200/80',
+                      iconBox: 'bg-neutral-200/70 text-neutral-600 border-neutral-300/70',
+                      kindText: 'text-neutral-500',
+                      icon: <FileIcon className="w-4 h-4 shrink-0" />,
+                    },
+                    drive_folder: {
+                      bg: 'bg-neutral-100/80 border-b border-neutral-200/80',
+                      iconBox: 'bg-neutral-200/70 text-neutral-600 border-neutral-300/70',
+                      kindText: 'text-neutral-500',
+                      icon: <Folder className="w-4 h-4 shrink-0" />,
+                    },
+                  }[googleLinkKind];
+                  const safeGoogleUrl = getSafeGoogleExternalUrl(cardMedia.url);
+                  const isPrivateLink = isGoogleAttachmentPrivate(cardMedia);
+                  const resolvedDocTitle = !isGenericGoogleAttachmentName(cardMedia.name, cardMedia.url)
+                    ? cardMedia.name
+                    : displayTitle || t(`card.googleKind.${googleLinkKind}`);
+
+                  return (
+                    <div className={`w-full px-3 py-2.5 flex flex-col gap-2 select-none ${styleCfg.bg}`}>
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <div className={`w-7 h-7 rounded-md border flex items-center justify-center shrink-0 ${styleCfg.iconBox}`}>
+                            {styleCfg.icon}
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <div
+                              className="text-xs font-semibold text-neutral-900 truncate"
+                              title={resolvedDocTitle}
+                            >
+                              {resolvedDocTitle}
+                            </div>
+                            <div className={`text-[10px] font-medium leading-tight ${styleCfg.kindText}`}>
+                              {t(`card.googleKind.${googleLinkKind}`)}
+                            </div>
+                          </div>
+                        </div>
+
+                        {isPrivateLink && (
+                          <span
+                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-100/90 border border-amber-200/90 text-[10px] font-medium text-amber-800 shrink-0"
+                            title={t("card.googlePrivateDesc")}
+                          >
+                            <Lock className="w-3 h-3 shrink-0" />
+                            <span>{t("card.googlePrivateBadge")}</span>
+                          </span>
+                        )}
+                      </div>
+
+                      <div
+                        data-drag-ignore="true"
+                        onClick={(e) => e.stopPropagation()}
+                        className="flex items-center gap-1.5 flex-wrap"
+                      >
+                        {safeGoogleUrl && (
+                          <a
+                            href={safeGoogleUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            onClick={(e) => e.stopPropagation()}
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-white/95 hover:bg-white border border-neutral-200/90 text-[11px] font-medium text-neutral-700 hover:text-neutral-950 shadow-2xs transition-colors"
+                          >
+                            <ExternalLink className="w-3 h-3 shrink-0" />
+                            <span>{t("card.openInGoogle")}</span>
+                          </a>
+                        )}
+
+                        {(canEditStructure || (isClaimed && canNormallyEdit)) && !isOfflineDemo && cardMedia.id && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleRefreshGoogleLink();
+                            }}
+                            disabled={isRefreshingGoogleLink}
+                            className={`inline-flex items-center gap-1 px-2 py-1 rounded-md bg-white/95 hover:bg-white border border-neutral-200/90 text-[11px] font-medium text-neutral-700 hover:text-neutral-950 shadow-2xs transition-colors disabled:opacity-60 ${
+                              isClaimed ? 'cursor-not-allowed' : 'cursor-pointer'
+                            }`}
+                          >
+                            {isRefreshingGoogleLink ? (
+                              <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                            ) : (
+                              <RotateCw className="w-3 h-3 shrink-0" />
+                            )}
+                            <span>{t("card.refresh")}</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })()
               ) : isMediaAudio ? (
                 <div
                   className="px-3 py-2 bg-neutral-100/70 flex items-center"
@@ -4149,7 +4460,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
             </div>
 
             {/* 2. Under-media metadata: File name */}
-            {!isMediaGlb && (
+            {!isMediaGlb && !isMediaGoogleLink && (
               <div className="px-3 py-1 bg-neutral-50/90 flex items-center justify-between border-t border-neutral-100/60">
                 <span
                   className="text-[11px] font-medium text-neutral-700 truncate"
@@ -4220,10 +4531,14 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                   data-drag-ignore="true"
                   onClick={(e) => {
                     e.stopPropagation();
+                    const enrichedMedia =
+                      isMediaGoogleLink && googleLinkKind && isGenericGoogleAttachmentName(cardMedia.name, cardMedia.url)
+                        ? { ...cardMedia, name: displayTitle || t(`card.googleKind.${googleLinkKind}`) }
+                        : cardMedia;
                     if (onPreviewMedia) {
-                      onPreviewMedia(cardMedia);
+                      onPreviewMedia(enrichedMedia);
                     } else {
-                      setPreviewAttachment(cardMedia);
+                      setPreviewAttachment(enrichedMedia);
                     }
                   }}
                   title={t("common.preview")}
@@ -5174,6 +5489,10 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                     const isAudio = item.contentType?.startsWith('audio/');
                     const isImg = item.contentType?.startsWith('image/');
                     const isVid = item.contentType?.startsWith('video/');
+                    const thumbGoogleKind = getGoogleLinkKindFromAttachment({
+                      type: item.contentType,
+                      url: item.url,
+                    });
 
                     return (
                       <button
@@ -5185,7 +5504,10 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                           const att: CardAttachment = {
                             id: item.cardId,
                             card_id: item.cardId,
-                            name: item.filename || item.title || t("card.attachmentDefaultName"),
+                            name:
+                              thumbGoogleKind && isGenericGoogleAttachmentName(item.filename, item.url)
+                                ? item.title || t(`card.googleKind.${thumbGoogleKind}`)
+                                : item.filename || item.title || t("card.attachmentDefaultName"),
                             url: item.url,
                             type: item.contentType || 'image/jpeg',
                           };
@@ -5208,6 +5530,20 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                           <Volume2 className="w-3 h-3 text-neutral-600" />
                         ) : isVid ? (
                           <Film className="w-3 h-3 text-purple-600" />
+                        ) : thumbGoogleKind === 'sheet' ? (
+                          <Table className="w-3 h-3 text-emerald-600" />
+                        ) : thumbGoogleKind === 'doc' ? (
+                          <FileText className="w-3 h-3 text-blue-600" />
+                        ) : thumbGoogleKind === 'slides' ? (
+                          <Presentation className="w-3 h-3 text-amber-600" />
+                        ) : thumbGoogleKind === 'form' ? (
+                          <ClipboardList className="w-3 h-3 text-purple-600" />
+                        ) : thumbGoogleKind === 'drawing' ? (
+                          <PenTool className="w-3 h-3 text-rose-600" />
+                        ) : thumbGoogleKind === 'drive_folder' ? (
+                          <Folder className="w-3 h-3 text-neutral-600" />
+                        ) : thumbGoogleKind === 'drive_file' ? (
+                          <FileIcon className="w-3 h-3 text-neutral-600" />
                         ) : item.contentType === 'model/gltf-binary' || item.filename?.toLowerCase().endsWith('.glb') ? (
                           <Box className="w-3 h-3 text-sky-600" />
                         ) : (
@@ -5667,7 +6003,9 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
               className="bg-white rounded-xl shadow-[0_12px_36px_rgba(0,0,0,0.18)] border border-neutral-200/90 p-3 min-w-[210px] w-[230px] flex flex-col gap-2 select-none animate-in fade-in zoom-in-95 duration-100"
             >
               <div className="flex items-center justify-between pb-1 border-b border-neutral-100">
-                <span className="text-[11px] font-medium text-neutral-500">{t("card.addingFile")}</span>
+                <span className="text-[11px] font-medium text-neutral-500">
+                  {dropChoicePending.googleUrl ? t("card.addingLink") : t("card.addingFile")}
+                </span>
                 <button
                   type="button"
                   onClick={() => setDropChoicePending(null)}
@@ -5681,7 +6019,26 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
               <div className="flex flex-col gap-1.5">
                 <button
                   type="button"
-                  onClick={() => executeDropChoice('cover', dropChoicePending.files, rememberDropChoice)}
+                  onClick={() => {
+                    if (dropChoicePending.googleUrl) {
+                      const gUrl = dropChoicePending.googleUrl;
+                      if (rememberDropChoice) {
+                        try {
+                          localStorage.setItem('simpleteam.dropOnMediaCard', 'cover');
+                        } catch {}
+                      }
+                      setDropChoicePending(null);
+                      setPendingUploadComment({
+                        files: [],
+                        isLink: true,
+                        onProceed: (comment) => {
+                          void executeDropChoice('cover', [], false, comment, gUrl);
+                        },
+                      });
+                    } else {
+                      void executeDropChoice('cover', dropChoicePending.files, rememberDropChoice);
+                    }
+                  }}
                   className="w-full text-left px-2.5 py-1.5 rounded-lg border border-neutral-200 hover:border-neutral-900 hover:bg-neutral-50 transition-all cursor-pointer group"
                 >
                   <div className="text-xs font-semibold text-neutral-900">{t("card.makeCover")}</div>
@@ -5692,6 +6049,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                   type="button"
                   onClick={() => {
                     const droppedFiles = dropChoicePending.files;
+                    const gUrl = dropChoicePending.googleUrl;
                     const shouldRemember = rememberDropChoice;
                     if (shouldRemember) {
                       try {
@@ -5701,8 +6059,9 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                     setDropChoicePending(null);
                     setPendingUploadComment({
                       files: droppedFiles,
+                      isLink: Boolean(gUrl),
                       onProceed: (comment) => {
-                        void executeDropChoice('inside', droppedFiles, false, comment);
+                        void executeDropChoice('inside', droppedFiles, false, comment, gUrl);
                       },
                     });
                   }}
@@ -5775,6 +6134,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
       <UploadCommentDialog
         isOpen={Boolean(pendingUploadComment)}
         fileCount={pendingUploadComment?.files.length ?? 0}
+        isLink={Boolean(pendingUploadComment?.isLink)}
         onApply={(comment) => {
           const pending = pendingUploadComment;
           setPendingUploadComment(null);
@@ -5808,10 +6168,11 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
           const next = attachments.map((a) => (a.id === updatedAtt.id ? updatedAtt : a));
           setAttachments(next);
           onAttachmentsLoaded?.(card.id, next);
+          onReloadRoom?.();
         }}
       />
 
-      {/* Google Table Import Modal */}
+      {/* Google Link Import Modal */}
       {isTableModalOpen && createPortal(
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 backdrop-blur-xs p-4"
@@ -5823,8 +6184,8 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
           >
             <div className="flex items-center justify-between pb-1 border-b border-neutral-100">
               <div className="flex items-center gap-2">
-                <Table className="w-5 h-5 text-emerald-600" />
-                <h3 className="text-sm font-semibold text-neutral-900">{t("card.googleSheetImportTitle")}</h3>
+                <Link2 className="w-5 h-5 text-blue-600" />
+                <h3 className="text-sm font-semibold text-neutral-900">{t("card.googleLinkImportTitle")}</h3>
               </div>
               <button
                 onClick={() => setIsTableModalOpen(false)}
@@ -5836,18 +6197,48 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
 
             <div className="flex flex-col gap-1.5">
               <label className="text-[11px] font-medium text-neutral-500 uppercase tracking-wider">
-                {t("card.googleSheetUrlLabel")}
+                {t("card.googleLinkUrlLabel")}
               </label>
               <input
                 type="text"
-                placeholder="https://docs.google.com/spreadsheets/d/..."
+                placeholder="https://docs.google.com/...  /  drive.google.com/..."
                 value={tableUrlInput}
-                onChange={(e) => setTableUrlInput(e.target.value)}
+                onChange={(e) => {
+                  setTableUrlInput(e.target.value);
+                  if (tableError) setTableError(null);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && tableUrlInput.trim() && !isTableLoading) {
+                    e.preventDefault();
+                    void handleAttachGoogleTable();
+                  }
+                }}
+                autoFocus
                 className="w-full text-xs px-3 py-2 border border-neutral-200 rounded-lg focus:border-neutral-950 focus:ring-0 outline-none"
               />
               <p className="text-[10px] text-neutral-400 leading-normal">
-                {t("card.googleSheetHint")}
+                {t("card.googleLinkHint")}
               </p>
+            </div>
+
+            <div className="flex flex-col gap-1.5">
+              <label className="text-[11px] font-medium text-neutral-500 uppercase tracking-wider">
+                {t("card.googleLinkCommentLabel")}
+              </label>
+              <input
+                type="text"
+                maxLength={300}
+                placeholder={t("card.googleLinkCommentPlaceholder")}
+                value={googleCommentInput}
+                onChange={(e) => setGoogleCommentInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && tableUrlInput.trim() && !isTableLoading) {
+                    e.preventDefault();
+                    void handleAttachGoogleTable();
+                  }
+                }}
+                className="w-full text-xs px-3 py-2 border border-neutral-200 rounded-lg focus:border-neutral-950 focus:ring-0 outline-none"
+              />
             </div>
 
             {/* Mode selection if card already has media */}
@@ -5901,7 +6292,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                 type="button"
                 onClick={handleAttachGoogleTable}
                 disabled={isTableLoading || !tableUrlInput.trim()}
-                className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:bg-neutral-100 disabled:text-neutral-400 text-white text-xs font-semibold cursor-pointer transition-colors flex items-center gap-1.5"
+                className="px-3.5 py-1.5 rounded-lg bg-neutral-900 hover:bg-black disabled:bg-neutral-100 disabled:text-neutral-400 text-white text-xs font-semibold cursor-pointer transition-colors flex items-center gap-1.5"
               >
                 {isTableLoading && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
                 <span>{t("card.import")}</span>

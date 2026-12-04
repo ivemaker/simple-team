@@ -1,5 +1,4 @@
-import React, { useState, useRef, useEffect } from 'react';
-import { createPortal } from 'react-dom';
+import React, { useState, useRef, useEffect, useLayoutEffect, useMemo, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   Tag,
@@ -22,14 +21,17 @@ import {
   MessageSquarePlus,
   Star,
   Link as LinkIcon,
+  Minimize2,
 } from 'lucide-react';
 import { Card, Label, Profile, TaskStatus } from '../types';
 import { LabelPicker } from './LabelPicker';
 import { DateTimePickerPopover } from './DateTimePickerPopover';
+import { CardPopover } from './CardPopover';
 import { getSupabase } from '../lib/supabase';
+import { useSafeViewport, SafeViewportRect } from '../hooks/useSafeViewport';
 import { UserAvatar, getPersonLabel, getPersonTooltip } from '../utils/userColor';
 import { buildArrangeUnits } from '../utils/arrangeUnits';
-import { useCameraTransform } from '../utils/cameraStore';
+import { getCameraSnapshot, subscribeCamera } from '../utils/cameraStore';
 import { inspectCardTranslationState } from '../utils/cardTranslationPieces';
 import type { TextLang } from '../utils/textLang';
 import {
@@ -42,6 +44,7 @@ import {
 interface FloatingSelectionMenuProps {
   selectedCards: Card[];
   allCards?: Card[];
+  measuredHeights?: ReadonlyMap<string, number>;
   labels: Label[];
   profiles?: Profile[];
   userId?: string | null;
@@ -74,11 +77,19 @@ interface FloatingSelectionMenuProps {
   isSingleFavorite?: boolean;
   onToggleFavorite?: (card: Card) => void;
   onCopyCardLink?: (card: Card) => void;
+  onFitCardsToContent?: () => void;
 }
+
+const FIXED_BAR_STYLE: React.CSSProperties = {
+  position: 'fixed',
+};
+
+const SCREEN_GAP_PX = 12;
 
 export const FloatingSelectionMenu: React.FC<FloatingSelectionMenuProps> = ({
   selectedCards,
   allCards = [],
+  measuredHeights,
   labels,
   profiles = [],
   userId,
@@ -90,7 +101,7 @@ export const FloatingSelectionMenu: React.FC<FloatingSelectionMenuProps> = ({
   onGroupIntoRoom,
   onMergeCards,
   onCreateSticker,
-  onDeleteSticker,
+  onDeleteSticker: _onDeleteSticker,
   onAlignLeft,
   onAlignTop,
   onAlignToGrid,
@@ -106,10 +117,11 @@ export const FloatingSelectionMenu: React.FC<FloatingSelectionMenuProps> = ({
   isSingleFavorite = false,
   onToggleFavorite,
   onCopyCardLink,
+  onFitCardsToContent,
 }) => {
   const { t, i18n } = useTranslation();
   const uiLang: TextLang = i18n.language === 'ru' ? 'ru' : 'en';
-  const transform = useCameraTransform();
+  const safeRect = useSafeViewport();
   const runningTranslationIds = useRunningTranslationCardIds();
   const selectionBatchId = `selection:${selectedCards.map((c) => c.id).sort().join(',')}`;
   const selectionBatchJob = useBatchTranslationJob(selectionBatchId);
@@ -123,6 +135,118 @@ export const FloatingSelectionMenu: React.FC<FloatingSelectionMenuProps> = ({
   const [parentCardId, setParentCardId] = useState<string | null>(null);
 
   const containerRef = useRef<HTMLDivElement>(null);
+  const labelBtnRef = useRef<HTMLButtonElement>(null);
+  const statusBtnRef = useRef<HTMLButtonElement>(null);
+  const assigneeBtnRef = useRef<HTMLButtonElement>(null);
+
+  const normalCards = selectedCards.filter((c) => c.type !== 'sticker');
+  const isSingleSticker = selectedCards.length === 1 && selectedCards[0].type === 'sticker';
+
+  const canRenderSingleSticker =
+    isSingleSticker &&
+    (canEdit || Boolean(onCommentCard) || Boolean(onToggleFavorite) || Boolean(onCopyCardLink));
+  const isSingleNormal = selectedCards.length === 1 && normalCards.length === 1;
+  const canRenderSingleNormal =
+    isSingleNormal &&
+    (canEdit || Boolean(onCommentCard) || Boolean(onToggleFavorite) || Boolean(onCopyCardLink));
+
+  const shouldRender =
+    selectedCards.length > 0 &&
+    (Boolean(isSingleSharedPin) ||
+      canRenderSingleSticker ||
+      canRenderSingleNormal ||
+      selectedCards.length >= 2 ||
+      normalCards.length > 0);
+
+  const worldBounds = useMemo(() => {
+    if (!shouldRender || selectedCards.length === 0) return null;
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (const c of selectedCards) {
+      const w = c.width && c.width > 0 ? c.width : c.type === 'sticker' ? 480 : 240;
+      const defaultH = c.type === 'sticker' ? 320 : c.type === 'task' ? 110 : 72;
+      const measuredH = c.type !== 'sticker' ? measuredHeights?.get(c.id) : undefined;
+      const h =
+        measuredH && measuredH > 0 ? measuredH : c.height && c.height > 0 ? c.height : defaultH;
+      if (c.pos_x < minX) minX = c.pos_x;
+      if (c.pos_x + w > maxX) maxX = c.pos_x + w;
+      if (c.pos_y < minY) minY = c.pos_y;
+      if (c.pos_y + h > maxY) maxY = c.pos_y + h;
+    }
+    return { minX, maxX, minY, maxY };
+  }, [shouldRender, selectedCards, measuredHeights]);
+
+  const worldBoundsRef = useRef(worldBounds);
+  worldBoundsRef.current = worldBounds;
+
+  const safeRectRef = useRef<SafeViewportRect>(safeRect);
+  safeRectRef.current = safeRect;
+
+  const updateScreenPosition = useCallback(() => {
+    const el = containerRef.current;
+    const bounds = worldBoundsRef.current;
+    if (!el || !bounds) return;
+
+    const cam = getCameraSnapshot();
+    const safe = safeRectRef.current;
+
+    const menuW = Math.max(el.offsetWidth || 0, 32);
+    const menuH = Math.max(el.offsetHeight || 0, 32);
+
+    const screenLeft = bounds.minX * cam.scale + cam.x;
+    const screenRight = bounds.maxX * cam.scale + cam.x;
+    const screenTop = bounds.minY * cam.scale + cam.y;
+    const screenBottom = bounds.maxY * cam.scale + cam.y;
+    const screenCenterX = (screenLeft + screenRight) / 2;
+
+    const aboveTop = screenTop - SCREEN_GAP_PX - menuH;
+    const belowTop = screenBottom + SCREEN_GAP_PX;
+
+    let rawTop = aboveTop;
+    if (aboveTop < safe.top && belowTop + menuH <= safe.bottom) {
+      rawTop = belowTop;
+    }
+
+    const maxTop = Math.max(safe.top, safe.bottom - menuH);
+    const top = Math.min(Math.max(rawTop, safe.top), maxTop);
+
+    const rawLeft = screenCenterX - menuW / 2;
+    const maxLeft = Math.max(safe.left, safe.right - menuW);
+    const left = Math.min(Math.max(rawLeft, safe.left), maxLeft);
+
+    el.style.left = `${Math.round(left)}px`;
+    el.style.top = `${Math.round(top)}px`;
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!shouldRender) return;
+    updateScreenPosition();
+  }, [shouldRender, worldBounds, safeRect, selectedCards.length, updateScreenPosition]);
+
+  useEffect(() => {
+    if (!shouldRender) return;
+    const unsubCam = subscribeCamera(() => {
+      updateScreenPosition();
+    });
+
+    const el = containerRef.current;
+    const ro =
+      typeof ResizeObserver !== 'undefined' && el
+        ? new ResizeObserver(() => {
+            updateScreenPosition();
+          })
+        : null;
+    if (ro && el) {
+      ro.observe(el);
+    }
+
+    return () => {
+      unsubCam();
+      ro?.disconnect();
+    };
+  }, [shouldRender, updateScreenPosition]);
 
   const handleOpenDatePicker = async () => {
     setIsLabelPickerOpen(false);
@@ -174,10 +298,12 @@ export const FloatingSelectionMenu: React.FC<FloatingSelectionMenuProps> = ({
     setIsDatePickerOpen(true);
   };
 
-  // Close submenus on click outside
+  // Close submenus on click outside bar and outside CardPopover portals
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
-      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest?.('[data-card-popover="true"]')) return;
+      if (containerRef.current && !containerRef.current.contains(target as Node)) {
         setIsLabelPickerOpen(false);
         setIsStatusMenuOpen(false);
         setIsAssigneeMenuOpen(false);
@@ -187,29 +313,7 @@ export const FloatingSelectionMenu: React.FC<FloatingSelectionMenuProps> = ({
     return () => window.removeEventListener('pointerdown', handleClickOutside);
   }, []);
 
-  if (selectedCards.length === 0) return null;
-
-  const normalCards = selectedCards.filter((c) => c.type !== 'sticker');
-  const isSingleSticker = selectedCards.length === 1 && selectedCards[0].type === 'sticker';
-
-  // Only show menu if single shared pin, or at least 2 cards, or 1 sticker, or 1+ normal cards with sticker conversion
-  if (!isSingleSharedPin && !isSingleSticker && selectedCards.length < 2 && normalCards.length === 0) {
-    return null;
-  }
-
-  // Calculate bounding box in canvas coordinates
-  const minX = Math.min(...selectedCards.map((c) => c.pos_x));
-  const maxX = Math.max(...selectedCards.map((c) => c.pos_x + (c.width || 240)));
-  const minY = Math.min(...selectedCards.map((c) => c.pos_y));
-  const maxY = Math.max(...selectedCards.map((c) => c.pos_y + (c.height || 72)));
-
-  const centerX = (minX + maxX) / 2;
-
-  // Calculate screen position to determine whether to show above or below.
-  // For a single sticker, always place above its header.
-  const screenTopY = minY * transform.scale + transform.y;
-  const placeBelow = isSingleSticker ? false : screenTopY < 75;
-  const posY = placeBelow ? maxY + 12 : minY - 12;
+  if (!shouldRender) return null;
 
   const hasTasks = normalCards.some((c) => c.type === 'task');
   const hasRunningTranslation = selectedCards.some((c) =>
@@ -225,17 +329,13 @@ export const FloatingSelectionMenu: React.FC<FloatingSelectionMenuProps> = ({
       <div
         ref={containerRef}
         data-drag-ignore="true"
+        data-no-canvas-zoom="true"
         onPointerDown={(e) => e.stopPropagation()}
         onClick={(e) => e.stopPropagation()}
-        style={{
-          position: 'absolute',
-          left: `${centerX}px`,
-          top: `${posY}px`,
-          transform: placeBelow ? 'translate(-50%, 0)' : 'translate(-50%, -100%)',
-        }}
-        className="z-40 select-none animate-in fade-in zoom-in-95 duration-150"
+        style={FIXED_BAR_STYLE}
+        className="z-[39] select-none pointer-events-auto"
       >
-        <div className="relative bg-white/95 backdrop-blur-md border border-neutral-200/90 shadow-[0_4px_20px_rgba(0,0,0,0.12)] rounded-xl px-2 py-1.5 flex items-center gap-1">
+        <div className="relative bg-white/95 backdrop-blur-md border border-neutral-200/90 shadow-[0_4px_20px_rgba(0,0,0,0.12)] rounded-xl px-2 py-1.5 flex items-center gap-1 animate-in fade-in zoom-in-95 duration-150">
           <button
             type="button"
             id="btn-leave-shared-room"
@@ -252,22 +352,17 @@ export const FloatingSelectionMenu: React.FC<FloatingSelectionMenuProps> = ({
 
   // Single selected sticker case (positioned above header, icon-only: Comment, Favorite, Link, Duplicate, Move up, Delete sticker)
   if (isSingleSticker) {
-    if (!canEdit && !onCommentCard && !onToggleFavorite && !onCopyCardLink) return null;
     return (
       <div
         ref={containerRef}
         data-drag-ignore="true"
+        data-no-canvas-zoom="true"
         onPointerDown={(e) => e.stopPropagation()}
         onClick={(e) => e.stopPropagation()}
-        style={{
-          position: 'absolute',
-          left: `${centerX}px`,
-          top: `${posY}px`,
-          transform: 'translate(-50%, -100%)',
-        }}
-        className="z-40 select-none animate-in fade-in zoom-in-95 duration-150"
+        style={FIXED_BAR_STYLE}
+        className="z-[39] select-none pointer-events-auto"
       >
-        <div className="relative bg-white/95 backdrop-blur-md border border-neutral-200/90 shadow-[0_4px_20px_rgba(0,0,0,0.12)] rounded-xl px-2 py-1.5 flex items-center gap-1">
+        <div className="relative bg-white/95 backdrop-blur-md border border-neutral-200/90 shadow-[0_4px_20px_rgba(0,0,0,0.12)] rounded-xl px-2 py-1.5 flex items-center gap-1 animate-in fade-in zoom-in-95 duration-150">
           {onCommentCard && (
             <button
               type="button"
@@ -354,24 +449,19 @@ export const FloatingSelectionMenu: React.FC<FloatingSelectionMenuProps> = ({
     );
   }
 
-  // Single normal card case: Comment, Favorite, Link, Duplicate, Move up (when available), Delete
+  // Single normal card case: Comment, Favorite, Link, Fit, Duplicate, Move up (when available), Delete
   if (selectedCards.length === 1 && normalCards.length === 1) {
-    if (!canEdit && !onCommentCard && !onToggleFavorite && !onCopyCardLink) return null;
     return (
       <div
         ref={containerRef}
         data-drag-ignore="true"
+        data-no-canvas-zoom="true"
         onPointerDown={(e) => e.stopPropagation()}
         onClick={(e) => e.stopPropagation()}
-        style={{
-          position: 'absolute',
-          left: `${centerX}px`,
-          top: `${posY}px`,
-          transform: placeBelow ? 'translate(-50%, 0)' : 'translate(-50%, -100%)',
-        }}
-        className="z-40 select-none animate-in fade-in zoom-in-95 duration-150"
+        style={FIXED_BAR_STYLE}
+        className="z-[39] select-none pointer-events-auto"
       >
-        <div className="relative bg-white/95 backdrop-blur-md border border-neutral-200/90 shadow-[0_4px_20px_rgba(0,0,0,0.12)] rounded-xl px-2 py-1.5 flex items-center gap-1">
+        <div className="relative bg-white/95 backdrop-blur-md border border-neutral-200/90 shadow-[0_4px_20px_rgba(0,0,0,0.12)] rounded-xl px-2 py-1.5 flex items-center gap-1 animate-in fade-in zoom-in-95 duration-150">
           {/* Action 0: Comment */}
           {onCommentCard && (
             <button
@@ -422,6 +512,20 @@ export const FloatingSelectionMenu: React.FC<FloatingSelectionMenuProps> = ({
 
           {canEdit && (
             <>
+              {/* Action 0d: Fit card to content */}
+              {onFitCardsToContent && (
+                <button
+                  type="button"
+                  id="btn-fit-selected-cards"
+                  title={t('selectionMenu.fitToContent')}
+                  aria-label={t('selectionMenu.fitToContent')}
+                  onClick={onFitCardsToContent}
+                  className="p-1.5 rounded-lg text-neutral-600 hover:text-neutral-900 hover:bg-neutral-100 transition-colors cursor-pointer"
+                >
+                  <Minimize2 className="w-4 h-4" />
+                </button>
+              )}
+
               {/* Action 1: Duplicate */}
               <button
                 type="button"
@@ -473,17 +577,13 @@ export const FloatingSelectionMenu: React.FC<FloatingSelectionMenuProps> = ({
       <div
         ref={containerRef}
         data-drag-ignore="true"
+        data-no-canvas-zoom="true"
         onPointerDown={(e) => e.stopPropagation()}
         onClick={(e) => e.stopPropagation()}
-        style={{
-          position: 'absolute',
-          left: `${centerX}px`,
-          top: `${posY}px`,
-          transform: placeBelow ? 'translate(-50%, 0)' : 'translate(-50%, -100%)',
-        }}
-        className="z-40 select-none animate-in fade-in zoom-in-95 duration-150"
+        style={FIXED_BAR_STYLE}
+        className="z-[39] select-none pointer-events-auto"
       >
-        <div className="relative bg-white/95 backdrop-blur-md border border-neutral-200/90 shadow-[0_4px_20px_rgba(0,0,0,0.12)] rounded-xl px-2 py-1.5 flex items-center gap-1">
+        <div className="relative bg-white/95 backdrop-blur-md border border-neutral-200/90 shadow-[0_4px_20px_rgba(0,0,0,0.12)] rounded-xl px-2 py-1.5 flex items-center gap-1 animate-in fade-in zoom-in-95 duration-150">
           {/* Count badge */}
           <span className="px-1.5 py-0.5 text-xs font-semibold text-neutral-600 bg-neutral-100 rounded-md mr-1 select-none">
             {selectedCards.length}
@@ -536,6 +636,7 @@ export const FloatingSelectionMenu: React.FC<FloatingSelectionMenuProps> = ({
           {normalCards.length >= 1 && (
             <div className="relative">
               <button
+                ref={labelBtnRef}
                 type="button"
                 title={t('selectionMenu.colorLabel')}
                 onClick={() => {
@@ -555,7 +656,9 @@ export const FloatingSelectionMenu: React.FC<FloatingSelectionMenuProps> = ({
                   labels={labels}
                   userId={userId}
                   align="center"
-                  side={placeBelow ? 'bottom' : 'top'}
+                  side="auto"
+                  anchorRef={labelBtnRef}
+                  closeOnPanZoom={false}
                   onSelectLabel={(lid) => {
                     onSelectLabel(lid);
                     setIsLabelPickerOpen(false);
@@ -600,6 +703,20 @@ export const FloatingSelectionMenu: React.FC<FloatingSelectionMenuProps> = ({
                 <LayoutGrid className="w-4 h-4" />
               </button>
             </>
+          )}
+
+          {/* Fit to content button (when 1+ normal cards are selected) */}
+          {canEdit && normalCards.length >= 1 && onFitCardsToContent && (
+            <button
+              type="button"
+              id="btn-fit-selected-cards"
+              title={t('selectionMenu.fitToContent')}
+              aria-label={t('selectionMenu.fitToContent')}
+              onClick={onFitCardsToContent}
+              className="p-1.5 rounded-lg text-neutral-600 hover:text-neutral-900 hover:bg-neutral-100 transition-colors cursor-pointer"
+            >
+              <Minimize2 className="w-4 h-4" />
+            </button>
           )}
 
           {/* Duplicate button (cards and/or stickers) */}
@@ -685,6 +802,7 @@ export const FloatingSelectionMenu: React.FC<FloatingSelectionMenuProps> = ({
               {/* Task Status */}
               <div className="relative">
                 <button
+                  ref={statusBtnRef}
                   type="button"
                   title={t('selectionMenu.taskStatus')}
                   onClick={() => {
@@ -699,12 +817,16 @@ export const FloatingSelectionMenu: React.FC<FloatingSelectionMenuProps> = ({
                   <CheckCircle2 className="w-4 h-4 text-emerald-600" />
                 </button>
 
-                {isStatusMenuOpen && (
-                  <div
-                    className={`absolute ${
-                      placeBelow ? 'top-full mt-2' : 'bottom-full mb-2'
-                    } left-1/2 -translate-x-1/2 w-40 bg-white/95 backdrop-blur-md rounded-xl border border-neutral-200 shadow-xl p-1.5 z-50 flex flex-col gap-1 text-xs`}
-                  >
+                <CardPopover
+                  isOpen={isStatusMenuOpen}
+                  onClose={() => setIsStatusMenuOpen(false)}
+                  anchorRef={statusBtnRef}
+                  placement="auto"
+                  align="center"
+                  offset={8}
+                  closeOnPanZoom={false}
+                >
+                  <div className="w-40 bg-white/95 backdrop-blur-md rounded-xl border border-neutral-200 shadow-xl p-1.5 flex flex-col gap-1 text-xs animate-in fade-in zoom-in-95 duration-100">
                     <div className="px-2 py-1 text-[10px] font-semibold uppercase text-neutral-400">
                       {t('selectionMenu.taskStatus')}
                     </div>
@@ -742,12 +864,13 @@ export const FloatingSelectionMenu: React.FC<FloatingSelectionMenuProps> = ({
                       <span>{t('tasks.statusDone')}</span>
                     </button>
                   </div>
-                )}
+                </CardPopover>
               </div>
 
               {/* Assignee */}
               <div className="relative">
                 <button
+                  ref={assigneeBtnRef}
                   type="button"
                   title={t('selectionMenu.taskAssignee')}
                   onClick={() => {
@@ -762,12 +885,16 @@ export const FloatingSelectionMenu: React.FC<FloatingSelectionMenuProps> = ({
                   <UserCheck className="w-4 h-4 text-blue-600" />
                 </button>
 
-                {isAssigneeMenuOpen && (
-                  <div
-                    className={`absolute ${
-                      placeBelow ? 'top-full mt-2' : 'bottom-full mb-2'
-                    } left-1/2 -translate-x-1/2 w-48 bg-white/95 backdrop-blur-md rounded-xl border border-neutral-200 shadow-xl p-1.5 z-50 flex flex-col gap-1 text-xs`}
-                  >
+                <CardPopover
+                  isOpen={isAssigneeMenuOpen}
+                  onClose={() => setIsAssigneeMenuOpen(false)}
+                  anchorRef={assigneeBtnRef}
+                  placement="auto"
+                  align="center"
+                  offset={8}
+                  closeOnPanZoom={false}
+                >
+                  <div className="w-48 max-h-60 overflow-y-auto bg-white/95 backdrop-blur-md rounded-xl border border-neutral-200 shadow-xl p-1.5 flex flex-col gap-1 text-xs animate-in fade-in zoom-in-95 duration-100">
                     <div className="px-2 py-1 text-[10px] font-semibold uppercase text-neutral-400">
                       {t('selectionMenu.taskAssignee')}
                     </div>
@@ -798,7 +925,7 @@ export const FloatingSelectionMenu: React.FC<FloatingSelectionMenuProps> = ({
                       </button>
                     ))}
                   </div>
-                )}
+                </CardPopover>
               </div>
 
               {/* Due Date */}
@@ -840,7 +967,7 @@ export const FloatingSelectionMenu: React.FC<FloatingSelectionMenuProps> = ({
       {isMergeConfirmOpen && (
         <div
           data-drag-ignore="true"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-xs p-4 animate-in fade-in duration-150"
+          className="fixed inset-0 z-[80] pointer-events-auto flex items-center justify-center bg-black/40 backdrop-blur-xs p-4 animate-in fade-in duration-150"
           onPointerDown={(e) => e.stopPropagation()}
           onClick={(e) => {
             if (e.target === e.currentTarget) {

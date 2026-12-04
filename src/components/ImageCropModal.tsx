@@ -15,6 +15,12 @@ import {
 
 export type AspectRatioType = '16:9' | '1:1' | '9:16';
 
+export interface GifCropResult {
+  gifFile: File;
+  stillBlob: Blob;
+  crop: { x: number; y: number; size: number };
+}
+
 interface ImageCropModalProps {
   isOpen: boolean;
   file?: File | null;
@@ -26,9 +32,11 @@ interface ImageCropModalProps {
   outputSize?: number;
   outputFormat?: 'image/jpeg' | 'image/png';
   outputQuality?: number;
+  preserveGif?: boolean;
   titleText?: string;
   onClose: () => void;
   onApply: (croppedFile: File | Blob) => void;
+  onApplyGif?: (result: GifCropResult) => void;
 }
 
 export const ImageCropModal: React.FC<ImageCropModalProps> = ({
@@ -42,9 +50,11 @@ export const ImageCropModal: React.FC<ImageCropModalProps> = ({
   outputSize,
   outputFormat,
   outputQuality,
+  preserveGif = false,
   titleText,
   onClose,
   onApply,
+  onApplyGif,
 }) => {
   const { t } = useTranslation();
   const [aspectRatio, setAspectRatio] = useState<AspectRatioType>('16:9');
@@ -137,6 +147,7 @@ export const ImageCropModal: React.FC<ImageCropModalProps> = ({
     img.crossOrigin = 'anonymous';
     img.src = sourceUrl;
     img.onload = () => {
+      img.onload = null;
       if (!active) return;
       setImageObj(img);
       setZoom(1.0);
@@ -242,6 +253,59 @@ export const ImageCropModal: React.FC<ImageCropModalProps> = ({
       const shrink = Math.min(maxDim / targetW, maxDim / targetH);
       targetW = Math.round(targetW * shrink);
       targetH = Math.round(targetH * shrink);
+    }
+
+    const isGifSource = Boolean(
+      preserveGif &&
+        file &&
+        onApplyGif &&
+        (file.type === 'image/gif' || file.name.toLowerCase().endsWith('.gif'))
+    );
+
+    if (isGifSource && file && onApplyGif) {
+      const natW = Math.max(1, imageObj.naturalWidth);
+      const natH = Math.max(1, imageObj.naturalHeight);
+      const minNat = Math.min(natW, natH);
+      const cropSide = Math.min(cropWInImg, cropHInImg);
+      const round4 = (v: number) => Math.round(v * 10000) / 10000;
+      const crop = {
+        x: round4(Math.max(0, Math.min(1, safeCropX / natW))),
+        y: round4(Math.max(0, Math.min(1, safeCropY / natH))),
+        size: round4(Math.max(0.01, Math.min(1, cropSide / minNat))),
+      };
+
+      const stillCanvas = document.createElement('canvas');
+      stillCanvas.width = targetW;
+      stillCanvas.height = targetH;
+      const stillCtx = stillCanvas.getContext('2d');
+      if (!stillCtx) return;
+
+      stillCtx.fillStyle = '#ffffff';
+      stillCtx.fillRect(0, 0, targetW, targetH);
+      stillCtx.imageSmoothingEnabled = true;
+      stillCtx.imageSmoothingQuality = 'high';
+      stillCtx.drawImage(
+        imageObj,
+        safeCropX,
+        safeCropY,
+        cropWInImg,
+        cropHInImg,
+        0,
+        0,
+        targetW,
+        targetH
+      );
+
+      stillCanvas.toBlob(
+        (stillBlob) => {
+          if (!stillBlob) return;
+          onApplyGif({ gifFile: file, stillBlob, crop });
+          onClose();
+        },
+        'image/jpeg',
+        outputQuality ?? 0.9
+      );
+      return;
     }
 
     const canvas = document.createElement('canvas');

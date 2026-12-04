@@ -467,12 +467,35 @@ export const en: TranslationDict = {
   'comments.fetch_failed': 'Failed to load room comments.',
 
   // Profile & Avatar
-  'error.avatar_base64_required': 'Please provide a JPEG image.',
-  'error.avatar_invalid_format': 'Only JPEG images are allowed.',
-  'error.avatar_too_large_2mb': 'Avatar size cannot exceed 2 MB.',
+  'error.avatar_base64_required': 'Please provide a JPEG or GIF image.',
+  'error.avatar_invalid_format': 'Only JPEG or GIF images are allowed.',
+  'error.avatar_too_large_2mb': 'Static image size cannot exceed 2 MB.',
+  'error.avatar_gif_too_large_3mb': 'GIF avatar size cannot exceed 3 MB.',
+  'error.avatar_still_required': 'A static JPEG frame is required for a GIF avatar.',
+  'error.avatar_invalid_crop': 'Invalid avatar crop parameters.',
   'error.avatar_upload_failed': 'Failed to save avatar file.',
   'error.avatar_update_failed': 'Failed to update profile avatar.',
   'error.avatar_delete_failed': 'Failed to remove avatar.',
   'card.assignee_ambiguous': 'Multiple room members match "{{input}}" ({{list}}). Please specify their @nickname.',
+
+  // Google links (0.18.3)
+  'error.not_google_url': 'This is not a supported Google URL (Docs, Sheets, Slides, Forms, Drawings, Drive)',
+  'error.attachment_not_google_link': 'Attachment does not contain a valid Google URL',
+  'googleLink.private_desc': '{{kind}} · private — open link access so AI can describe it',
+  'googleLink.folder_desc': 'Google Drive folder',
+  'googleLink.drive_file_desc': 'Google Drive file "{{title}}" ({{type}})',
+  'googleLink.doc_title_desc': '{{kind}} "{{title}}".',
+  'googleLink.attached_to_card': 'Attached {{kind}} "{{title}}" to card.',
+  'googleLink.created_card': 'Created new card with {{kind}} "{{title}}".',
+
+  // Meta tags (0.18.5)
+  'meta.default_title': 'SimpleTeam — Infinite canvas for teams with an AI agent',
+  'meta.default_description': 'Infinite canvas for teams to organize notes, tasks, files, and nested rooms with a built-in AI agent.',
+  'meta.private_room_title': 'Room in SimpleTeam',
+  'meta.private_room_description': 'Open this link in SimpleTeam to view the room.',
+  'meta.private_card_title': 'Card in SimpleTeam',
+  'meta.private_card_description': 'Open this link in SimpleTeam to view the card.',
+  'meta.room_description_fallback': 'Room in SimpleTeam',
+  'meta.card_description_fallback': 'Card in SimpleTeam',
 };
 

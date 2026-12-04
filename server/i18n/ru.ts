@@ -467,12 +467,35 @@ export const ru: TranslationDict = {
   'comments.fetch_failed': 'Не удалось загрузить комментарии комнаты.',
 
   // Profile & Avatar
-  'error.avatar_base64_required': 'Передайте изображение в формате JPEG.',
-  'error.avatar_invalid_format': 'Допускается только изображение в формате JPEG.',
-  'error.avatar_too_large_2mb': 'Размер аватара не должен превышать 2 МБ.',
+  'error.avatar_base64_required': 'Передайте изображение в формате JPEG или GIF.',
+  'error.avatar_invalid_format': 'Допускается только изображение в формате JPEG или GIF.',
+  'error.avatar_too_large_2mb': 'Размер статичного изображения не должен превышать 2 МБ.',
+  'error.avatar_gif_too_large_3mb': 'Размер GIF-аватара не должен превышать 3 МБ.',
+  'error.avatar_still_required': 'Для GIF-аватара требуется статичный кадр в формате JPEG.',
+  'error.avatar_invalid_crop': 'Некорректные параметры области обрезки аватара.',
   'error.avatar_upload_failed': 'Не удалось сохранить файл аватара.',
   'error.avatar_update_failed': 'Не удалось обновить аватар в профиле.',
   'error.avatar_delete_failed': 'Не удалось удалить аватар.',
   'card.assignee_ambiguous': 'В комнате несколько участников с именем «{{input}}» ({{list}}). Уточните, указав @ник.',
+
+  // Google links (0.18.3)
+  'error.not_google_url': 'Это не поддерживаемая ссылка Google (Docs, Sheets, Slides, Forms, Drawings, Drive)',
+  'error.attachment_not_google_link': 'Вложение не содержит действительную ссылку Google',
+  'googleLink.private_desc': '{{kind}} · закрыт — откройте доступ по ссылке, чтобы ИИ описал',
+  'googleLink.folder_desc': 'Папка Google Диска',
+  'googleLink.drive_file_desc': 'Файл Google Диска «{{title}}» ({{type}})',
+  'googleLink.doc_title_desc': '{{kind}} «{{title}}».',
+  'googleLink.attached_to_card': 'Прикрепил {{kind}} «{{title}}» к карточке.',
+  'googleLink.created_card': 'Создал новую карточку с {{kind}} «{{title}}».',
+
+  // Meta tags (0.18.5)
+  'meta.default_title': 'SimpleTeam — бесконечный холст для команды с ИИ-агентом',
+  'meta.default_description': 'Бесконечный холст для команды: заметки, задачи, файлы, вложенные комнаты и встроенный ИИ-агент.',
+  'meta.private_room_title': 'Комната в SimpleTeam',
+  'meta.private_room_description': 'Откройте ссылку в SimpleTeam, чтобы посмотреть содержимое комнаты.',
+  'meta.private_card_title': 'Карточка в SimpleTeam',
+  'meta.private_card_description': 'Откройте ссылку в SimpleTeam, чтобы посмотреть содержимое карточки.',
+  'meta.room_description_fallback': 'Комната в SimpleTeam',
+  'meta.card_description_fallback': 'Карточка в SimpleTeam',
 };
 

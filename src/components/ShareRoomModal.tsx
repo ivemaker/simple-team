@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { X, UserPlus, Users, AlertCircle, Check, Loader2, Trash2, Shield, Eye, Edit3, Link as LinkIcon } from 'lucide-react';
 import { getSupabase } from '../lib/supabase';
 import { buildRoomLink, copyTextToClipboard } from '../lib/roomLinks';
+import { parseCardContent } from '../utils/cardMetadata';
 import { translateDbError } from '../i18n/dbErrors';
 import { RoomMemberInfo } from '../types';
 import { UserAvatar, getPersonLabel, getPersonTooltip } from '../utils/userColor';
@@ -24,6 +25,9 @@ interface ShareRoomModalProps {
   isOpen: boolean;
   onClose: () => void;
   currentRoomId: string | null;
+  roomTitle?: string;
+  linkPreviewPublic?: boolean;
+  onLinkPreviewChange?: (roomId: string, enabled: boolean) => void;
   userId: string | null | undefined;
   isOfflineDemo?: boolean;
   onMembersRefresh?: () => Promise<void> | void;
@@ -36,6 +40,9 @@ export const ShareRoomModal: React.FC<ShareRoomModalProps> = ({
   isOpen,
   onClose,
   currentRoomId,
+  roomTitle,
+  linkPreviewPublic = false,
+  onLinkPreviewChange,
   userId,
   isOfflineDemo = false,
   onMembersRefresh,
@@ -60,6 +67,11 @@ export const ShareRoomModal: React.FC<ShareRoomModalProps> = ({
   const [updatingAccessId, setUpdatingAccessId] = useState<string | null>(null);
   const [revokeConfirmItem, setRevokeConfirmItem] = useState<RoomAccessItem | null>(null);
   const [isRevoking, setIsRevoking] = useState(false);
+
+  // Link preview state
+  const [linkPreview, setLinkPreview] = useState<boolean>(Boolean(linkPreviewPublic));
+  const [isSavingLinkPreview, setIsSavingLinkPreview] = useState(false);
+  const [roomPreviewDesc, setRoomPreviewDesc] = useState('');
 
   // Chat history warning state when sharing
   const [showChatWarning, setShowChatWarning] = useState(false);
@@ -107,6 +119,64 @@ export const ShareRoomModal: React.FC<ShareRoomModalProps> = ({
       setLoadingAccessList(false);
     }
   }, [currentRoomId, isOfflineDemo, canShare]);
+
+  const onLinkPreviewChangeRef = useRef(onLinkPreviewChange);
+  onLinkPreviewChangeRef.current = onLinkPreviewChange;
+
+  useEffect(() => {
+    setLinkPreview(Boolean(linkPreviewPublic));
+  }, [linkPreviewPublic, currentRoomId]);
+
+  useEffect(() => {
+    if (!isOpen || !currentRoomId || isOfflineDemo) {
+      if (!isOpen) setRoomPreviewDesc('');
+      return;
+    }
+    const supabase = getSupabase();
+    if (!supabase) return;
+
+    let cancelled = false;
+    (async () => {
+      try {
+        const { data: roomData, error: roomErr } = await supabase
+          .from('rooms')
+          .select('link_preview_public, parent_card_id')
+          .eq('id', currentRoomId)
+          .maybeSingle();
+
+        if (cancelled || roomErr || !roomData) return;
+
+        const nextEnabled = Boolean(roomData.link_preview_public);
+        setLinkPreview(nextEnabled);
+        onLinkPreviewChangeRef.current?.(currentRoomId, nextEnabled);
+
+        if (roomData.parent_card_id) {
+          const { data: doorCard } = await supabase
+            .from('cards')
+            .select('body')
+            .eq('id', roomData.parent_card_id)
+            .maybeSingle();
+
+          if (!cancelled) {
+            const cleaned = parseCardContent(doorCard?.body || '')
+              .cleanBody.replace(/\s+/g, ' ')
+              .trim();
+            setRoomPreviewDesc(
+              cleaned.length > 200 ? `${cleaned.slice(0, 199).trimEnd()}…` : cleaned
+            );
+          }
+        } else if (!cancelled) {
+          setRoomPreviewDesc('');
+        }
+      } catch (err) {
+        console.warn('Failed to load room link preview settings:', err);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, currentRoomId, isOfflineDemo]);
 
   // Focus input and reset state when modal opens
   useEffect(() => {
@@ -158,6 +228,46 @@ export const ShareRoomModal: React.FC<ShareRoomModalProps> = ({
     const copied = await copyTextToClipboard(url);
     if (copied) {
       onShowToast?.(t('roomLinks.linkCopied'));
+    }
+  };
+
+  const handleToggleLinkPreview = async () => {
+    if (!isOwner || !currentRoomId || isOfflineDemo || isSavingLinkPreview) return;
+    const supabase = getSupabase();
+    if (!supabase) return;
+
+    const prevValue = linkPreview;
+    const nextValue = !prevValue;
+    setLinkPreview(nextValue);
+    onLinkPreviewChange?.(currentRoomId, nextValue);
+    setIsSavingLinkPreview(true);
+    setError(null);
+
+    try {
+      const { error: rpcErr } = await supabase.rpc('set_room_link_preview', {
+        p_room: currentRoomId,
+        p_enabled: nextValue,
+      });
+
+      if (rpcErr) {
+        setLinkPreview(prevValue);
+        onLinkPreviewChange?.(currentRoomId, prevValue);
+        const errText = translateDbError(rpcErr);
+        setError(errText);
+        onShowToast?.(errText);
+      } else {
+        onShowToast?.(
+          t(nextValue ? 'share.linkPreviewUpdatedOn' : 'share.linkPreviewUpdatedOff')
+        );
+      }
+    } catch (err: any) {
+      setLinkPreview(prevValue);
+      onLinkPreviewChange?.(currentRoomId, prevValue);
+      const errText = translateDbError(err);
+      setError(errText);
+      onShowToast?.(errText);
+    } finally {
+      setIsSavingLinkPreview(false);
     }
   };
 
@@ -505,6 +615,103 @@ export const ShareRoomModal: React.FC<ShareRoomModalProps> = ({
               <p className="text-[11px] text-neutral-400 text-center">
                 {t('roomLinks.accessHint')}
               </p>
+            </div>
+          )}
+
+          {/* Link Preview Settings & Mini Preview */}
+          {currentRoomId && (
+            <div className="flex flex-col gap-2.5 pb-4 border-b border-neutral-100">
+              <div className="flex items-center justify-between gap-2">
+                <h4 className="text-xs font-semibold text-neutral-900">
+                  {t('share.linkPreviewSection')}
+                </h4>
+                {!isOwner && (
+                  <span
+                    className={`text-[11px] font-medium px-2 py-0.5 rounded-md border ${
+                      linkPreview
+                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                        : 'bg-neutral-100 text-neutral-600 border-neutral-200'
+                    }`}
+                  >
+                    {linkPreview
+                      ? t('share.linkPreviewStatusOn')
+                      : t('share.linkPreviewStatusOff')}
+                  </span>
+                )}
+              </div>
+
+              {isOwner ? (
+                <div className="flex items-center justify-between gap-3">
+                  <span
+                    onClick={() => {
+                      if (!isOfflineDemo && !isSavingLinkPreview) {
+                        void handleToggleLinkPreview();
+                      }
+                    }}
+                    className={`text-xs text-neutral-800 leading-snug ${
+                      isOfflineDemo ? 'opacity-60' : 'cursor-pointer select-none'
+                    }`}
+                  >
+                    {t('share.linkPreviewToggleLabel')}
+                  </span>
+                  <button
+                    type="button"
+                    id="share-link-preview-switch"
+                    role="switch"
+                    aria-checked={linkPreview}
+                    aria-label={t('share.linkPreviewToggleLabel')}
+                    disabled={isOfflineDemo || isSavingLinkPreview}
+                    onClick={() => void handleToggleLinkPreview()}
+                    className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors focus:outline-none ${
+                      linkPreview ? 'bg-neutral-900' : 'bg-neutral-300'
+                    } ${
+                      isOfflineDemo || isSavingLinkPreview
+                        ? 'opacity-50 cursor-not-allowed'
+                        : 'cursor-pointer'
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-xs transition-transform ${
+                        linkPreview ? 'translate-x-4.5' : 'translate-x-1'
+                      }`}
+                    />
+                  </button>
+                </div>
+              ) : (
+                <p className="text-[11px] text-neutral-500">
+                  {t('share.linkPreviewOwnerOnlyHint')}
+                </p>
+              )}
+
+              <p className="text-[11px] text-neutral-500 leading-relaxed">
+                {isOfflineDemo
+                  ? t('share.linkPreviewDemoDisabled')
+                  : t('share.linkPreviewHint')}
+              </p>
+
+              {/* Social / Telegram Mini Preview */}
+              <div className="rounded-xl border border-neutral-200/90 bg-neutral-50/70 p-2.5 flex items-center gap-3">
+                <img
+                  src="/og-image.png"
+                  alt="SimpleTeam preview"
+                  className="w-16 h-11 rounded-lg object-cover border border-neutral-200/80 shrink-0 bg-white"
+                />
+                <div className="min-w-0 flex-1 border-l-2 border-neutral-900 pl-2.5">
+                  <div className="text-[10px] font-medium text-neutral-500 leading-tight">
+                    SimpleTeam
+                  </div>
+                  <div className="text-xs font-semibold text-neutral-900 truncate mt-0.5">
+                    {linkPreview
+                      ? roomTitle || t('common.untitled')
+                      : t('share.linkPreviewPrivateTitle')}
+                  </div>
+                  <div className="text-[11px] text-neutral-500 truncate leading-snug mt-0.5">
+                    {linkPreview
+                      ? roomPreviewDesc || t('share.linkPreviewRoomDescFallback')
+                      : t('share.linkPreviewPrivateDesc')}
+                  </div>
+                </div>
+              </div>
             </div>
           )}
 

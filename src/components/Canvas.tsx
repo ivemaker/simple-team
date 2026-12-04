@@ -2,6 +2,7 @@ import { useTranslation } from "react-i18next";
 import i18n, { translateDbError } from "../i18n";
 import { LanguageSwitch } from "./LanguageSwitch";
 import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
+import { createPortal } from 'react-dom';
 import { Card, Room, BreadcrumbItem, CanvasTransform, Profile, SharedPinCard, CardAttachment, Label, TaskStatus, RoomPreview, RoomMemberInfo, ChecklistItem, ChecklistGroup, StickerLayout, HashedTranslationsMap } from '../types';
 import { CardItem } from './CardItem';
 import { CardLite } from './CardLite';
@@ -69,6 +70,7 @@ import { cameraController } from '../utils/cameraController';
 import { publishCameraSnapshot, useCameraTransform } from '../utils/cameraStore';
 import { recordCanvasRender } from '../utils/perfMetrics';
 import { PerfOverlay } from './PerfOverlay';
+import { measureCardFitDimensions, type NeighborRect } from '../utils/fitCardToContent';
 import { computeArrangedPositions, ArrangeMode, CardPositionItem } from '../utils/arrangeCards';
 import {
   buildArrangeUnits,
@@ -135,7 +137,8 @@ import { PingDaisyMenu } from './PingDaisyMenu';
 import { ActivePingMarker, PingMarkersLayer } from './PingMarkersLayer';
 import { PingInvitePopover } from './PingInvitePopover';
 import { parsePingSignal, PingSignalType } from '../utils/pingSignals';
-import { Minus, Plus, RotateCcw, RotateCw, LogOut, CheckSquare, Bot, UserPlus, Users, BarChart3, Network, Shield, Camera, X, Loader2, ChevronDown, Layers, Upload, Check, AlertCircle, HelpCircle, Keyboard, MousePointer, Zap, MessageSquare, User, Star } from 'lucide-react';
+import { parseGoogleLink } from '../utils/googleLinks';
+import { Minus, Plus, RotateCcw, RotateCw, LogOut, CheckSquare, Bot, UserPlus, Users, BarChart3, Network, Shield, Camera, X, Loader2, ChevronDown, Layers, Upload, Check, AlertCircle, HelpCircle, Keyboard, MousePointer, Zap, MessageSquare, User, Star, Link2 } from 'lucide-react';
 import { APP_VERSION } from '../version';
 import {
   isCardTranslationRunning,
@@ -851,11 +854,12 @@ export const Canvas: React.FC<CanvasProps> = ({
     setSelectedCardId((prev) => (prev && lockedMemberIds.has(prev) ? null : prev));
   }, [cards]);
 
-  // Drag over empty canvas with files state (ghost 240x160 under cursor)
+  // Drag over empty canvas with files or Google links state (ghost 240x160 under cursor)
   const [canvasFileDragOver, setCanvasFileDragOver] = useState<{
     clientX: number;
     clientY: number;
     fileCount: number;
+    isLink?: boolean;
   } | null>(null);
 
   // Client-side placeholders with upload progress during batch file upload
@@ -1042,6 +1046,7 @@ export const Canvas: React.FC<CanvasProps> = ({
   } | null>(null);
   const [pendingCanvasUploadComment, setPendingCanvasUploadComment] = useState<{
     files: File[];
+    googleUrl?: string;
     canvasX: number;
     canvasY: number;
     stickerId: string | null;
@@ -3240,7 +3245,7 @@ export const Canvas: React.FC<CanvasProps> = ({
         // 1. Try finding room with owner_id = userId and parent_card_id is null
         const { data: directRoot, error: directErr } = await supabase
           .from('rooms')
-          .select('id, title, owner_id, parent_card_id')
+          .select('id, title, owner_id, parent_card_id, link_preview_public')
           .eq('owner_id', userId)
           .is('parent_card_id', null)
           .order('created_at', { ascending: true })
@@ -3253,7 +3258,7 @@ export const Canvas: React.FC<CanvasProps> = ({
           // 2. Fallback to any room owned by userId
           const { data: fallbackRoom } = await supabase
             .from('rooms')
-            .select('id, title, owner_id, parent_card_id')
+            .select('id, title, owner_id, parent_card_id, link_preview_public')
             .eq('owner_id', userId)
             .order('created_at', { ascending: true })
             .limit(1)
@@ -3293,7 +3298,7 @@ export const Canvas: React.FC<CanvasProps> = ({
               try {
                 const { data: targetRoom, error: targetRoomErr } = await supabase
                   .from('rooms')
-                  .select('id, title, owner_id, parent_card_id')
+                  .select('id, title, owner_id, parent_card_id, link_preview_public')
                   .eq('id', explicitLink.roomId)
                   .maybeSingle();
 
@@ -3321,7 +3326,7 @@ export const Canvas: React.FC<CanvasProps> = ({
             try {
               const { data: targetRoom, error: targetRoomErr } = await supabase
                 .from('rooms')
-                .select('id, title, owner_id, parent_card_id')
+                .select('id, title, owner_id, parent_card_id, link_preview_public')
                 .eq('id', targetRoomId)
                 .maybeSingle();
 
@@ -4754,6 +4759,7 @@ export const Canvas: React.FC<CanvasProps> = ({
             title: roomTitle,
             created_by: userId || null,
             created_at: new Date().toISOString(),
+            link_preview_public: false,
           };
           setRoomsCache((prev) => ({ ...prev, [newRoomId]: newRoom }));
           setCards((prev) =>
@@ -5245,8 +5251,16 @@ export const Canvas: React.FC<CanvasProps> = ({
   // Log user actions for Undo / Redo system
   const logCardAction = useCallback(
     async (
-      actionType: 'create' | 'move' | 'resize' | 'update' | 'delete' | 'attachment_delete' | 'cover_replace',
-      cardId: string,
+      actionType:
+        | 'create'
+        | 'move'
+        | 'resize'
+        | 'update'
+        | 'delete'
+        | 'attachment_delete'
+        | 'cover_replace'
+        | 'batch_update',
+      cardId: string | null,
       stateBefore: any,
       stateAfter: any,
       roomIdOverride?: string
@@ -9702,6 +9716,507 @@ export const Canvas: React.FC<CanvasProps> = ({
       checkActionLogState,
     ]
   );
+
+  const handleFitCardsToContent = useCallback(async () => {
+    if (!canEditRoom) return;
+
+    const effCards = effectiveCardsRef.current;
+    const selectedEffNormals = effCards.filter(
+      (c) =>
+        (selectedCardIds.has(c.id) || c.id === selectedCardId) &&
+        c.type !== 'sticker' &&
+        !c.deleted_at
+    );
+    if (selectedEffNormals.length === 0) return;
+
+    const rawById = new Map<string, Card>(cardsRef.current.map((c) => [c.id, c]));
+    const effStickerById = new Map<string, Card>();
+    effCards.forEach((c) => {
+      if (c.type === 'sticker' && !c.deleted_at) {
+        effStickerById.set(c.id, c);
+      }
+    });
+    const rawStickerById = new Map<string, Card>();
+    cardsRef.current.forEach((c) => {
+      if (c.type === 'sticker' && !c.deleted_at) {
+        rawStickerById.set(c.id, c);
+      }
+    });
+
+    interface EligibleFitCard {
+      rawCard: Card;
+      inColumn: boolean;
+      newWidth: number;
+      newHeight: number;
+      prevW: number;
+      prevH: number;
+      prevMeasuredW: number | undefined;
+      prevMeasuredH: number | undefined;
+      prevAutoH: boolean | undefined;
+      parentFreeformStickerId: string | null;
+    }
+
+    let firstClaimedId: string | null = null;
+    let firstClaimedHolder: ClaimedCardHolder | null = null;
+    let hasLockedCard = false;
+
+    const eligibleRawCards: Card[] = [];
+    for (const effCard of selectedEffNormals) {
+      const claimHolder = claimedCardsMapRef.current.get(effCard.id);
+      if (claimHolder) {
+        if (!firstClaimedId) {
+          firstClaimedId = effCard.id;
+          firstClaimedHolder = claimHolder;
+        }
+        continue;
+      }
+      const rawCard = rawById.get(effCard.id) || effCard;
+      if (isCardInLockedSticker(rawCard, cardsRef.current)) {
+        hasLockedCard = true;
+        continue;
+      }
+      eligibleRawCards.push(rawCard);
+    }
+
+    if (eligibleRawCards.length === 0) {
+      if (firstClaimedId && firstClaimedHolder) {
+        notifyCardOccupied(firstClaimedId, firstClaimedHolder);
+      } else if (hasLockedCard) {
+        showToast(t('toasts.stickerLocked'));
+      }
+      return;
+    }
+
+    const allNeighborRects: NeighborRect[] = [];
+    for (const n of effCards) {
+      if (!n || n.deleted_at) continue;
+      if (n.type !== 'sticker' && n.sticker_id) {
+        const parentStk = effStickerById.get(n.sticker_id);
+        if (parentStk?.sticker_layout === 'column') {
+          continue;
+        }
+      }
+      allNeighborRects.push({
+        id: n.id,
+        pos_x: n.pos_x,
+        pos_y: n.pos_y,
+        width: n.width && n.width > 0 ? n.width : n.type === 'sticker' ? 480 : 240,
+        height:
+          measuredHeightsRef.current.get(n.id) ??
+          (n.height && n.height > 0 ? n.height : n.type === 'sticker' ? 320 : n.type === 'task' ? 110 : 80),
+      });
+    }
+    if (isPersonalRoot) {
+      for (const pin of sharedPinsRef.current) {
+        allNeighborRects.push({
+          id: pin.id,
+          pos_x: pin.pos_x,
+          pos_y: pin.pos_y,
+          width: pin.width || 240,
+          height: measuredHeightsRef.current.get(pin.id) ?? (pin.height || 120),
+        });
+      }
+    }
+
+    const uiLang: TextLang = i18n.language === 'ru' ? 'ru' : 'en';
+    const currentRoomMembers = currentRoomId ? roomsMembers[currentRoomId] || [] : [];
+
+    const changedEntries: EligibleFitCard[] = [];
+    for (const rawCard of eligibleRawCards) {
+      const effParentSticker = rawCard.sticker_id ? effStickerById.get(rawCard.sticker_id) : undefined;
+      const rawParentSticker = rawCard.sticker_id ? rawStickerById.get(rawCard.sticker_id) : undefined;
+      const inColumn = Boolean(effParentSticker && effParentSticker.sticker_layout === 'column');
+      const fixedColumnWidth =
+        inColumn && effParentSticker
+          ? Math.max(COLUMN_MIN_WIDTH, effParentSticker.width || 480) - STICKER_PADDING * 2
+          : undefined;
+      const cardRoomMembers =
+        rawCard.checklist_parent_id && !rawCard.child_room_id
+          ? []
+          : rawCard.child_room_id
+          ? roomsMembers[rawCard.child_room_id] || []
+          : currentRoomMembers;
+      const rightNeighbors = inColumn
+        ? []
+        : allNeighborRects.filter((n) => n.id !== rawCard.id && n.id !== rawCard.sticker_id);
+
+      const measured = measureCardFitDimensions({
+        card: rawCard,
+        userId,
+        canEdit: canEditRoom,
+        uiLang,
+        t,
+        profiles: roomMembers,
+        roomMembers: cardRoomMembers,
+        labels,
+        roomPreview: rawCard.child_room_id ? roomPreviews[rawCard.child_room_id] || null : null,
+        openCommentsCount: openCommentsByCardId.get(rawCard.id) || 0,
+        measuredImageAspect: measuredImageAspectsRef.current.get(rawCard.id) ?? null,
+        inColumn,
+        fixedColumnWidth,
+        parentFreeformSticker: !inColumn ? rawParentSticker || effParentSticker || null : null,
+        rightNeighbors,
+      });
+
+      const prevW = rawCard.width && rawCard.width > 0 ? rawCard.width : 240;
+      const defaultH = rawCard.type === 'task' ? 110 : 80;
+      const prevH = rawCard.height && rawCard.height > 0 ? rawCard.height : defaultH;
+      const prevMeasuredW = measuredWidthsRef.current.get(rawCard.id);
+      const prevMeasuredH = measuredHeightsRef.current.get(rawCard.id);
+      const prevAutoH = rawCard.auto_height;
+
+      const nextW = inColumn ? prevW : Math.round(measured.width);
+      const nextH = Math.round(measured.height);
+
+      const widthChanged = !inColumn && nextW !== Math.round(prevW);
+      const heightChanged =
+        nextH !== Math.round(prevH) ||
+        (inColumn && prevMeasuredH !== undefined && nextH !== Math.round(prevMeasuredH));
+      const autoHeightChanged = prevAutoH === false;
+
+      if (widthChanged || heightChanged || autoHeightChanged) {
+        changedEntries.push({
+          rawCard,
+          inColumn,
+          newWidth: nextW,
+          newHeight: nextH,
+          prevW,
+          prevH,
+          prevMeasuredW,
+          prevMeasuredH,
+          prevAutoH,
+          parentFreeformStickerId:
+            !inColumn && rawParentSticker && rawParentSticker.sticker_layout !== 'column'
+              ? rawParentSticker.id
+              : null,
+        });
+      }
+    }
+
+    if (changedEntries.length === 0) return;
+
+    // 0.13.0 Freeform sticker growth calculation across affected freeform parent stickers
+    const entriesByFreeformSticker = new Map<string, EligibleFitCard[]>();
+    for (const entry of changedEntries) {
+      if (!entry.parentFreeformStickerId) continue;
+      if (claimedCardsMapRef.current.has(entry.parentFreeformStickerId)) continue;
+      const list = entriesByFreeformSticker.get(entry.parentFreeformStickerId) || [];
+      list.push(entry);
+      entriesByFreeformSticker.set(entry.parentFreeformStickerId, list);
+    }
+
+    const growthMoveMap = new Map<
+      string,
+      { id: string; pos_x: number; pos_y: number; width?: number; height?: number }
+    >();
+    let totalGrowthMoves = 0;
+
+    entriesByFreeformSticker.forEach((entries, stickerId) => {
+      const pending = freeformGrowthPendingRef.current.get(stickerId);
+      if (pending) {
+        window.clearTimeout(pending.timer);
+        freeformGrowthPendingRef.current.delete(stickerId);
+      }
+
+      const rawSticker = rawStickerById.get(stickerId);
+      if (!rawSticker || rawSticker.sticker_layout === 'column') return;
+      const members = cardsRef.current.filter(
+        (c) => c.sticker_id === stickerId && c.type !== 'sticker' && !c.deleted_at
+      );
+      if (members.length === 0) return;
+
+      const oldRects = new Map<string, RectBox>();
+      for (const m of members) {
+        const known = lastKnownCardSizeRef.current.get(m.id);
+        const defaultH = m.type === 'task' ? 110 : 80;
+        const baseW =
+          known?.width ??
+          measuredWidthsRef.current.get(m.id) ??
+          (m.width && m.width > 0 ? m.width : 240);
+        const baseH =
+          known?.height ??
+          measuredHeightsRef.current.get(m.id) ??
+          (m.height && m.height > 0 ? m.height : defaultH);
+        oldRects.set(m.id, {
+          pos_x: m.pos_x,
+          pos_y: m.pos_y,
+          width: baseW,
+          height: baseH,
+        });
+      }
+
+      const newSizes = new Map<string, { width: number; height: number }>();
+      const dirtyCardIds = new Set<string>();
+      for (const entry of entries) {
+        newSizes.set(entry.rawCard.id, { width: entry.newWidth, height: entry.newHeight });
+        dirtyCardIds.add(entry.rawCard.id);
+      }
+
+      const { moves: stickerMoves } = computeFreeformStickerGrowth(
+        rawSticker,
+        members,
+        oldRects,
+        newSizes,
+        dirtyCardIds
+      );
+      for (const mv of stickerMoves) {
+        growthMoveMap.set(mv.id, mv);
+        totalGrowthMoves += 1;
+      }
+    });
+
+    const combinedMoveMap = new Map<
+      string,
+      { id: string; pos_x: number; pos_y: number; width?: number; height?: number }
+    >();
+    growthMoveMap.forEach((mv, id) => {
+      combinedMoveMap.set(id, { ...mv });
+    });
+    for (const entry of changedEntries) {
+      const existingMv = combinedMoveMap.get(entry.rawCard.id);
+      const posX = existingMv ? existingMv.pos_x : Math.round(entry.rawCard.pos_x);
+      const posY = existingMv ? existingMv.pos_y : Math.round(entry.rawCard.pos_y);
+      combinedMoveMap.set(entry.rawCard.id, {
+        id: entry.rawCard.id,
+        pos_x: posX,
+        pos_y: posY,
+        ...(entry.inColumn ? {} : { width: entry.newWidth }),
+        height: entry.newHeight,
+      });
+    }
+
+    const prevCardsSnapshot = new Map<string, Card>();
+    combinedMoveMap.forEach((_mv, id) => {
+      const raw = rawById.get(id);
+      if (raw) prevCardsSnapshot.set(id, raw);
+    });
+
+    const prevBaselineSizes = new Map<string, { width: number; height: number } | undefined>();
+    let hasColumnMemberChanged = false;
+    const nowIso = new Date().toISOString();
+
+    for (const entry of changedEntries) {
+      const cid = entry.rawCard.id;
+      prevBaselineSizes.set(cid, lastKnownCardSizeRef.current.get(cid));
+      localCardEditAtRef.current.delete(cid);
+      measuredHeightsRef.current.set(cid, entry.newHeight);
+      if (!entry.inColumn) {
+        measuredWidthsRef.current.set(cid, entry.newWidth);
+      } else {
+        hasColumnMemberChanged = true;
+      }
+      lastKnownCardSizeRef.current.set(cid, {
+        width: entry.newWidth,
+        height: entry.newHeight,
+      });
+    }
+
+    const changedCardIdSet = new Set(changedEntries.map((e) => e.rawCard.id));
+    setCards((prev) =>
+      prev.map((c) => {
+        const mv = combinedMoveMap.get(c.id);
+        if (!mv) return c;
+        const isFittedCard = changedCardIdSet.has(c.id);
+        return {
+          ...c,
+          pos_x: mv.pos_x,
+          pos_y: mv.pos_y,
+          ...(mv.width !== undefined ? { width: mv.width } : {}),
+          ...(mv.height !== undefined ? { height: mv.height } : {}),
+          ...(isFittedCard ? { auto_height: true, updated_at: nowIso } : {}),
+        };
+      })
+    );
+    if (hasColumnMemberChanged) {
+      setHeightsVersion((v) => v + 1);
+    }
+    triggerCardPositionAnimation(Array.from(combinedMoveMap.keys()));
+
+    if (isOfflineDemo) {
+      offlineCardsRef.current.forEach((c) => {
+        const mv = combinedMoveMap.get(c.id);
+        if (!mv) return;
+        c.pos_x = mv.pos_x;
+        c.pos_y = mv.pos_y;
+        if (mv.width !== undefined) c.width = mv.width;
+        if (mv.height !== undefined) c.height = mv.height;
+        if (changedCardIdSet.has(c.id)) {
+          c.auto_height = true;
+          c.updated_at = nowIso;
+        }
+      });
+      showToast(t('toasts.cardsFitted'));
+      return;
+    }
+
+    const supabase = getSupabase();
+    if (!supabase) return;
+
+    const revertFitOptimistic = () => {
+      for (const entry of changedEntries) {
+        const cid = entry.rawCard.id;
+        if (entry.prevMeasuredH !== undefined) {
+          measuredHeightsRef.current.set(cid, entry.prevMeasuredH);
+        } else {
+          measuredHeightsRef.current.delete(cid);
+        }
+        if (entry.prevMeasuredW !== undefined) {
+          measuredWidthsRef.current.set(cid, entry.prevMeasuredW);
+        } else {
+          measuredWidthsRef.current.delete(cid);
+        }
+        const prevBase = prevBaselineSizes.get(cid);
+        if (prevBase) {
+          lastKnownCardSizeRef.current.set(cid, prevBase);
+        } else {
+          lastKnownCardSizeRef.current.delete(cid);
+        }
+      }
+      setCards((prev) => prev.map((c) => prevCardsSnapshot.get(c.id) || c));
+      if (hasColumnMemberChanged) {
+        setHeightsVersion((v) => v + 1);
+      }
+    };
+
+    setSyncStatus('saving');
+    try {
+      if (changedEntries.length === 1 && totalGrowthMoves === 0) {
+        const only = changedEntries[0];
+        const updatePayload: Record<string, unknown> = {
+          height: only.newHeight,
+          auto_height: true,
+          updated_at: nowIso,
+        };
+        if (!only.inColumn) {
+          updatePayload.width = only.newWidth;
+        }
+        const { error } = await supabase
+          .from('cards')
+          .update(updatePayload)
+          .eq('id', only.rawCard.id);
+        if (error) {
+          revertFitOptimistic();
+          showToast(
+            translateDbError(error.message) || t('toasts.fitError', { message: error.message })
+          );
+          return;
+        }
+        await logCardAction(
+          'resize',
+          only.rawCard.id,
+          {
+            width: only.prevW,
+            height: only.prevH,
+            auto_height: only.prevAutoH,
+          },
+          {
+            width: only.inColumn ? only.prevW : only.newWidth,
+            height: only.newHeight,
+            auto_height: true,
+          }
+        );
+      } else {
+        const movesList = Array.from(combinedMoveMap.values());
+        const updateResults = await Promise.all(
+          movesList.map((mv) => {
+            const isFittedCard = changedCardIdSet.has(mv.id);
+            const payload: Record<string, unknown> = {
+              pos_x: mv.pos_x,
+              pos_y: mv.pos_y,
+              updated_at: nowIso,
+            };
+            if (mv.width !== undefined) payload.width = mv.width;
+            if (mv.height !== undefined) payload.height = mv.height;
+            if (isFittedCard) payload.auto_height = true;
+            return supabase.from('cards').update(payload).eq('id', mv.id);
+          })
+        );
+
+        const failedUpdate = updateResults.find((r) => r.error);
+        if (failedUpdate?.error) {
+          revertFitOptimistic();
+          showToast(
+            translateDbError(failedUpdate.error.message) ||
+              t('toasts.fitError', { message: failedUpdate.error.message })
+          );
+          return;
+        }
+
+        const beforeStates = movesList
+          .map((mv) => {
+            const raw = prevCardsSnapshot.get(mv.id);
+            if (!raw) return null;
+            const defaultW = raw.type === 'sticker' ? 480 : 240;
+            const defaultH = raw.type === 'sticker' ? 320 : raw.type === 'task' ? 110 : 80;
+            return {
+              id: mv.id,
+              pos_x: raw.pos_x,
+              pos_y: raw.pos_y,
+              width: raw.width ?? defaultW,
+              height: raw.height ?? defaultH,
+              auto_height: raw.auto_height ?? true,
+            };
+          })
+          .filter(Boolean);
+
+        const afterStates = movesList
+          .map((mv) => {
+            const raw = prevCardsSnapshot.get(mv.id);
+            if (!raw) return null;
+            const isFittedCard = changedCardIdSet.has(mv.id);
+            const defaultW = raw.type === 'sticker' ? 480 : 240;
+            const defaultH = raw.type === 'sticker' ? 320 : raw.type === 'task' ? 110 : 80;
+            return {
+              id: mv.id,
+              pos_x: mv.pos_x,
+              pos_y: mv.pos_y,
+              width: mv.width ?? raw.width ?? defaultW,
+              height: mv.height ?? raw.height ?? defaultH,
+              auto_height: isFittedCard ? true : (raw.auto_height ?? true),
+            };
+          })
+          .filter(Boolean);
+
+        await logCardAction(
+          'batch_update',
+          null,
+          { cards: beforeStates, kind: 'fit' },
+          { cards: afterStates, kind: 'fit' }
+        );
+      }
+      showToast(t('toasts.cardsFitted'), handleUndo, t('toasts.undo'));
+    } catch (err: any) {
+      console.error('Failed to fit cards to content:', err);
+      revertFitOptimistic();
+      showToast(
+        translateDbError(err?.message || err) ||
+          t('toasts.fitError', { message: err?.message || err })
+      );
+    } finally {
+      setSyncStatus('synced');
+    }
+  }, [
+    canEditRoom,
+    selectedCardIds,
+    selectedCardId,
+    isCardInLockedSticker,
+    notifyCardOccupied,
+    showToast,
+    isPersonalRoot,
+    currentRoomId,
+    roomsMembers,
+    userId,
+    roomMembers,
+    labels,
+    roomPreviews,
+    openCommentsByCardId,
+    triggerCardPositionAnimation,
+    isOfflineDemo,
+    logCardAction,
+    checkActionLogState,
+    handleUndo,
+    t,
+  ]);
 
   // Delete any sticker keeping its member cards in place with visible effective geometry
   const executeDeleteStickerKeepCards = useCallback(
@@ -14389,8 +14904,67 @@ export const Canvas: React.FC<CanvasProps> = ({
     }
   };
 
+  const extractGoogleUrlFromDataTransfer = (dt: DataTransfer): string | null => {
+    const uriList = dt.getData('text/uri-list') || '';
+    for (const rawLine of uriList.split(/\r?\n/)) {
+      const candidate = rawLine.trim();
+      if (!candidate || candidate.startsWith('#')) continue;
+      if (parseGoogleLink(candidate)) return candidate;
+    }
+    const plain = (dt.getData('text/plain') || '').trim();
+    if (plain && parseGoogleLink(plain)) return plain;
+    return null;
+  };
+
+  const handleCreateGoogleLinkCard = useCallback(
+    async (
+      googleUrl: string,
+      canvasX: number,
+      canvasY: number,
+      stickerId: string | null,
+      userComment?: string | null
+    ) => {
+      try {
+        const supabase = getSupabase();
+        const session = (await supabase?.auth.getSession())?.data.session;
+        const res = await fetch('/api/links/google', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${session?.access_token || ''}`,
+          },
+          body: JSON.stringify({
+            url: googleUrl,
+            room_id: currentRoomId,
+            pos_x: Math.round(canvasX - 120),
+            pos_y: Math.round(canvasY - 80),
+            sticker_id: stickerId || undefined,
+            userComment: userComment?.trim() || undefined,
+          }),
+        });
+        if (!res.ok) {
+          const data = await res.json().catch(() => ({}));
+          showToast(data.error ? translateDbError(data.error) : t('toasts.googleLinkCreateError'));
+          return;
+        }
+        await reloadCurrentRoomCards();
+        checkActionLogState();
+        showToast(t('toasts.insertedGoogleLinkCount', { count: 1 }), handleUndo);
+      } catch (err: any) {
+        showToast(
+          err?.message
+            ? `${t('toasts.googleLinkCreateError')}: ${translateDbError(err)}`
+            : t('toasts.googleLinkCreateError')
+        );
+      }
+    },
+    [currentRoomId, reloadCurrentRoomCards, checkActionLogState, showToast, handleUndo, t]
+  );
+
   const handleCanvasDragOver = (e: React.DragEvent) => {
-    if (!e.dataTransfer.types.includes('Files')) return;
+    const hasFiles = e.dataTransfer.types.includes('Files');
+    const hasUriList = e.dataTransfer.types.includes('text/uri-list');
+    if (!hasFiles && !hasUriList) return;
 
     // If dragging directly over an existing card, hide ghost and let card handle drop
     const targetEl = e.target as HTMLElement | null;
@@ -14418,11 +14992,13 @@ export const Canvas: React.FC<CanvasProps> = ({
     const canvasY = Math.round((clientY - curTrDrag.y) / curTrDrag.scale);
 
     let count = 1;
-    if (e.dataTransfer.items && e.dataTransfer.items.length > 0) {
-      const itemsList = Array.from(e.dataTransfer.items).filter((it) => it.kind === 'file');
-      count = itemsList.length || e.dataTransfer.items.length || 1;
-    } else if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-      count = e.dataTransfer.files.length;
+    if (hasFiles) {
+      if (e.dataTransfer.items && e.dataTransfer.items.length > 0) {
+        const itemsList = Array.from(e.dataTransfer.items).filter((it) => it.kind === 'file');
+        count = itemsList.length || e.dataTransfer.items.length || 1;
+      } else if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+        count = e.dataTransfer.files.length;
+      }
     }
 
     const targetStickerId = findStickerAtCanvasCoords(canvasX, canvasY);
@@ -14444,6 +15020,7 @@ export const Canvas: React.FC<CanvasProps> = ({
       clientX,
       clientY,
       fileCount: count,
+      isLink: !hasFiles,
     });
   };
 
@@ -14461,15 +15038,14 @@ export const Canvas: React.FC<CanvasProps> = ({
     setCanvasFileDragOver(null);
     setHighlightedStickerId(null);
 
-    if (!e.dataTransfer.types.includes('Files')) return;
+    const droppedFiles = Array.from(e.dataTransfer.files || []);
+    const droppedGoogleUrl = droppedFiles.length === 0 ? extractGoogleUrlFromDataTransfer(e.dataTransfer) : null;
+    if (droppedFiles.length === 0 && !droppedGoogleUrl) return;
     e.preventDefault();
 
     if (!canEditRoom) {
       return;
     }
-
-    const droppedFiles = Array.from(e.dataTransfer.files || []);
-    if (droppedFiles.length === 0) return;
 
     const clientX = e.clientX;
     const clientY = e.clientY;
@@ -14490,6 +15066,17 @@ export const Canvas: React.FC<CanvasProps> = ({
       : null;
     if (targetStickerObj?.sticker_locked) {
       showToast(t('toasts.stickerLocked'));
+      return;
+    }
+
+    if (droppedGoogleUrl) {
+      setPendingCanvasUploadComment({
+        files: [],
+        googleUrl: droppedGoogleUrl,
+        canvasX,
+        canvasY,
+        stickerId: targetStickerId,
+      });
       return;
     }
 
@@ -14552,7 +15139,7 @@ export const Canvas: React.FC<CanvasProps> = ({
     return t('toasts.insertedFilesCount', { count });
   }, [t]);
 
-  // Global paste handler: files & Google Sheets links
+  // Global paste handler: files & Google Workspace / Drive links
   useEffect(() => {
     const handleGlobalPaste = async (e: ClipboardEvent) => {
       // 1. Viewer cannot edit room
@@ -14597,7 +15184,7 @@ export const Canvas: React.FC<CanvasProps> = ({
         }
       }
 
-      let isGoogleTable = false;
+      let isGoogleUrl = false;
       let pastedText = '';
       const hasRealClipboardFiles = files.length > 0;
 
@@ -14605,11 +15192,8 @@ export const Canvas: React.FC<CanvasProps> = ({
         pastedText = (clipboardData.getData('text/plain') || clipboardData.getData('text') || '').trim();
         if (!pastedText) return; // Nothing to paste
 
-        if (
-          /^https?:\/\/docs\.google\.com\/spreadsheets\/d\/[a-zA-Z0-9_-]+/i.test(pastedText) ||
-          /^https?:\/\/docs\.google\.com\/spreadsheets\/d\/e\/[a-zA-Z0-9_-]+/i.test(pastedText)
-        ) {
-          isGoogleTable = true;
+        if (parseGoogleLink(pastedText)) {
+          isGoogleUrl = true;
         } else {
           // Convert text into a .txt file (name: first 5 words or 'Текст', type: text/plain)
           const words = pastedText.split(/\s+/).filter(Boolean);
@@ -14661,33 +15245,72 @@ export const Canvas: React.FC<CanvasProps> = ({
           return;
         }
 
-        if (isGoogleTable) {
-          try {
-            const supabase = getSupabase();
-            const session = (await supabase?.auth.getSession())?.data.session;
-            const res = await fetch('/api/tables/google', {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                Authorization: `Bearer ${session?.access_token || ''}`,
-              },
-              body: JSON.stringify({
-                url: pastedText,
-                card_id: singleTargetCard.id,
-              }),
-            });
-            if (!res.ok) {
-              const data = await res.json().catch(() => ({}));
-              showToast(data.error ? translateDbError(data.error) : t('toasts.tableAttachError'));
-              return;
+        if (isGoogleUrl) {
+          const targetCardSnapshot = singleTargetCard;
+          const runPasteGoogleIntoCard = async (mode: 'cover' | 'inside', comment?: string | null) => {
+            try {
+              const supabase = getSupabase();
+              const session = (await supabase?.auth.getSession())?.data.session;
+              const res = await fetch('/api/links/google', {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Authorization: `Bearer ${session?.access_token || ''}`,
+                },
+                body: JSON.stringify({
+                  url: pastedText,
+                  card_id: targetCardSnapshot.id,
+                  mode,
+                  userComment: comment?.trim() || undefined,
+                }),
+              });
+              if (!res.ok) {
+                const data = await res.json().catch(() => ({}));
+                showToast(data.error ? translateDbError(data.error) : t('toasts.googleLinkAttachError'));
+                return;
+              }
+              markCardLocalEdit(targetCardSnapshot.id);
+              await reloadCurrentRoomCards();
+              checkActionLogState();
+              showToast(
+                t('toasts.insertedIntoTarget', {
+                  title: targetCardSnapshot.title || t('card.card', { defaultValue: 'card' }),
+                }),
+                handleUndo
+              );
+            } catch (err: any) {
+              showToast(
+                err?.message
+                  ? `${t('toasts.googleLinkAttachError')}: ${translateDbError(err)}`
+                  : t('toasts.googleLinkAttachError')
+              );
             }
-            markCardLocalEdit(singleTargetCard.id);
-            await reloadCurrentRoomCards();
-            checkActionLogState();
-            showToast(t('toasts.insertedIntoTarget', { title: singleTargetCard.title || t('card.card', { defaultValue: 'card' }) }), handleUndo);
-          } catch (err: any) {
-            showToast(err?.message ? `${t('toasts.tableAttachError')}: ${translateDbError(err)}` : t('toasts.tableAttachError'));
-          }
+          };
+
+          setConfirmDialog({
+            isOpen: true,
+            title: t('paste.whereToPasteTitle'),
+            message: t('paste.whereToPasteLinkMessage', {
+              title: targetCardSnapshot.title || t('common.untitled'),
+            }),
+            confirmLabel: t('paste.asCover'),
+            secondaryLabel: t('paste.insideCard'),
+            cancelLabel: t('common.cancel'),
+            isDestructive: false,
+            secondaryIsDestructive: false,
+            showCommentInput: true,
+            onConfirm: (comment) => {
+              setConfirmDialog(null);
+              void runPasteGoogleIntoCard('cover', comment);
+            },
+            onSecondary: (comment) => {
+              setConfirmDialog(null);
+              void runPasteGoogleIntoCard('inside', comment);
+            },
+            onCancel: () => {
+              setConfirmDialog(null);
+            },
+          });
           return;
         }
 
@@ -14816,35 +15439,14 @@ export const Canvas: React.FC<CanvasProps> = ({
         return;
       }
 
-      if (isGoogleTable) {
-        try {
-          const supabase = getSupabase();
-          const session = (await supabase?.auth.getSession())?.data.session;
-          const res = await fetch('/api/tables/google', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${session?.access_token || ''}`,
-            },
-            body: JSON.stringify({
-              url: pastedText,
-              room_id: currentRoomId,
-              pos_x: Math.round(canvasX - 120),
-              pos_y: Math.round(canvasY - 80),
-              sticker_id: targetStickerId || undefined,
-            }),
-          });
-          if (!res.ok) {
-            const data = await res.json().catch(() => ({}));
-            showToast(data.error ? translateDbError(data.error) : t('toasts.tableCreateError'));
-            return;
-          }
-          await reloadCurrentRoomCards();
-          checkActionLogState();
-          showToast(formatPastedFilesCount(1), handleUndo);
-        } catch (err: any) {
-          showToast(err?.message ? `${t('toasts.tableCreateError')}: ${translateDbError(err)}` : t('toasts.tableCreateError'));
-        }
+      if (isGoogleUrl) {
+        setPendingCanvasUploadComment({
+          files: [],
+          googleUrl: pastedText,
+          canvasX,
+          canvasY,
+          stickerId: targetStickerId,
+        });
         return;
       }
 
@@ -15241,6 +15843,20 @@ export const Canvas: React.FC<CanvasProps> = ({
 
   const currentRoomTitle = breadcrumbs[breadcrumbs.length - 1]?.title || t('common.canvas', { defaultValue: 'Canvas' });
 
+  useEffect(() => {
+    if (!currentRoomId) {
+      document.title = t('meta.defaultTitle');
+      return;
+    }
+    document.title = `${currentRoomTitle} · SimpleTeam`;
+  }, [currentRoomId, currentRoomTitle, t]);
+
+  useEffect(() => {
+    return () => {
+      document.title = i18n.t('meta.defaultTitle');
+    };
+  }, []);
+
   return (
     <div
       ref={containerRef}
@@ -15316,7 +15932,11 @@ export const Canvas: React.FC<CanvasProps> = ({
           }}
         >
           <div className="flex items-center gap-1.5 px-3 py-1 rounded-full bg-neutral-900/85 text-white text-xs font-semibold shadow-xs">
-            <Upload className="w-3.5 h-3.5" />
+            {canvasFileDragOver.isLink ? (
+              <Link2 className="w-3.5 h-3.5" />
+            ) : (
+              <Upload className="w-3.5 h-3.5" />
+            )}
             <span>{canvasFileDragOver.fileCount}</span>
           </div>
         </div>
@@ -15814,97 +16434,6 @@ export const Canvas: React.FC<CanvasProps> = ({
             );
           })}
 
-          {/* Floating Selection Menu: 1+ cards and/or stickers, or single shared pin on personal root */}
-          {!isSnapshotMode &&
-            (() => {
-              const selectedPins = sharedPins.filter(
-                (p) =>
-                  selectedCardIds.has(p.id) ||
-                  p.id === selectedCardId ||
-                  (p.room_access_id && selectedCardIds.has(p.room_access_id)) ||
-                  p.room_access_id === selectedCardId
-              );
-              const selectedActionCards = effectiveCards.filter(
-                (c) => selectedCardIds.has(c.id) || c.id === selectedCardId
-              );
-              const selectedNormalCards = selectedActionCards.filter((c) => c.type !== 'sticker');
-              const isStickerSelected = selectedActionCards.some((c) => c.type === 'sticker');
-
-              // Exactly one shared pin on personal root: show leave room menu (editors only)
-              if (
-                canEditRoom &&
-                isPersonalRoot &&
-                selectedPins.length === 1 &&
-                selectedActionCards.length === 0
-              ) {
-                const singlePin = selectedPins[0];
-                return (
-                  <FloatingSelectionMenu
-                    selectedCards={[singlePin]}
-                    labels={labels}
-                    profiles={roomMembers}
-                    userId={userId}
-                    isSingleSharedPin={true}
-                    onLeaveRoom={() => handleLeaveSharedRoom(singlePin)}
-                    onSelectLabel={() => {}}
-                    onGroupIntoRoom={() => {}}
-                    onAlignLeft={() => {}}
-                    onAlignTop={() => {}}
-                    onAlignToGrid={() => {}}
-                    onDuplicate={() => {}}
-                    onDeleteSelected={() => {}}
-                  />
-                );
-              }
-
-              if (selectedActionCards.length === 0) return null;
-              if (selectedPins.length > 0 && selectedNormalCards.length === 1 && !isStickerSelected) return null;
-              if (!canEditRoom && selectedActionCards.length !== 1) return null;
-
-              return (
-                <FloatingSelectionMenu
-                  selectedCards={selectedActionCards}
-                  allCards={effectiveCards}
-                  labels={labels}
-                  profiles={roomMembers}
-                  userId={userId}
-                  canEdit={canEditRoom}
-                  onCommentCard={handleOpenCardComments}
-                  isSingleFavorite={
-                    selectedActionCards.length === 1 &&
-                    favoriteCardIds.has(selectedActionCards[0].id)
-                  }
-                  onToggleFavorite={(card) => void handleToggleCardFavorite(card)}
-                  onCopyCardLink={(card) => void handleCopyCardLink(card)}
-                  onSelectLabel={handleBulkSetLabel}
-                  onCreateLabel={handleCreateLabel}
-                  onDeleteLabel={handleDeleteLabel}
-                  onGroupIntoRoom={handleBulkGroupIntoRoom}
-                  onMergeCards={handleMergeCards}
-                  onAlignLeft={handleBulkAlignLeft}
-                  onAlignTop={handleBulkAlignTop}
-                  onAlignToGrid={handleBulkAlignGrid}
-                  onDuplicate={handleBulkDuplicate}
-                  onMoveUp={handleMoveCardsUp}
-                  canMoveUp={canMoveUp}
-                  onDeleteSelected={handleBulkDelete}
-                  onUpdateStatus={handleBulkUpdateStatus}
-                  onUpdateAssignee={handleBulkUpdateAssignee}
-                  onUpdateDates={handleBulkUpdateDates}
-                  onCreateSticker={() => {
-                    const normalIds = selectedNormalCards.map((c) => c.id);
-                    if (normalIds.length > 0) {
-                      handleCreateSticker({ cardIds: normalIds });
-                    }
-                  }}
-                  onDeleteSticker={(stkId) => {
-                    handleDeleteCard(stkId);
-                    setSelectedCardIds(new Set());
-                    setSelectedCardId(null);
-                  }}
-                />
-              );
-            })()}
         </div>
       </div>
 
@@ -15922,64 +16451,170 @@ export const Canvas: React.FC<CanvasProps> = ({
         />
       )}
 
-      {/* Radial Ping Daisy Menu */}
-      {pingDaisy && (
-        <PingDaisyMenu
-          screenX={pingDaisy.screenX}
-          screenY={pingDaisy.screenY}
-          mode={pingDaisy.mode}
-          onSelect={handleSelectPingSignal}
-          onCancel={() => setPingDaisy(null)}
-        />
-      )}
+      {/* Shared Screen-Space Floating Menus & Popovers Overlay Layer (unscaled 100% UI, portal outside cardsContainerRef) */}
+      {typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            data-floating-overlay="true"
+            className="fixed inset-0 pointer-events-none"
+          >
+            {/* Floating Selection Menu: 1+ cards and/or stickers, or single shared pin on personal root */}
+            {!isSnapshotMode &&
+              draggingCardIds.size === 0 &&
+              (() => {
+                const selectedPins = sharedPins.filter(
+                  (p) =>
+                    selectedCardIds.has(p.id) ||
+                    p.id === selectedCardId ||
+                    (p.room_access_id && selectedCardIds.has(p.room_access_id)) ||
+                    p.room_access_id === selectedCardId
+                );
+                const selectedActionCards = effectiveCards.filter(
+                  (c) => selectedCardIds.has(c.id) || c.id === selectedCardId
+                );
+                const selectedNormalCards = selectedActionCards.filter((c) => c.type !== 'sticker');
+                const isStickerSelected = selectedActionCards.some((c) => c.type === 'sticker');
 
-      {/* "Invite more?" Popover after placing a ping */}
-      {pingInvitePopover && absentRoomMembers.length > 0 && !isSnapshotMode && (
-        <PingInvitePopover
-          roomId={pingInvitePopover.roomId}
-          signal={pingInvitePopover.signal}
-          worldX={pingInvitePopover.worldX}
-          worldY={pingInvitePopover.worldY}
-          absentMembers={absentRoomMembers}
-          onClose={closePingInvitePopover}
-          onSent={(count) => {
-            closePingInvitePopover();
-            showToast(t('ping.sentToast', { count }));
-          }}
-          onError={(msg) => {
-            showToast(msg);
-          }}
-        />
-      )}
+                // Exactly one shared pin on personal root: show leave room menu (editors only)
+                if (
+                  canEditRoom &&
+                  isPersonalRoot &&
+                  selectedPins.length === 1 &&
+                  selectedActionCards.length === 0
+                ) {
+                  const singlePin = selectedPins[0];
+                  return (
+                    <FloatingSelectionMenu
+                      selectedCards={[singlePin]}
+                      measuredHeights={measuredHeightsRef.current}
+                      labels={labels}
+                      profiles={roomMembers}
+                      userId={userId}
+                      isSingleSharedPin={true}
+                      onLeaveRoom={() => handleLeaveSharedRoom(singlePin)}
+                      onSelectLabel={() => {}}
+                      onGroupIntoRoom={() => {}}
+                      onAlignLeft={() => {}}
+                      onAlignTop={() => {}}
+                      onAlignToGrid={() => {}}
+                      onDuplicate={() => {}}
+                      onDeleteSelected={() => {}}
+                    />
+                  );
+                }
 
-      {/* Card Occupied Popover when attempting a blocked action on a card held by another user */}
-      {occupiedPopover && !isSnapshotMode && (() => {
-        const occupiedCard = effectiveCards.find((c) => c.id === occupiedPopover.cardId);
-        if (!occupiedCard) return null;
-        const worldRect = {
-          x: occupiedCard.pos_x,
-          y: occupiedCard.pos_y,
-          width: occupiedCard.width || (occupiedCard.type === 'sticker' ? 480 : 240),
-          height:
-            occupiedCard.type === 'sticker'
-              ? (occupiedCard.height || 320)
-              : (measuredHeightsRef.current.get(occupiedCard.id) || occupiedCard.height || 160),
-        };
-        const cooldownKey = `${occupiedPopover.cardId}:${occupiedPopover.holder.userId}`;
-        void releaseReqTick;
-        const elapsed = Date.now() - (lastReleaseReqAtRef.current.get(cooldownKey) ?? 0);
-        const cooldownSecondsLeft = elapsed < 20_000 ? Math.ceil((20_000 - elapsed) / 1000) : 0;
-        return (
-          <CardOccupiedPopover
-            cardId={occupiedPopover.cardId}
-            worldRect={worldRect}
-            holder={occupiedPopover.holder}
-            cooldownSecondsLeft={cooldownSecondsLeft}
-            onAskToRelease={handleAskToRelease}
-            onClose={() => setOccupiedPopover(null)}
-          />
-        );
-      })()}
+                if (selectedActionCards.length === 0) return null;
+                if (selectedPins.length > 0 && selectedNormalCards.length === 1 && !isStickerSelected) return null;
+                if (!canEditRoom && selectedActionCards.length !== 1) return null;
+
+                return (
+                  <FloatingSelectionMenu
+                    selectedCards={selectedActionCards}
+                    allCards={effectiveCards}
+                    measuredHeights={measuredHeightsRef.current}
+                    labels={labels}
+                    profiles={roomMembers}
+                    userId={userId}
+                    canEdit={canEditRoom}
+                    onCommentCard={handleOpenCardComments}
+                    isSingleFavorite={
+                      selectedActionCards.length === 1 &&
+                      favoriteCardIds.has(selectedActionCards[0].id)
+                    }
+                    onToggleFavorite={(card) => void handleToggleCardFavorite(card)}
+                    onCopyCardLink={(card) => void handleCopyCardLink(card)}
+                    onSelectLabel={handleBulkSetLabel}
+                    onCreateLabel={handleCreateLabel}
+                    onDeleteLabel={handleDeleteLabel}
+                    onGroupIntoRoom={handleBulkGroupIntoRoom}
+                    onMergeCards={handleMergeCards}
+                    onAlignLeft={handleBulkAlignLeft}
+                    onAlignTop={handleBulkAlignTop}
+                    onAlignToGrid={handleBulkAlignGrid}
+                    onDuplicate={handleBulkDuplicate}
+                    onFitCardsToContent={handleFitCardsToContent}
+                    onMoveUp={handleMoveCardsUp}
+                    canMoveUp={canMoveUp}
+                    onDeleteSelected={handleBulkDelete}
+                    onUpdateStatus={handleBulkUpdateStatus}
+                    onUpdateAssignee={handleBulkUpdateAssignee}
+                    onUpdateDates={handleBulkUpdateDates}
+                    onCreateSticker={() => {
+                      const normalIds = selectedNormalCards.map((c) => c.id);
+                      if (normalIds.length > 0) {
+                        handleCreateSticker({ cardIds: normalIds });
+                      }
+                    }}
+                    onDeleteSticker={(stkId) => {
+                      handleDeleteCard(stkId);
+                      setSelectedCardIds(new Set());
+                      setSelectedCardId(null);
+                    }}
+                  />
+                );
+              })()}
+
+            {/* Radial Ping Daisy Menu */}
+            {pingDaisy && (
+              <PingDaisyMenu
+                screenX={pingDaisy.screenX}
+                screenY={pingDaisy.screenY}
+                mode={pingDaisy.mode}
+                onSelect={handleSelectPingSignal}
+                onCancel={() => setPingDaisy(null)}
+              />
+            )}
+
+            {/* "Invite more?" Popover after placing a ping */}
+            {pingInvitePopover && absentRoomMembers.length > 0 && !isSnapshotMode && (
+              <PingInvitePopover
+                roomId={pingInvitePopover.roomId}
+                signal={pingInvitePopover.signal}
+                worldX={pingInvitePopover.worldX}
+                worldY={pingInvitePopover.worldY}
+                absentMembers={absentRoomMembers}
+                onClose={closePingInvitePopover}
+                onSent={(count) => {
+                  closePingInvitePopover();
+                  showToast(t('ping.sentToast', { count }));
+                }}
+                onError={(msg) => {
+                  showToast(msg);
+                }}
+              />
+            )}
+
+            {/* Card Occupied Popover when attempting a blocked action on a card held by another user */}
+            {occupiedPopover && !isSnapshotMode && (() => {
+              const occupiedCard = effectiveCards.find((c) => c.id === occupiedPopover.cardId);
+              if (!occupiedCard) return null;
+              const worldRect = {
+                x: occupiedCard.pos_x,
+                y: occupiedCard.pos_y,
+                width: occupiedCard.width || (occupiedCard.type === 'sticker' ? 480 : 240),
+                height:
+                  occupiedCard.type === 'sticker'
+                    ? (occupiedCard.height || 320)
+                    : (measuredHeightsRef.current.get(occupiedCard.id) || occupiedCard.height || 160),
+              };
+              const cooldownKey = `${occupiedPopover.cardId}:${occupiedPopover.holder.userId}`;
+              void releaseReqTick;
+              const elapsed = Date.now() - (lastReleaseReqAtRef.current.get(cooldownKey) ?? 0);
+              const cooldownSecondsLeft = elapsed < 20_000 ? Math.ceil((20_000 - elapsed) / 1000) : 0;
+              return (
+                <CardOccupiedPopover
+                  cardId={occupiedPopover.cardId}
+                  worldRect={worldRect}
+                  holder={occupiedPopover.holder}
+                  cooldownSecondsLeft={cooldownSecondsLeft}
+                  onAskToRelease={handleAskToRelease}
+                  onClose={() => setOccupiedPopover(null)}
+                />
+              );
+            })()}
+          </div>,
+          document.body
+        )}
 
       {/* Alignment Snap Guide Overlay (1px screen lines in #ff3b6b, updated via DOM refs) */}
       <div
@@ -16174,6 +16809,7 @@ export const Canvas: React.FC<CanvasProps> = ({
                           nickname={person.nickname}
                           avatarUrl={person.avatar_url}
                           size={22}
+                          animated
                           title={tooltip}
                         />
                       </button>
@@ -17104,6 +17740,15 @@ export const Canvas: React.FC<CanvasProps> = ({
         isOpen={showShareModal}
         onClose={() => setShowShareModal(false)}
         currentRoomId={currentRoomId}
+        roomTitle={currentRoomTitle}
+        linkPreviewPublic={Boolean(currentRoomId ? roomsCache[currentRoomId]?.link_preview_public : false)}
+        onLinkPreviewChange={(roomId, enabled) => {
+          setRoomsCache((prev) =>
+            prev[roomId]
+              ? { ...prev, [roomId]: { ...prev[roomId], link_preview_public: enabled } }
+              : prev
+          );
+        }}
         userId={userId}
         isOfflineDemo={isOfflineDemo}
         onMembersRefresh={refreshCurrentRoomMembers}
@@ -17116,6 +17761,10 @@ export const Canvas: React.FC<CanvasProps> = ({
         isOpen={Boolean(previewAttachment)}
         attachment={previewAttachment}
         onClose={() => setPreviewAttachment(null)}
+        onRefreshTable={(updatedAtt) => {
+          setPreviewAttachment(updatedAtt);
+          void reloadCurrentRoomCards();
+        }}
       />
 
       {/* Confirm Dialog for bulk deletes and actions */}
@@ -17142,14 +17791,23 @@ export const Canvas: React.FC<CanvasProps> = ({
         />
       )}
 
-      {/* Pre-upload Comment Dialog for canvas file drops */}
+      {/* Pre-upload Comment Dialog for canvas file drops and Google links */}
       <UploadCommentDialog
         isOpen={Boolean(pendingCanvasUploadComment)}
         fileCount={pendingCanvasUploadComment?.files.length ?? 0}
+        isLink={Boolean(pendingCanvasUploadComment?.googleUrl)}
         onApply={(comment) => {
           const pending = pendingCanvasUploadComment;
           setPendingCanvasUploadComment(null);
-          if (pending) {
+          if (pending?.googleUrl) {
+            void handleCreateGoogleLinkCard(
+              pending.googleUrl,
+              pending.canvasX,
+              pending.canvasY,
+              pending.stickerId,
+              comment
+            );
+          } else if (pending) {
             void handleBatchCreateMediaFiles(
               pending.files,
               pending.canvasX,
@@ -17163,7 +17821,15 @@ export const Canvas: React.FC<CanvasProps> = ({
         onSkip={() => {
           const pending = pendingCanvasUploadComment;
           setPendingCanvasUploadComment(null);
-          if (pending) {
+          if (pending?.googleUrl) {
+            void handleCreateGoogleLinkCard(
+              pending.googleUrl,
+              pending.canvasX,
+              pending.canvasY,
+              pending.stickerId,
+              null
+            );
+          } else if (pending) {
             void handleBatchCreateMediaFiles(
               pending.files,
               pending.canvasX,

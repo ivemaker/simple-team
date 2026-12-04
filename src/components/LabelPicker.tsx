@@ -23,8 +23,9 @@ interface LabelPickerProps {
   onDeleteLabel?: (labelId: string) => Promise<void>;
   onClose: () => void;
   align?: 'left' | 'center' | 'right';
-  side?: 'top' | 'bottom';
+  side?: 'top' | 'bottom' | 'auto';
   anchorRef?: React.RefObject<HTMLElement | null> | HTMLElement | null;
+  closeOnPanZoom?: boolean;
 }
 
 export const LabelPicker: React.FC<LabelPickerProps> = ({
@@ -38,6 +39,7 @@ export const LabelPicker: React.FC<LabelPickerProps> = ({
   align = 'left',
   side = 'top',
   anchorRef,
+  closeOnPanZoom = true,
 }) => {
   const { t } = useTranslation();
   const [isCreating, setIsCreating] = useState(false);
@@ -279,8 +281,9 @@ export const LabelPicker: React.FC<LabelPickerProps> = ({
         isOpen={true}
         onClose={onClose}
         anchorRef={anchorRef}
-        placement={side === 'top' ? 'top' : 'bottom'}
+        placement={side === 'auto' ? 'auto' : side === 'top' ? 'top' : 'bottom'}
         align={align === 'right' ? 'end' : align === 'center' ? 'center' : 'start'}
+        closeOnPanZoom={closeOnPanZoom}
       >
         {pickerContent}
       </CardPopover>

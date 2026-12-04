@@ -1,12 +1,24 @@
 import express from 'express';
 import { st, ServerLang } from './server/i18n';
+import fs from 'fs';
 import path from 'path';
-import { createServer as createViteServer } from 'vite';
+import { createServer as createViteServer, ViteDevServer } from 'vite';
+import {
+  resolveMetaTagsForRequest,
+  injectMetaTagsIntoHtml,
+} from './server/metaTags';
 import { createClient } from '@supabase/supabase-js';
 import 'dotenv/config';
 import * as XLSX from 'xlsx';
 import { computeArrangedPositions, ArrangeMode } from './src/utils/arrangeCards';
 import { validateAndParseGoogleSheetsUrl, fetchGoogleSheetData } from './src/utils/googleSheetsServer';
+import { parseGoogleLink, GoogleLinkKind, ParsedGoogleLink } from './src/utils/googleLinks';
+import {
+  resolveAndParseGoogleLink,
+  extractGoogleLinkContent,
+  getGoogleDefaultTitle,
+  GOOGLE_LINK_MAX_EXTRACTED_CHARS,
+} from './src/utils/googleLinksServer';
 import { TableSnapshot, parseBufferToTableSnapshot } from './src/utils/tableSnapshot';
 import { detectTextLang, hashText } from './src/utils/textLang';
 import { inspectCardTranslationState } from './src/utils/cardTranslationPieces';
@@ -5077,11 +5089,15 @@ SimpleTeam — это бесконечный интерактивный холс
           },
           {
             name: 'attach_table_link',
-            description: 'Прикрепить ссылку на Google Таблицу к существующей карточке или создать новую карточку с этой таблицей',
+            description:
+              'Прикрепить любую ссылку Google (Документы, Таблицы, Презентации, Формы, Рисунки, файлы и папки Диска) к существующей карточке или создать новую карточку с этой ссылкой',
             parameters: {
               type: 'OBJECT',
               properties: {
-                url: { type: 'STRING', description: 'Ссылка на Google Таблицу' },
+                url: {
+                  type: 'STRING',
+                  description: 'Ссылка Google (Docs, Sheets, Slides, Forms, Drawings, Drive)',
+                },
                 card_ref: { type: 'STRING', description: "Номер карточки вида 'K1', 'K2' (необязательно)" },
                 card_title: { type: 'STRING', description: 'Название карточки (необязательно)' },
               },
@@ -5244,7 +5260,7 @@ ${knowledgeBaseBlock}
 Карточки в контексте помечены номерами вида K1, K2. Эти номера постоянны в пределах комнаты — карточка, которую ты создал или упоминал в прошлых сообщениях, сохраняет свой номер. Если пользователь просит изменить/удалить/продублировать карточку, о которой шла речь недавно — передавай её номер в card_ref / card_refs, даже если её нет в текущем блоке контекста.
 Заполняй body реальным содержанием, если пользователь сказал что-то по существу задачи, кроме заголовка — не бойся использовать его формулировки. При создании карточки по голосовой команде пользователя (к сообщению прикреплена аудиозапись): если ты не формулируешь более подробное структурированное описание, в поле body карточки ОБЯЗАТЕЛЬНО передавай ПОЛНУЮ дословную расшифровку речи пользователя из аудиозаписи. Название карточки (title) формулируй кратко и ёмко по смыслу задачи. Не пиши шаблонных фраз вроде 'Связано с файлом: ...' и не выдумывай содержание, которого пользователь не называл. Оставляй body пустым только если, кроме заголовка, пользователь буквально ничего не сказал по содержанию.
 Если пользователь прислал файл и просит прикрепить его к существующей карточке — используй attach_file_to_card. Если создаёшь новую карточку в этом же сообщении — файл прикрепится автоматически.
-Если в сообщении пользователя ссылка на Google Таблицу и он просит её добавить/прикрепить — используй attach_table_link. Для вопросов по данным таблицы вызывай read_table, не придумывай значения.
+Если в сообщении пользователя есть ссылка Google (Документ, Таблица, Презентация, Форма, Рисунок, файл или папка Диска) и он просит её добавить/прикрепить — используй attach_table_link. Для вопросов по данным Google Таблицы вызывай read_table, не придумывай значения.
 Комментарии участников — это обсуждения; ты можешь пересказывать и учитывать их (для деталей используй list_comments), но сам комментарии не пишешь и их статус не меняешь.
 ${fileContextBlock}
 ${compressedMemoryBlock}
@@ -9838,27 +9854,21 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
               }
             }
 
-            // O. attach_table_link
+            // O. attach_table_link (supports all Google links + Google Sheets)
             else if (funcName === 'attach_table_link') {
-              const tableUrl = args.url ? String(args.url).trim() : '';
-              if (!tableUrl) {
+              const rawLinkUrl = args.url ? String(args.url).trim() : '';
+              if (!rawLinkUrl) {
                 actionReplies.push(st(userLang, 'table.specify_url'));
               } else {
-                const validation = validateAndParseGoogleSheetsUrl(tableUrl);
-                if (!validation.valid) {
-                  actionReplies.push(
-                    validation.errorMessage
-                      ? st(userLang, validation.errorMessage)
-                      : st(userLang, 'error.not_google_sheets_url')
-                  );
-                } else {
-                  const sheetData = await fetchGoogleSheetData(validation);
-                  const title = sheetData.title || st(userLang, 'table.default_title');
-                  const snapshot = sheetData.snapshot;
-                  const not_public = sheetData.not_public;
+                const { parsed: parsedGoogle, resolvedUrl, isPrivate: resolvePrivate } =
+                  await resolveAndParseGoogleLink(rawLinkUrl);
 
+                if (!parsedGoogle) {
+                  actionReplies.push(st(userLang, 'error.not_google_url'));
+                } else {
                   const cardRef = args.card_ref || args.card_title;
                   let targetCardId: string | null = null;
+                  let targetCardTitle: string | null = null;
 
                   if (cardRef) {
                     const resolvedRes = await resolveCardsForTool(
@@ -9877,91 +9887,192 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                         continue;
                       }
                       targetCardId = allowedTableTargets[0].id;
+                      targetCardTitle = allowedTableTargets[0].title ?? null;
                     }
                   }
 
-                  if (targetCardId) {
-                    await supabase.rpc('attach_media_to_card', {
-                      target_card_id: targetCardId,
-                      requesting_user_id: user.id,
-                      p_url: validation.normalizedUrl,
-                      p_storage_path: null,
-                      p_content_type: 'application/vnd.google-apps.spreadsheet',
-                      p_description: null,
-                    });
+                  if (parsedGoogle.kind === 'sheet') {
+                    const validation = validateAndParseGoogleSheetsUrl(resolvedUrl);
+                    const sheetData = await fetchGoogleSheetData(validation);
+                    const title = sheetData.title || st(userLang, 'table.default_title');
+                    const snapshot = sheetData.snapshot;
+                    const not_public = sheetData.not_public;
 
-                    const { data: attRow } = await supabase
-                      .from('attachments')
-                      .select('id')
-                      .eq('card_id', targetCardId)
-                      .is('deleted_at', null)
-                      .order('created_at', { ascending: false })
-                      .limit(1)
-                      .maybeSingle();
+                    if (targetCardId) {
+                      await supabase.rpc('attach_media_to_card', {
+                        target_card_id: targetCardId,
+                        requesting_user_id: user.id,
+                        p_url: validation.normalizedUrl,
+                        p_storage_path: null,
+                        p_content_type: 'application/vnd.google-apps.spreadsheet',
+                        p_description: null,
+                      });
 
-                    let desc = not_public || !snapshot
-                      ? st(userLang, 'table.not_public_desc', { title })
-                      : await generateTableSummaryWithGemini(title, snapshot, geminiPost, userLang);
-
-                    if (attRow?.id) {
-                      await supabase
+                      const { data: attRow } = await supabase
                         .from('attachments')
-                        .update({
-                          table_snapshot: snapshot,
-                          snapshot_at: snapshot ? snapshot.fetched_at : new Date().toISOString(),
-                          description: desc,
-                        })
-                        .eq('id', attRow.id);
+                        .select('id')
+                        .eq('card_id', targetCardId)
+                        .is('deleted_at', null)
+                        .order('created_at', { ascending: false })
+                        .limit(1)
+                        .maybeSingle();
+
+                      const desc = not_public || !snapshot
+                        ? st(userLang, 'table.not_public_desc', { title })
+                        : await generateTableSummaryWithGemini(title, snapshot, geminiPost, userLang);
+
+                      if (attRow?.id) {
+                        await supabase
+                          .from('attachments')
+                          .update({
+                            table_snapshot: snapshot,
+                            snapshot_at: snapshot ? snapshot.fetched_at : new Date().toISOString(),
+                            description: desc,
+                          })
+                          .eq('id', attRow.id);
+                      }
+
+                      actionReplies.push(st(userLang, 'table.attached_to_card', { title }));
+                    } else {
+                      const { data: rpcRes } = await supabase.rpc('create_media_cards', {
+                        target_room_id: roomId,
+                        requesting_user_id: user.id,
+                        files: [
+                          {
+                            url: validation.normalizedUrl,
+                            storage_path: null,
+                            content_type: 'application/vnd.google-apps.spreadsheet',
+                            name: title,
+                          },
+                        ],
+                        p_x: 0,
+                        p_y: 0,
+                        p_sticker_id: null,
+                      });
+
+                      if (Array.isArray(rpcRes) && rpcRes.length > 0) {
+                        const newCardId = rpcRes[0].card_id || rpcRes[0].id;
+                        if (newCardId) {
+                          const { data: attRow } = await supabase
+                            .from('attachments')
+                            .select('id')
+                            .eq('card_id', newCardId)
+                            .is('deleted_at', null)
+                            .order('created_at', { ascending: false })
+                            .limit(1)
+                            .maybeSingle();
+
+                          const desc = not_public || !snapshot
+                            ? st(userLang, 'table.not_public_desc', { title })
+                            : await generateTableSummaryWithGemini(title, snapshot, geminiPost, userLang);
+
+                          if (attRow?.id) {
+                            await supabase
+                              .from('attachments')
+                              .update({
+                                table_snapshot: snapshot,
+                                snapshot_at: snapshot ? snapshot.fetched_at : new Date().toISOString(),
+                                description: desc,
+                              })
+                              .eq('id', attRow.id);
+                          }
+                        }
+                      }
+
+                      actionReplies.push(st(userLang, 'table.created_card', { title }));
                     }
-
-                    actionReplies.push(st(userLang, 'table.attached_to_card', { title }));
                   } else {
-                    const { data: rpcRes } = await supabase.rpc('create_media_cards', {
-                      target_room_id: roomId,
-                      requesting_user_id: user.id,
-                      files: [
-                        {
-                          url: validation.normalizedUrl,
-                          storage_path: null,
-                          content_type: 'application/vnd.google-apps.spreadsheet',
-                          name: title,
-                        },
-                      ],
-                      p_x: 0,
-                      p_y: 0,
-                      p_sticker_id: null,
+                    const attachmentUrl = parsedGoogle.needsResolve
+                      ? resolvedUrl
+                      : (rawLinkUrl.startsWith('http://') ? `https://${rawLinkUrl.slice(7)}` : rawLinkUrl);
+                    const linkResult = await processGoogleLinkAttachment(parsedGoogle, attachmentUrl, {
+                      userId: user.id,
+                      roomId,
+                      lang: userLang,
+                      initialPrivate: resolvePrivate,
                     });
+                    const kindLabel = getGoogleDefaultTitle(parsedGoogle.kind, userLang);
+                    const finalTitle = linkResult.preferredCardTitle || kindLabel;
 
-                    if (Array.isArray(rpcRes) && rpcRes.length > 0) {
-                      const newCardId = rpcRes[0].card_id || rpcRes[0].id;
-                      if (newCardId) {
+                    if (targetCardId) {
+                      const { data: attachRes } = await supabase.rpc('attach_media_to_card', {
+                        target_card_id: targetCardId,
+                        requesting_user_id: user.id,
+                        p_url: attachmentUrl,
+                        p_storage_path: null,
+                        p_content_type: parsedGoogle.contentType,
+                        p_description: linkResult.description,
+                      });
+
+                      const resultingCardId = attachRes?.card_id || targetCardId;
+                      const createdNew = Boolean(attachRes?.created_new_card);
+                      let attId: string | null = attachRes?.attachment_id || null;
+                      if (!attId) {
                         const { data: attRow } = await supabase
                           .from('attachments')
                           .select('id')
-                          .eq('card_id', newCardId)
+                          .eq('card_id', resultingCardId)
                           .is('deleted_at', null)
                           .order('created_at', { ascending: false })
                           .limit(1)
                           .maybeSingle();
+                        attId = attRow?.id || null;
+                      }
+                      if (attId) {
+                        await supabase
+                          .from('attachments')
+                          .update({ description: linkResult.description, is_processing: false })
+                          .eq('id', attId);
+                      }
+                      await applyGoogleLinkCardTitle(
+                        supabase,
+                        resultingCardId,
+                        createdNew ? null : targetCardTitle,
+                        finalTitle,
+                        createdNew
+                      );
+                      await updateCardEmbedding(resultingCardId, { userId: user.id, roomId });
+                      actionReplies.push(st(userLang, 'googleLink.attached_to_card', { kind: kindLabel, title: finalTitle }));
+                    } else {
+                      const { data: rpcRes } = await supabase.rpc('create_media_cards', {
+                        target_room_id: roomId,
+                        requesting_user_id: user.id,
+                        files: [
+                          {
+                            url: attachmentUrl,
+                            storage_path: null,
+                            content_type: parsedGoogle.contentType,
+                            name: finalTitle,
+                          },
+                        ],
+                        p_x: 0,
+                        p_y: 0,
+                        p_sticker_id: null,
+                      });
 
-                        let desc = not_public || !snapshot
-                          ? st(userLang, 'table.not_public_desc', { title })
-                          : await generateTableSummaryWithGemini(title, snapshot, geminiPost, userLang);
-
-                        if (attRow?.id) {
-                          await supabase
+                      if (Array.isArray(rpcRes) && rpcRes.length > 0) {
+                        const newCardId = rpcRes[0].card_id || rpcRes[0].id;
+                        if (newCardId) {
+                          const { data: attRow } = await supabase
                             .from('attachments')
-                            .update({
-                              table_snapshot: snapshot,
-                              snapshot_at: snapshot ? snapshot.fetched_at : new Date().toISOString(),
-                              description: desc,
-                            })
-                            .eq('id', attRow.id);
+                            .select('id')
+                            .eq('card_id', newCardId)
+                            .is('deleted_at', null)
+                            .order('created_at', { ascending: false })
+                            .limit(1)
+                            .maybeSingle();
+                          if (attRow?.id) {
+                            await supabase
+                              .from('attachments')
+                              .update({ description: linkResult.description, is_processing: false })
+                              .eq('id', attRow.id);
+                          }
+                          await applyGoogleLinkCardTitle(supabase, newCardId, null, finalTitle, true);
+                          await updateCardEmbedding(newCardId, { userId: user.id, roomId });
                         }
                       }
+                      actionReplies.push(st(userLang, 'googleLink.created_card', { kind: kindLabel, title: finalTitle }));
                     }
-
-                    actionReplies.push(st(userLang, 'table.created_card', { title }));
                   }
                 }
               }
@@ -11981,6 +12092,740 @@ ${bodyFormatted}
     const fallback = st(lang, 'table.summary_fallback', { title, dims });
     return withTitle ? fallback : (truncateDescriptionAt300(fallback) || fallback);
   };
+
+  const GENERIC_GOOGLE_CARD_TITLE_RE =
+    /^(?:новая карточка|new card|без названия|untitled|карточка(?:\s+\d+)?|card(?:\s+\d+)?|google\s*(?:таблица|документ|презентация|форма|рисунок|sheet|doc|slides|form|drawing|drive\s*(?:file|folder)))$/iu;
+
+  const shouldRenameCardForGoogleLink = (rawTitle: string | null | undefined, force = false): boolean => {
+    if (force) return true;
+    const trimmed = (rawTitle || '').trim();
+    if (!trimmed) return true;
+    if (GENERIC_GOOGLE_CARD_TITLE_RE.test(trimmed)) return true;
+    return isAutoOrTechnicalCardTitle(trimmed);
+  };
+
+  const applyGoogleLinkCardTitle = async (
+    adminSb: ReturnType<typeof getSupabaseAdmin>,
+    cardId: string,
+    currentCardTitle: string | null | undefined,
+    desiredRawTitle: string | null | undefined,
+    forceRename = false
+  ): Promise<string | null> => {
+    const cleaned = cleanSmartCardTitle(desiredRawTitle);
+    if (!cleaned || !cardId) return null;
+    if (!shouldRenameCardForGoogleLink(currentCardTitle, forceRename)) {
+      return null;
+    }
+
+    try {
+      const { data: cardRow } = await adminSb
+        .from('cards')
+        .select('id, room_id, title, sticker_id, deleted_at')
+        .eq('id', cardId)
+        .maybeSingle();
+
+      if (!cardRow || cardRow.deleted_at) return null;
+      if (!forceRename && !shouldRenameCardForGoogleLink(cardRow.title, false)) {
+        return null;
+      }
+
+      if (cardRow.sticker_id) {
+        const { data: stk } = await adminSb
+          .from('cards')
+          .select('sticker_locked')
+          .eq('id', cardRow.sticker_id)
+          .maybeSingle();
+        if (stk?.sticker_locked) return null;
+      }
+
+      for (let attempt = 0; attempt < 2; attempt++) {
+        let finalTitle = cleaned;
+        try {
+          const { data: uniqueTitle, error: rpcErr } = await adminSb.rpc('next_available_card_title', {
+            target_room_id: cardRow.room_id,
+            desired_title: cleaned,
+            exclude_card_id: cardId,
+          });
+          if (!rpcErr && typeof uniqueTitle === 'string' && uniqueTitle.trim()) {
+            finalTitle = uniqueTitle.trim();
+          }
+        } catch {}
+
+        const { error: upErr } = await adminSb
+          .from('cards')
+          .update({ title: finalTitle, updated_at: new Date().toISOString() })
+          .eq('id', cardId)
+          .is('deleted_at', null);
+
+        if (!upErr) return finalTitle;
+        if (upErr.code === '23505') continue;
+        console.warn('applyGoogleLinkCardTitle update failed:', upErr.message);
+        return null;
+      }
+      return null;
+    } catch (err) {
+      console.warn('applyGoogleLinkCardTitle error:', err);
+      return null;
+    }
+  };
+
+  const processGoogleLinkAttachment = async (
+    parsed: ParsedGoogleLink,
+    resolvedUrl: string,
+    options: {
+      userId: string;
+      roomId?: string | null;
+      attachmentId?: string | null;
+      userComment?: string | null;
+      lang: ServerLang;
+      initialPrivate?: boolean;
+    }
+  ): Promise<{
+    extractedTitle: string | null;
+    preferredCardTitle: string;
+    description: string;
+    isPrivate: boolean;
+  }> => {
+    const kindLabel = getGoogleDefaultTitle(parsed.kind, options.lang);
+    const cleanComment = sanitizeUserComment(options.userComment);
+
+    if (options.initialPrivate) {
+      const basePrivate = st(options.lang, 'googleLink.private_desc', { kind: kindLabel });
+      const desc = cleanComment
+        ? truncateDescriptionAt300(`${basePrivate}. ${cleanComment}`) || basePrivate
+        : basePrivate;
+      return {
+        extractedTitle: null,
+        preferredCardTitle: kindLabel,
+        description: desc,
+        isPrivate: true,
+      };
+    }
+
+    const extraction = await extractGoogleLinkContent(parsed, resolvedUrl);
+    const cleanedExtracted = cleanSmartCardTitle(extraction.title);
+    const docDisplayTitle = cleanedExtracted || extraction.title || kindLabel;
+
+    if (extraction.isPrivate) {
+      const basePrivate = st(options.lang, 'googleLink.private_desc', { kind: kindLabel });
+      const desc = cleanComment
+        ? truncateDescriptionAt300(`${basePrivate}. ${cleanComment}`) || basePrivate
+        : basePrivate;
+      return {
+        extractedTitle: cleanedExtracted,
+        preferredCardTitle: cleanedExtracted || kindLabel,
+        description: desc,
+        isPrivate: true,
+      };
+    }
+
+    if (parsed.kind === 'drive_folder') {
+      const baseFolder = st(options.lang, 'googleLink.folder_desc');
+      const desc = cleanComment
+        ? truncateDescriptionAt300(`${baseFolder}. ${cleanComment}`) || baseFolder
+        : baseFolder;
+      return {
+        extractedTitle: cleanedExtracted,
+        preferredCardTitle: cleanedExtracted || kindLabel,
+        description: desc,
+        isPrivate: false,
+      };
+    }
+
+    let aiTitle: string | null = null;
+    let aiDescription: string | null = null;
+
+    if (parsed.kind === 'drive_file') {
+      if (extraction.binaryBuffer && extraction.binaryMimeType && !extraction.driveTooLargeOrUnsupported) {
+        const aiRes = await describeAttachmentWithTitle(
+          extraction.binaryBuffer.toString('base64'),
+          extraction.binaryMimeType,
+          {
+            userId: options.userId,
+            roomId: options.roomId,
+            attachmentId: options.attachmentId,
+            fileName: extraction.binaryFileName || docDisplayTitle,
+            fileSize: extraction.fileSizeBytes ?? extraction.binaryBuffer.length,
+            includeTitle: true,
+            userComment: cleanComment,
+          }
+        );
+        aiTitle = aiRes?.title || null;
+        aiDescription = aiRes?.description || null;
+      }
+
+      if (!aiDescription) {
+        const baseDrive = st(options.lang, 'googleLink.drive_file_desc', {
+          title: docDisplayTitle,
+          type: extraction.binaryMimeType || 'file',
+        });
+        aiDescription = cleanComment
+          ? truncateDescriptionAt300(`${baseDrive}. ${cleanComment}`) || baseDrive
+          : truncateDescriptionAt300(baseDrive) || baseDrive;
+      }
+    } else if (parsed.kind === 'drawing' && extraction.binaryBuffer) {
+      const aiRes = await describeAttachmentWithTitle(
+        extraction.binaryBuffer.toString('base64'),
+        extraction.binaryMimeType || 'image/png',
+        {
+          userId: options.userId,
+          roomId: options.roomId,
+          attachmentId: options.attachmentId,
+          fileName: extraction.binaryFileName || `${docDisplayTitle}.png`,
+          fileSize: extraction.fileSizeBytes ?? extraction.binaryBuffer.length,
+          includeTitle: true,
+          userComment: cleanComment,
+        }
+      );
+      aiTitle = aiRes?.title || null;
+      aiDescription = aiRes?.description || null;
+    } else if (extraction.textContent && extraction.textContent.trim().length > 0) {
+      const textSample = (
+        cleanedExtracted
+          ? `${cleanedExtracted}\n\n${extraction.textContent}`
+          : extraction.textContent
+      ).slice(0, GOOGLE_LINK_MAX_EXTRACTED_CHARS);
+
+      const aiRes = await describeAttachmentWithTitle(
+        Buffer.from(textSample, 'utf-8').toString('base64'),
+        'text/plain',
+        {
+          userId: options.userId,
+          roomId: options.roomId,
+          attachmentId: options.attachmentId,
+          fileName: `${docDisplayTitle}.txt`,
+          fileSize: Buffer.byteLength(textSample, 'utf-8'),
+          includeTitle: true,
+          userComment: cleanComment,
+        }
+      );
+      aiTitle = aiRes?.title || null;
+      aiDescription = aiRes?.description || null;
+    }
+
+    if (!aiDescription) {
+      const baseFallback = st(options.lang, 'googleLink.doc_title_desc', {
+        kind: kindLabel,
+        title: docDisplayTitle,
+      });
+      aiDescription = cleanComment
+        ? truncateDescriptionAt300(`${baseFallback} ${cleanComment}`) || baseFallback
+        : truncateDescriptionAt300(baseFallback) || baseFallback;
+    }
+
+    const useSmartOverExtracted =
+      !cleanedExtracted || isAutoOrTechnicalCardTitle(cleanedExtracted);
+    const preferredCardTitle =
+      (useSmartOverExtracted ? aiTitle || cleanedExtracted : cleanedExtracted || aiTitle) ||
+      kindLabel;
+
+    return {
+      extractedTitle: cleanedExtracted,
+      preferredCardTitle,
+      description: truncateDescriptionAt300(aiDescription) || aiDescription,
+      isPrivate: false,
+    };
+  };
+
+  // API Endpoint: POST /api/links/google (unified endpoint for all Google Workspace & Drive links)
+  app.post('/api/links/google', async (req, res) => {
+    try {
+      const auth = await requireUser(req, res);
+      if (!auth) return;
+
+      const { user, supabase } = auth;
+      const reqLang = await getUserLang(user.id);
+      const { url, card_id, room_id, pos_x, pos_y, sticker_id, mode, userComment } = req.body || {};
+      const cleanComment = sanitizeUserComment(userComment);
+
+      if (!url || typeof url !== 'string' || !url.trim()) {
+        return res.status(400).json({ error: st(reqLang, 'error.not_google_url') });
+      }
+
+      const { parsed, resolvedUrl, isPrivate: resolvePrivate } = await resolveAndParseGoogleLink(url);
+      if (!parsed) {
+        return res.status(400).json({ error: st(reqLang, 'error.not_google_url') });
+      }
+
+      let targetRoomId: string | null = null;
+      let existingCardTitle: string | null = null;
+
+      if (card_id) {
+        const { data: targetCard, error: cardErr } = await supabase
+          .from('cards')
+          .select('id, room_id, title, deleted_at')
+          .eq('id', card_id)
+          .maybeSingle();
+
+        if (cardErr || !targetCard || targetCard.deleted_at) {
+          return res.status(404).json({ error: st(reqLang, 'error.card_not_found') });
+        }
+
+        const allowed = await canEditCard(card_id, user.id, supabase);
+        if (!allowed) {
+          return res.status(403).json({ error: st(reqLang, 'error.forbidden_room_edit') });
+        }
+
+        targetRoomId = targetCard.room_id;
+        existingCardTitle = targetCard.title ?? null;
+      } else if (room_id) {
+        targetRoomId = room_id;
+        const { data: canEdit, error: permErr } = await supabase.rpc('user_can_edit_room', {
+          target_room_id: room_id,
+          uid: user.id,
+        });
+        if (permErr || canEdit === false) {
+          return res.status(403).json({ error: st(reqLang, 'error.forbidden_room_edit') });
+        }
+      } else {
+        return res.status(400).json({ error: st(reqLang, 'error.card_or_room_required') });
+      }
+
+      // Sheet keeps 0.12.x snapshot logic intact
+      if (parsed.kind === 'sheet') {
+        const validation = validateAndParseGoogleSheetsUrl(resolvedUrl);
+        if (!validation.valid) {
+          return res.status(400).json({
+            error: validation.errorMessage ? st(reqLang, validation.errorMessage) : st(reqLang, 'error.not_google_sheets_url'),
+          });
+        }
+
+        const sheetData = await fetchGoogleSheetData(validation);
+        const title = sheetData.title || st(reqLang, 'table.default_title');
+        const snapshot = sheetData.snapshot;
+        const not_public = sheetData.not_public;
+
+        let attachment_id: string | null = null;
+        let card_ids: string[] = [];
+        let resultingCardId: string | null = card_id || null;
+        let createdNewCard = false;
+
+        if (card_id) {
+          card_ids = [card_id];
+          if (mode === 'cover') {
+            const { data: replaceRes, error: rpcErr } = await supabase.rpc('replace_card_cover', {
+              target_card_id: card_id,
+              requesting_user_id: user.id,
+              p_url: validation.normalizedUrl,
+              p_storage_path: null,
+              p_content_type: 'application/vnd.google-apps.spreadsheet',
+              p_description: null,
+            });
+            if (rpcErr) {
+              return res.status(500).json({ error: rpcErr.message });
+            }
+            attachment_id = replaceRes?.new_attachment_id || null;
+          } else {
+            const { data: attachRes, error: rpcErr } = await supabase.rpc('attach_media_to_card', {
+              target_card_id: card_id,
+              requesting_user_id: user.id,
+              p_url: validation.normalizedUrl,
+              p_storage_path: null,
+              p_content_type: 'application/vnd.google-apps.spreadsheet',
+              p_description: null,
+              p_force_inside: mode === 'inside',
+            });
+            if (rpcErr) {
+              return res.status(500).json({ error: rpcErr.message });
+            }
+            resultingCardId = attachRes?.card_id || card_id;
+            createdNewCard = Boolean(attachRes?.created_new_card);
+            attachment_id = attachRes?.attachment_id || null;
+          }
+
+          if (!attachment_id && resultingCardId) {
+            const { data: attRow } = await supabase
+              .from('attachments')
+              .select('id')
+              .eq('card_id', resultingCardId)
+              .is('deleted_at', null)
+              .order('created_at', { ascending: false })
+              .limit(1)
+              .maybeSingle();
+            attachment_id = attRow?.id || null;
+          }
+        } else if (room_id) {
+          if (sticker_id) {
+            const { data: targetStk } = await supabase
+              .from('cards')
+              .select('id, title, sticker_locked')
+              .eq('id', sticker_id)
+              .eq('room_id', room_id)
+              .eq('type', 'sticker')
+              .is('deleted_at', null)
+              .maybeSingle();
+            if (targetStk?.sticker_locked) {
+              const stTitle = (targetStk.title || st(reqLang, 'format.sticker')).trim();
+              return res.status(400).json({ error: st(reqLang, 'sticker.locked_target', { title: stTitle }) });
+            }
+          }
+          const { data: rpcRes, error: rpcErr } = await supabase.rpc('create_media_cards', {
+            target_room_id: room_id,
+            requesting_user_id: user.id,
+            files: [
+              {
+                url: validation.normalizedUrl,
+                storage_path: null,
+                content_type: 'application/vnd.google-apps.spreadsheet',
+                name: title,
+              },
+            ],
+            p_x: typeof pos_x === 'number' ? pos_x : 0,
+            p_y: typeof pos_y === 'number' ? pos_y : 0,
+            p_sticker_id: sticker_id || null,
+          });
+          if (rpcErr) {
+            return res.status(500).json({ error: rpcErr.message });
+          }
+          if (Array.isArray(rpcRes) && rpcRes.length > 0) {
+            const newCardId = rpcRes[0].card_id || rpcRes[0].id;
+            if (newCardId) {
+              card_ids = [newCardId];
+              resultingCardId = newCardId;
+              createdNewCard = true;
+              const { data: attRow } = await supabase
+                .from('attachments')
+                .select('id')
+                .eq('card_id', newCardId)
+                .is('deleted_at', null)
+                .order('created_at', { ascending: false })
+                .limit(1)
+                .maybeSingle();
+              attachment_id = attRow?.id || null;
+            }
+          }
+        }
+
+        let description = '';
+        if (not_public || !snapshot) {
+          const basePrivate = st(reqLang, 'table.not_public_desc', { title });
+          description = cleanComment
+            ? truncateDescriptionAt300(`${basePrivate}. ${cleanComment}`) || basePrivate
+            : basePrivate;
+        } else {
+          description = await generateTableSummaryWithGemini(title, snapshot, geminiPost, reqLang, {
+            userComment: cleanComment,
+          });
+        }
+
+        if (attachment_id) {
+          await supabase
+            .from('attachments')
+            .update({
+              table_snapshot: snapshot,
+              snapshot_at: snapshot ? snapshot.fetched_at : new Date().toISOString(),
+              description,
+            })
+            .eq('id', attachment_id);
+        }
+
+        if (resultingCardId) {
+          await applyGoogleLinkCardTitle(
+            supabase,
+            resultingCardId,
+            createdNewCard ? null : existingCardTitle,
+            title,
+            createdNewCard
+          );
+        }
+
+        return res.json({
+          attachment_id,
+          card_ids,
+          title,
+          kind: 'sheet',
+          content_type: 'application/vnd.google-apps.spreadsheet',
+          description,
+          not_public,
+          is_private: not_public,
+        });
+      }
+
+      // All other Google link kinds: doc, slides, form, drawing, drive_file, drive_folder
+      const trimmedUrl = url.trim();
+      const attachmentUrl = parsed.needsResolve
+        ? resolvedUrl
+        : (trimmedUrl.startsWith('http://') ? `https://${trimmedUrl.slice(7)}` : trimmedUrl);
+
+      const processed = await processGoogleLinkAttachment(parsed, attachmentUrl, {
+        userId: user.id,
+        roomId: targetRoomId,
+        userComment: cleanComment,
+        lang: reqLang,
+        initialPrivate: resolvePrivate,
+      });
+
+      const finalTitle = processed.preferredCardTitle || getGoogleDefaultTitle(parsed.kind, reqLang);
+      let attachment_id: string | null = null;
+      let card_ids: string[] = [];
+      let resultingCardId: string | null = card_id || null;
+      let createdNewCard = false;
+
+      if (card_id) {
+        card_ids = [card_id];
+        if (mode === 'cover') {
+          const { data: replaceRes, error: rpcErr } = await supabase.rpc('replace_card_cover', {
+            target_card_id: card_id,
+            requesting_user_id: user.id,
+            p_url: attachmentUrl,
+            p_storage_path: null,
+            p_content_type: parsed.contentType,
+            p_description: processed.description,
+          });
+          if (rpcErr) {
+            console.error('replace_card_cover RPC error in /api/links/google:', rpcErr);
+            return res.status(500).json({ error: rpcErr.message });
+          }
+          attachment_id = replaceRes?.new_attachment_id || null;
+        } else {
+          const { data: attachRes, error: rpcErr } = await supabase.rpc('attach_media_to_card', {
+            target_card_id: card_id,
+            requesting_user_id: user.id,
+            p_url: attachmentUrl,
+            p_storage_path: null,
+            p_content_type: parsed.contentType,
+            p_description: processed.description,
+            p_force_inside: mode === 'inside',
+          });
+          if (rpcErr) {
+            console.error('attach_media_to_card RPC error in /api/links/google:', rpcErr);
+            return res.status(500).json({ error: rpcErr.message });
+          }
+          resultingCardId = attachRes?.card_id || card_id;
+          createdNewCard = Boolean(attachRes?.created_new_card);
+          attachment_id = attachRes?.attachment_id || null;
+        }
+
+        if (!attachment_id && resultingCardId) {
+          const { data: attRow } = await supabase
+            .from('attachments')
+            .select('id')
+            .eq('card_id', resultingCardId)
+            .is('deleted_at', null)
+            .order('created_at', { ascending: false })
+            .limit(1)
+            .maybeSingle();
+          attachment_id = attRow?.id || null;
+        }
+      } else if (room_id) {
+        if (sticker_id) {
+          const { data: targetStk } = await supabase
+            .from('cards')
+            .select('id, title, sticker_locked')
+            .eq('id', sticker_id)
+            .eq('room_id', room_id)
+            .eq('type', 'sticker')
+            .is('deleted_at', null)
+            .maybeSingle();
+          if (targetStk?.sticker_locked) {
+            const stTitle = (targetStk.title || st(reqLang, 'format.sticker')).trim();
+            return res.status(400).json({ error: st(reqLang, 'sticker.locked_target', { title: stTitle }) });
+          }
+        }
+        const { data: rpcRes, error: rpcErr } = await supabase.rpc('create_media_cards', {
+          target_room_id: room_id,
+          requesting_user_id: user.id,
+          files: [
+            {
+              url: attachmentUrl,
+              storage_path: null,
+              content_type: parsed.contentType,
+              name: finalTitle,
+            },
+          ],
+          p_x: typeof pos_x === 'number' ? pos_x : 0,
+          p_y: typeof pos_y === 'number' ? pos_y : 0,
+          p_sticker_id: sticker_id || null,
+        });
+        if (rpcErr) {
+          console.error('create_media_cards RPC error in /api/links/google:', rpcErr);
+          return res.status(500).json({ error: rpcErr.message });
+        }
+        if (Array.isArray(rpcRes) && rpcRes.length > 0) {
+          const newCardId = rpcRes[0].card_id || rpcRes[0].id;
+          if (newCardId) {
+            card_ids = [newCardId];
+            resultingCardId = newCardId;
+            createdNewCard = true;
+            const { data: attRow } = await supabase
+              .from('attachments')
+              .select('id')
+              .eq('card_id', newCardId)
+              .is('deleted_at', null)
+              .order('created_at', { ascending: false })
+              .limit(1)
+              .maybeSingle();
+            attachment_id = attRow?.id || null;
+          }
+        }
+      }
+
+      if (attachment_id) {
+        await supabase
+          .from('attachments')
+          .update({
+            description: processed.description,
+            is_processing: false,
+          })
+          .eq('id', attachment_id);
+      }
+
+      if (resultingCardId) {
+        await applyGoogleLinkCardTitle(
+          supabase,
+          resultingCardId,
+          createdNewCard ? null : existingCardTitle,
+          finalTitle,
+          createdNewCard
+        );
+        await updateCardEmbedding(resultingCardId, {
+          userId: user.id,
+          roomId: targetRoomId,
+        });
+      }
+
+      return res.json({
+        attachment_id,
+        card_ids,
+        title: finalTitle,
+        kind: parsed.kind,
+        content_type: parsed.contentType,
+        description: processed.description,
+        is_private: processed.isPrivate,
+        not_public: processed.isPrivate,
+      });
+    } catch (err: any) {
+      console.error('/api/links/google error:', err);
+      return res.status(500).json({ error: err.message || 'Internal server error' });
+    }
+  });
+
+  // API Endpoint: POST /api/links/google/refresh
+  app.post('/api/links/google/refresh', async (req, res) => {
+    try {
+      const auth = await requireUser(req, res);
+      if (!auth) return;
+
+      const { user, supabase } = auth;
+      const reqLang = await getUserLang(user.id);
+      const { attachment_id } = req.body || {};
+
+      if (!attachment_id || typeof attachment_id !== 'string') {
+        return res.status(400).json({ error: st(reqLang, 'error.attachment_id_required') });
+      }
+
+      const { data: att, error: attErr } = await supabase
+        .from('attachments')
+        .select('id, card_id, url, content_type, table_snapshot, description')
+        .eq('id', attachment_id)
+        .is('deleted_at', null)
+        .maybeSingle();
+
+      if (attErr || !att) {
+        return res.status(404).json({ error: st(reqLang, 'error.attachment_not_found') });
+      }
+
+      if (!att.card_id || !(await canEditCard(att.card_id, user.id, supabase))) {
+        return res.status(403).json({ error: st(reqLang, 'error.forbidden_room_edit') });
+      }
+
+      const { data: cardRow } = await supabase
+        .from('cards')
+        .select('room_id, title')
+        .eq('id', att.card_id)
+        .maybeSingle();
+
+      const { parsed, resolvedUrl, isPrivate: resolvePrivate } = await resolveAndParseGoogleLink(att.url || '');
+      if (!parsed) {
+        return res.status(400).json({ error: st(reqLang, 'error.attachment_not_google_link') });
+      }
+
+      if (parsed.kind === 'sheet') {
+        const validation = validateAndParseGoogleSheetsUrl(resolvedUrl);
+        if (!validation.valid) {
+          return res.status(400).json({ error: st(reqLang, 'error.attachment_not_google_sheet') });
+        }
+
+        const sheetData = await fetchGoogleSheetData(validation);
+        const title = sheetData.title || st(reqLang, 'table.default_title');
+        const snapshot = sheetData.snapshot;
+        const not_public = sheetData.not_public;
+        const description = not_public || !snapshot
+          ? st(reqLang, 'table.not_public_desc', { title })
+          : await generateTableSummaryWithGemini(title, snapshot, geminiPost, reqLang);
+        const snapshot_at = snapshot ? snapshot.fetched_at : new Date().toISOString();
+
+        await supabase
+          .from('attachments')
+          .update({
+            table_snapshot: snapshot,
+            snapshot_at,
+            description,
+            description_translations: null,
+          })
+          .eq('id', attachment_id);
+
+        return res.json({
+          success: true,
+          attachment_id,
+          table_snapshot: snapshot,
+          snapshot_at,
+          description,
+          title,
+          not_public,
+          is_private: not_public,
+        });
+      }
+
+      const attachmentUrl = parsed.needsResolve ? resolvedUrl : (att.url || resolvedUrl);
+      const processed = await processGoogleLinkAttachment(parsed, attachmentUrl, {
+        userId: user.id,
+        roomId: cardRow?.room_id || null,
+        attachmentId: att.id,
+        lang: reqLang,
+        initialPrivate: resolvePrivate,
+      });
+
+      const finalTitle = processed.preferredCardTitle || getGoogleDefaultTitle(parsed.kind, reqLang);
+
+      await supabase
+        .from('attachments')
+        .update({
+          ...(parsed.needsResolve && resolvedUrl !== att.url ? { url: resolvedUrl } : {}),
+          description: processed.description,
+          description_translations: null,
+          is_processing: false,
+        })
+        .eq('id', attachment_id);
+
+      await applyGoogleLinkCardTitle(
+        supabase,
+        att.card_id,
+        cardRow?.title,
+        finalTitle,
+        false
+      );
+
+      await updateCardEmbedding(att.card_id, {
+        userId: user.id,
+        roomId: cardRow?.room_id || null,
+      });
+
+      return res.json({
+        success: true,
+        attachment_id,
+        description: processed.description,
+        description_translations: null,
+        title: finalTitle,
+        kind: parsed.kind,
+        is_private: processed.isPrivate,
+        not_public: processed.isPrivate,
+      });
+    } catch (err: any) {
+      console.error('/api/links/google/refresh error:', err);
+      return res.status(500).json({ error: err.message || 'Internal server error' });
+    }
+  });
 
   // API Endpoint: POST /api/tables/google
   app.post('/api/tables/google', async (req, res) => {
@@ -14305,14 +15150,114 @@ ${bodyFormatted}
   });
 
   const MAX_AVATAR_BYTES = 2 * 1024 * 1024;
-  const extractAvatarStoragePath = (avatarUrl: string | null | undefined, uid: string): string | null => {
-    if (!avatarUrl || typeof avatarUrl !== 'string') return null;
+  const MAX_GIF_AVATAR_BYTES = 3 * 1024 * 1024;
+
+  const extractSingleAvatarStoragePath = (
+    rawUrl: string | null | undefined,
+    uid: string
+  ): string | null => {
+    if (!rawUrl || typeof rawUrl !== 'string') return null;
+    const cleanUrl = rawUrl.split('#')[0].split('?')[0];
     const prefixMarker = `/attachments/avatars/${uid}/`;
-    const idx = avatarUrl.indexOf(prefixMarker);
+    const idx = cleanUrl.indexOf(prefixMarker);
     if (idx === -1) return null;
-    const rawRel = avatarUrl.slice(idx + '/attachments/'.length).split('?')[0];
-    if (!rawRel.startsWith(`avatars/${uid}/`) || rawRel.includes('..')) return null;
-    return decodeURIComponent(rawRel);
+    const rawRel = cleanUrl.slice(idx + '/attachments/'.length);
+    try {
+      const decoded = decodeURIComponent(rawRel);
+      if (
+        !decoded.startsWith(`avatars/${uid}/`) ||
+        decoded.includes('..') ||
+        decoded.includes('\\') ||
+        decoded.includes('\0')
+      ) {
+        return null;
+      }
+      return decoded;
+    } catch {
+      return null;
+    }
+  };
+
+  const extractAvatarStoragePaths = (
+    avatarUrl: string | null | undefined,
+    uid: string
+  ): string[] => {
+    if (!avatarUrl || typeof avatarUrl !== 'string') return [];
+    const paths = new Set<string>();
+    const mainPath = extractSingleAvatarStoragePath(avatarUrl, uid);
+    if (mainPath) paths.add(mainPath);
+
+    const hashIdx = avatarUrl.indexOf('#');
+    if (hashIdx !== -1) {
+      const params = new URLSearchParams(avatarUrl.slice(hashIdx + 1));
+      const stillParam = params.get('still');
+      if (stillParam) {
+        const stillPath = extractSingleAvatarStoragePath(stillParam, uid);
+        if (stillPath) paths.add(stillPath);
+      }
+    }
+    return Array.from(paths);
+  };
+
+  const parseAvatarImageBuffer = (
+    input: unknown,
+    expectedKind: 'jpeg' | 'gif',
+    maxBytes: number,
+    reqLang: 'ru' | 'en'
+  ): { buffer: Buffer } | { status: number; error: string } => {
+    if (typeof input !== 'string' || !input.trim()) {
+      return {
+        status: 400,
+        error: st(
+          reqLang,
+          expectedKind === 'gif' ? 'error.avatar_base64_required' : 'error.avatar_still_required'
+        ),
+      };
+    }
+
+    const trimmedInput = input.trim();
+    let cleanBase64 = trimmedInput;
+    const dataUrlMatch = trimmedInput.match(/^data:([^;]+);base64,(.*)$/is);
+    if (dataUrlMatch) {
+      const mime = dataUrlMatch[1].toLowerCase().trim();
+      const validMime =
+        expectedKind === 'gif'
+          ? mime === 'image/gif'
+          : mime === 'image/jpeg' || mime === 'image/jpg';
+      if (!validMime) {
+        return { status: 400, error: st(reqLang, 'error.avatar_invalid_format') };
+      }
+      cleanBase64 = dataUrlMatch[2];
+    } else if (trimmedInput.startsWith('data:')) {
+      return { status: 400, error: st(reqLang, 'error.avatar_invalid_format') };
+    }
+
+    const buffer = Buffer.from(cleanBase64, 'base64');
+    if (buffer.length > maxBytes) {
+      return {
+        status: 413,
+        error: st(
+          reqLang,
+          expectedKind === 'gif' ? 'error.avatar_gif_too_large_3mb' : 'error.avatar_too_large_2mb'
+        ),
+      };
+    }
+
+    if (expectedKind === 'gif') {
+      if (buffer.length < 14) {
+        return { status: 400, error: st(reqLang, 'error.avatar_invalid_format') };
+      }
+      const header = buffer.subarray(0, 6).toString('ascii');
+      if (header !== 'GIF87a' && header !== 'GIF89a') {
+        return { status: 400, error: st(reqLang, 'error.avatar_invalid_format') };
+      }
+    } else {
+      if (buffer.length < 10 || buffer[0] !== 0xff || buffer[1] !== 0xd8 || buffer[2] !== 0xff) {
+        return { status: 400, error: st(reqLang, 'error.avatar_invalid_format') };
+      }
+    }
+
+    return { buffer };
   };
 
   app.post('/api/profile/avatar', async (req, res) => {
@@ -14322,32 +15267,104 @@ ${bodyFormatted}
 
       const { user, supabase } = auth;
       const reqLang = await getUserLang(user.id);
-      const { imageBase64 } = req.body || {};
+      const { imageBase64, stillBase64, kind, crop } = req.body || {};
+
+      const avatarKind = kind === undefined ? 'jpeg' : kind;
+      if (avatarKind !== 'jpeg' && avatarKind !== 'gif') {
+        return res.status(400).json({ error: st(reqLang, 'error.avatar_invalid_format') });
+      }
 
       if (typeof imageBase64 !== 'string' || !imageBase64.trim()) {
         return res.status(400).json({ error: st(reqLang, 'error.avatar_base64_required') });
       }
 
-      const trimmedInput = imageBase64.trim();
-      let cleanBase64 = trimmedInput;
-      const dataUrlMatch = trimmedInput.match(/^data:([^;]+);base64,(.*)$/is);
-      if (dataUrlMatch) {
-        const mime = dataUrlMatch[1].toLowerCase().trim();
-        if (mime !== 'image/jpeg' && mime !== 'image/jpg') {
-          return res.status(400).json({ error: st(reqLang, 'error.avatar_invalid_format') });
+      if (avatarKind === 'jpeg') {
+        const parsedJpeg = parseAvatarImageBuffer(imageBase64, 'jpeg', MAX_AVATAR_BYTES, reqLang);
+        if ('error' in parsedJpeg) {
+          return res.status(parsedJpeg.status).json({ error: parsedJpeg.error });
         }
-        cleanBase64 = dataUrlMatch[2];
-      } else if (trimmedInput.startsWith('data:')) {
-        return res.status(400).json({ error: st(reqLang, 'error.avatar_invalid_format') });
+
+        const { data: prevProfile } = await supabase
+          .from('profiles')
+          .select('avatar_url')
+          .eq('id', user.id)
+          .maybeSingle();
+
+        const storagePath = `avatars/${user.id}/${Date.now()}.jpg`;
+        const { error: uploadErr } = await supabase.storage
+          .from('attachments')
+          .upload(storagePath, parsedJpeg.buffer, {
+            contentType: 'image/jpeg',
+            upsert: true,
+          });
+
+        if (uploadErr) {
+          console.error('Avatar storage upload error:', uploadErr);
+          return res.status(500).json({ error: st(reqLang, 'error.avatar_upload_failed') });
+        }
+
+        const { data: urlData } = supabase.storage.from('attachments').getPublicUrl(storagePath);
+        const publicUrl = urlData?.publicUrl;
+        if (!publicUrl) {
+          await supabase.storage.from('attachments').remove([storagePath]).catch(() => {});
+          return res.status(500).json({ error: st(reqLang, 'error.avatar_upload_failed') });
+        }
+
+        const { error: updErr } = await supabase
+          .from('profiles')
+          .update({ avatar_url: publicUrl })
+          .eq('id', user.id);
+
+        if (updErr) {
+          console.error('Avatar profile update error:', updErr);
+          await supabase.storage.from('attachments').remove([storagePath]).catch(() => {});
+          return res.status(500).json({ error: st(reqLang, 'error.avatar_update_failed') });
+        }
+
+        const oldPaths = extractAvatarStoragePaths(prevProfile?.avatar_url, user.id).filter(
+          (p) => p !== storagePath
+        );
+        if (oldPaths.length > 0) {
+          await supabase.storage.from('attachments').remove(oldPaths).catch(() => {});
+        }
+
+        return res.json({ avatar_url: publicUrl });
       }
 
-      const buffer = Buffer.from(cleanBase64, 'base64');
-      if (buffer.length > MAX_AVATAR_BYTES) {
-        return res.status(413).json({ error: st(reqLang, 'error.avatar_too_large_2mb') });
+      // GIF avatar flow: validate GIF <= 3 MB, still JPEG <= 2 MB, and normalized crop { x, y, size }
+      const parsedGif = parseAvatarImageBuffer(imageBase64, 'gif', MAX_GIF_AVATAR_BYTES, reqLang);
+      if ('error' in parsedGif) {
+        return res.status(parsedGif.status).json({ error: parsedGif.error });
       }
-      if (buffer.length < 10 || buffer[0] !== 0xff || buffer[1] !== 0xd8 || buffer[2] !== 0xff) {
-        return res.status(400).json({ error: st(reqLang, 'error.avatar_invalid_format') });
+
+      const parsedStill = parseAvatarImageBuffer(stillBase64, 'jpeg', MAX_AVATAR_BYTES, reqLang);
+      if ('error' in parsedStill) {
+        return res.status(parsedStill.status).json({ error: parsedStill.error });
       }
+
+      if (!crop || typeof crop !== 'object') {
+        return res.status(400).json({ error: st(reqLang, 'error.avatar_invalid_crop') });
+      }
+      const rawX = Number((crop as any).x);
+      const rawY = Number((crop as any).y);
+      const rawSize = Number((crop as any).size);
+      if (
+        !Number.isFinite(rawX) ||
+        !Number.isFinite(rawY) ||
+        !Number.isFinite(rawSize) ||
+        rawX < 0 ||
+        rawX > 1 ||
+        rawY < 0 ||
+        rawY > 1 ||
+        rawSize <= 0 ||
+        rawSize > 1
+      ) {
+        return res.status(400).json({ error: st(reqLang, 'error.avatar_invalid_crop') });
+      }
+      const round4 = (n: number) => Math.round(n * 10000) / 10000;
+      const cx = round4(rawX);
+      const cy = round4(rawY);
+      const csize = round4(rawSize);
 
       const { data: prevProfile } = await supabase
         .from('profiles')
@@ -14355,43 +15372,60 @@ ${bodyFormatted}
         .eq('id', user.id)
         .maybeSingle();
 
-      const storagePath = `avatars/${user.id}/${Date.now()}.jpg`;
-      const { error: uploadErr } = await supabase.storage
-        .from('attachments')
-        .upload(storagePath, buffer, {
+      const ts = Date.now();
+      const gifPath = `avatars/${user.id}/${ts}.gif`;
+      const stillPath = `avatars/${user.id}/${ts}_still.jpg`;
+
+      const [gifUpload, stillUpload] = await Promise.all([
+        supabase.storage.from('attachments').upload(gifPath, parsedGif.buffer, {
+          contentType: 'image/gif',
+          upsert: true,
+        }),
+        supabase.storage.from('attachments').upload(stillPath, parsedStill.buffer, {
           contentType: 'image/jpeg',
           upsert: true,
-        });
+        }),
+      ]);
 
-      if (uploadErr) {
-        console.error('Avatar storage upload error:', uploadErr);
+      if (gifUpload.error || stillUpload.error) {
+        console.error('GIF avatar storage upload error:', gifUpload.error || stillUpload.error);
+        await supabase.storage.from('attachments').remove([gifPath, stillPath]).catch(() => {});
         return res.status(500).json({ error: st(reqLang, 'error.avatar_upload_failed') });
       }
 
-      const { data: urlData } = supabase.storage.from('attachments').getPublicUrl(storagePath);
-      const publicUrl = urlData?.publicUrl;
-      if (!publicUrl) {
-        await supabase.storage.from('attachments').remove([storagePath]).catch(() => {});
+      const { data: gifUrlData } = supabase.storage.from('attachments').getPublicUrl(gifPath);
+      const { data: stillUrlData } = supabase.storage.from('attachments').getPublicUrl(stillPath);
+      const gifPublicUrl = gifUrlData?.publicUrl;
+      const stillPublicUrl = stillUrlData?.publicUrl;
+
+      if (!gifPublicUrl || !stillPublicUrl) {
+        await supabase.storage.from('attachments').remove([gifPath, stillPath]).catch(() => {});
         return res.status(500).json({ error: st(reqLang, 'error.avatar_upload_failed') });
       }
+
+      const finalAvatarUrl = `${gifPublicUrl}#crop=${cx},${cy},${csize}&still=${encodeURIComponent(
+        stillPublicUrl
+      )}`;
 
       const { error: updErr } = await supabase
         .from('profiles')
-        .update({ avatar_url: publicUrl })
+        .update({ avatar_url: finalAvatarUrl })
         .eq('id', user.id);
 
       if (updErr) {
-        console.error('Avatar profile update error:', updErr);
-        await supabase.storage.from('attachments').remove([storagePath]).catch(() => {});
+        console.error('GIF avatar profile update error:', updErr);
+        await supabase.storage.from('attachments').remove([gifPath, stillPath]).catch(() => {});
         return res.status(500).json({ error: st(reqLang, 'error.avatar_update_failed') });
       }
 
-      const oldPath = extractAvatarStoragePath(prevProfile?.avatar_url, user.id);
-      if (oldPath && oldPath !== storagePath) {
-        await supabase.storage.from('attachments').remove([oldPath]).catch(() => {});
+      const oldPaths = extractAvatarStoragePaths(prevProfile?.avatar_url, user.id).filter(
+        (p) => p !== gifPath && p !== stillPath
+      );
+      if (oldPaths.length > 0) {
+        await supabase.storage.from('attachments').remove(oldPaths).catch(() => {});
       }
 
-      return res.json({ avatar_url: publicUrl });
+      return res.json({ avatar_url: finalAvatarUrl });
     } catch (err: any) {
       console.error('POST /api/profile/avatar error:', err);
       const errLang = await getUserLang((req as any).user?.id);
@@ -14423,9 +15457,9 @@ ${bodyFormatted}
         return res.status(500).json({ error: st(reqLang, 'error.avatar_delete_failed') });
       }
 
-      const oldPath = extractAvatarStoragePath(prevProfile?.avatar_url, user.id);
-      if (oldPath) {
-        await supabase.storage.from('attachments').remove([oldPath]).catch(() => {});
+      const oldPaths = extractAvatarStoragePaths(prevProfile?.avatar_url, user.id);
+      if (oldPaths.length > 0) {
+        await supabase.storage.from('attachments').remove(oldPaths).catch(() => {});
       }
 
       return res.json({ ok: true, avatar_url: null });
@@ -14436,8 +15470,17 @@ ${bodyFormatted}
     }
   });
 
+  const getSupabaseAdminSafe = () => {
+    try {
+      return getSupabaseAdmin();
+    } catch {
+      return null;
+    }
+  };
+
   // Vite middleware for development (bind port 3000 immediately while Vite initializes)
   if (process.env.NODE_ENV !== 'production') {
+    let resolvedViteServer: ViteDevServer | null = null;
     let resolvedViteMiddlewares: express.RequestHandler | null = null;
     const vitePromise = createViteServer({
       server: {
@@ -14447,27 +15490,79 @@ ${bodyFormatted}
       appType: 'spa',
     })
       .then((vite) => {
+        resolvedViteServer = vite;
         resolvedViteMiddlewares = vite.middlewares as unknown as express.RequestHandler;
-        return resolvedViteMiddlewares;
+        return vite;
       })
       .catch((err) => {
         console.error('Failed to initialize Vite dev middleware:', err);
         throw err;
       });
 
+    app.use(async (req, res, next) => {
+      const reqPath = req.path || '/';
+      const isHtmlRoute =
+        req.method === 'GET' &&
+        !reqPath.startsWith('/api/') &&
+        !reqPath.startsWith('/@') &&
+        !reqPath.startsWith('/src/') &&
+        !reqPath.startsWith('/node_modules/') &&
+        !reqPath.startsWith('/assets/') &&
+        !reqPath.startsWith('/__') &&
+        !path.extname(reqPath);
+
+      if (!isHtmlRoute) {
+        return next();
+      }
+
+      try {
+        const vite = resolvedViteServer || (await vitePromise);
+        const rawHtml = await fs.promises.readFile(path.join(process.cwd(), 'index.html'), 'utf-8');
+        const transformedHtml = await vite.transformIndexHtml(req.originalUrl, rawHtml);
+        const meta = await resolveMetaTagsForRequest(req, getSupabaseAdminSafe);
+        const finalHtml = injectMetaTagsIntoHtml(transformedHtml, meta);
+        res.status(200).set({
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-cache',
+        });
+        return res.end(finalHtml);
+      } catch (err) {
+        return next(err);
+      }
+    });
+
     app.use((req, res, next) => {
       if (resolvedViteMiddlewares) {
         return resolvedViteMiddlewares(req, res, next);
       }
       vitePromise
-        .then((middlewares) => middlewares(req, res, next))
+        .then((vite) => (vite.middlewares as unknown as express.RequestHandler)(req, res, next))
         .catch(next);
     });
   } else {
     const distPath = path.join(process.cwd(), 'dist');
-    app.use(express.static(distPath));
-    app.get('*', (req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
+    const prodIndexPath = path.join(distPath, 'index.html');
+    let cachedProdIndexHtml: string | null = null;
+
+    app.use(express.static(distPath, { index: false }));
+    app.get('*', async (req, res, next) => {
+      if (req.path.startsWith('/api/')) {
+        return next();
+      }
+      try {
+        if (cachedProdIndexHtml === null) {
+          cachedProdIndexHtml = await fs.promises.readFile(prodIndexPath, 'utf-8');
+        }
+        const meta = await resolveMetaTagsForRequest(req, getSupabaseAdminSafe);
+        const finalHtml = injectMetaTagsIntoHtml(cachedProdIndexHtml, meta);
+        res.status(200).set({
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-cache',
+        });
+        return res.send(finalHtml);
+      } catch (err) {
+        return next(err);
+      }
     });
   }
 

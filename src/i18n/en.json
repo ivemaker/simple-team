@@ -298,6 +298,28 @@
     "googleSheetImportTitle": "Import Google Sheet",
     "googleSheetUrlLabel": "Sheet URL",
     "googleSheetHint": "Standard links, sheet links (?gid= or #gid=), and published sheets are supported.",
+    "googleLinkImportTitle": "Google link",
+    "googleLinkUrlLabel": "Google URL",
+    "googleLinkHint": "Docs, Sheets, Slides, Forms, Drawings, and Drive.",
+    "googleLinkCommentLabel": "Comment (optional)",
+    "googleLinkCommentPlaceholder": "What is this link or why is it here…",
+    "invalidGoogleLink": "Paste a link to Google Docs, Sheets, Slides, Forms, Drawings, or Drive",
+    "googleAttachError": "Could not attach Google link",
+    "googleRefreshError": "Could not refresh data from Google",
+    "openInGoogle": "Open in Google",
+    "refresh": "Refresh",
+    "googlePrivateBadge": "Private by link",
+    "googlePrivateDesc": "Private — enable link access",
+    "addingLink": "Adding link",
+    "googleKind": {
+      "sheet": "Google Sheet",
+      "doc": "Google Doc",
+      "slides": "Google Slides",
+      "form": "Google Form",
+      "drawing": "Google Drawing",
+      "drive_file": "Google Drive file",
+      "drive_folder": "Google Drive folder"
+    },
     "mediaConflictPrompt": "Card already contains media. How to attach?",
     "import": "Import",
     "subtaskBecameItem": "Subtask became regular item (assignee and due date removed)",
@@ -346,7 +368,9 @@
     "checklist": "Checklist",
     "checklistDesc": "To-do list with checkmarks",
     "googleSheet": "Google Sheet link",
-    "googleSheetDesc": "Import sheet data"
+    "googleSheetDesc": "Import sheet data",
+    "googleLink": "Google link",
+    "googleLinkDesc": "Docs, Sheets, Slides, Forms, Drive"
   },
   "rescheduleModal": {
     "title": "Shortening card deadline",
@@ -524,7 +548,19 @@
     "leaveRoomConfirmTitle": "Leave \"{{title}}\"?",
     "leaveRoomConfirmMessage": "You will lose access until someone invites you again.",
     "share": "Share",
-    "members": "Members"
+    "members": "Members",
+    "linkPreviewSection": "Link preview",
+    "linkPreviewToggleLabel": "Show title and description in link previews",
+    "linkPreviewHint": "When enabled, anyone with a link can see the title and description of this room and its cards",
+    "linkPreviewStatusOn": "Enabled",
+    "linkPreviewStatusOff": "Disabled",
+    "linkPreviewOwnerOnlyHint": "Only the room owner can change link preview settings",
+    "linkPreviewPrivateTitle": "Room in SimpleTeam",
+    "linkPreviewPrivateDesc": "Sign in to SimpleTeam to view this room",
+    "linkPreviewRoomDescFallback": "Room in SimpleTeam",
+    "linkPreviewDemoDisabled": "Link preview settings are unavailable in demo mode",
+    "linkPreviewUpdatedOn": "Link previews enabled",
+    "linkPreviewUpdatedOff": "Link previews disabled"
   },
   "tasks": {
     "title": "My Tasks",
@@ -807,7 +843,16 @@
     "leftRoom": "Left room \"{{title}}\"",
     "movedUp": "Moved up",
     "goAction": "Go",
-    "moveUpOnlyOnline": "Moving cards up is only available online"
+    "moveUpOnlyOnline": "Moving cards up is only available online",
+    "cardsFitted": "Fitted to content",
+    "fitError": "Failed to fit card size: {{message}}",
+    "googleLinkAttachError": "Error attaching Google link",
+    "googleLinkCreateError": "Error creating card from Google link",
+    "insertedGoogleLinkCount_one": "Inserted {{count}} Google link",
+    "insertedGoogleLinkCount_other": "Inserted {{count}} Google links",
+    "googleLinkMadeCover": "Google link set as cover",
+    "googleLinkPutInside": "Google link placed inside",
+    "googleLinkRefreshed": "Google data refreshed"
   },
   "errors": {
     "generic": "Something went wrong",
@@ -856,15 +901,17 @@
     "nicknameTaken": "This nickname is already taken",
     "nicknameInvalid": "Nickname: 3–30 characters, Latin letters, digits, and _",
     "displayNameTooLong": "Name is too long (maximum 60 characters)",
-    "avatarInvalidType": "Only JPG, PNG, or WebP images are supported",
+    "avatarInvalidType": "Only JPG, PNG, WebP, or GIF images are supported",
     "avatarTooLarge": "File is too large. Maximum 10 MB.",
+    "avatarGifTooLarge": "GIF file is too large. Maximum 3 MB.",
     "avatarUploadFailed": "Failed to upload avatar",
     "avatarDeleteFailed": "Failed to remove avatar",
     "avatarCropFailed": "Failed to process image",
     "pingTooManyRecipients": "You can ping up to 10 people at a time",
     "pingRateLimit": "Too many signals sent (limit is 30 per minute)",
     "pingInvalidSignal": "Invalid signal type",
-    "roomNotFound": "Room not found"
+    "roomNotFound": "Room not found",
+    "ownerOnlyLinkPreview": "Only the owner can change link preview settings"
   },
   "mediaPreview": {
     "mb": "MB",
@@ -894,6 +941,12 @@
     "pdfZoomIn": "Zoom in",
     "loading3d": "Loading 3D model…",
     "error3d": "Failed to load 3D model.",
+    "openGoogle": "Open in Google",
+    "refreshGoogle": "Refresh",
+    "refreshGoogleTooltip": "Refresh content and summary from Google",
+    "googlePrivateHint": "Access to this Google item is restricted. Open it in Google, or enable link access and click Refresh.",
+    "googleEmbedUnavailable": "Embedded preview is unavailable for this item. Open it in Google.",
+    "googleFolderHint": "Google Drive folder opens in a new tab.",
     "closeHint": "Press <kbd className=\"px-1.5 py-0.5 rounded bg-neutral-800 text-neutral-300 font-mono text-[10px]\">Esc</kbd> or click outside the window to close"
   },
   "selectionMenu": {
@@ -925,7 +978,8 @@
     "moveUpListStickerWarning": "The list will disappear from the checklist and its items will become regular cards.",
     "moveUpConfirmButton": "Move up",
     "translateSelected": "Translate selected",
-    "comment": "Comment"
+    "comment": "Comment",
+    "fitToContent": "Fit to content"
   },
   "sketch": {
     "title": "Card sketch",
@@ -1213,13 +1267,16 @@
     "whereToPasteTitle": "Where to paste?",
     "whereToPasteMessage_one": "Card \"{{title}}\" · {{count}} file",
     "whereToPasteMessage_other": "Card \"{{title}}\" · {{count}} files",
+    "whereToPasteLinkMessage": "Card \"{{title}}\" · Google link",
     "asCover": "As cover",
     "insideCard": "Inside the card"
   },
   "uploadComment": {
     "titleSingle": "Comment for file",
     "titleMultiple": "Comment for files ({{count}})",
+    "titleLink": "Comment for link",
     "placeholder": "What is this file or why is it here…",
+    "placeholderLink": "What is this link or why is it here…",
     "hint": "Tell us what this is and why — the description will be more accurate",
     "apply": "Apply",
     "skip": "Skip"
@@ -1275,8 +1332,8 @@
     "title": "Profile",
     "subtitle": "Name, nickname, and avatar are visible to other members",
     "avatarLabel": "Avatar",
-    "uploadAvatar": "Upload photo",
-    "changeAvatar": "Change photo",
+    "uploadAvatar": "Upload",
+    "changeAvatar": "Change",
     "removeAvatar": "Remove",
     "uploadingAvatar": "Uploading…",
     "cropAvatarTitle": "Crop avatar",
@@ -1292,7 +1349,7 @@
     "saved": "Profile saved",
     "avatarUpdated": "Avatar updated",
     "avatarRemoved": "Avatar removed",
-    "avatarSizeHint": "JPG, PNG, or WebP, up to 10 MB"
+    "avatarSizeHint": "JPG, PNG, WebP up to 10 MB; GIF up to 3 MB"
   },
   "notifications": {
     "bellTooltip": "Notifications",
@@ -1390,5 +1447,8 @@
     "releaseRequestToast": "{{name}} asks to release \"{{title}}\"",
     "releaseNow": "Release",
     "later": "Later"
+  },
+  "meta": {
+    "defaultTitle": "SimpleTeam — Infinite canvas for teams with an AI agent"
   }
 }

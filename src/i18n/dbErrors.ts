@@ -41,6 +41,7 @@ export const DB_ERROR_MAP: Record<string, string> = {
   'Имя слишком длинное': 'errors.displayNameTooLong',
   'Неверный сигнал': 'errors.pingInvalidSignal',
   'Комната не найдена': 'errors.roomNotFound',
+  'Менять превью ссылок может только владелец': 'errors.ownerOnlyLinkPreview',
 };
 
 /**

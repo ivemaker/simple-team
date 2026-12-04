@@ -6,7 +6,7 @@ import { Profile } from '../types';
 import { getSupabase } from '../lib/supabase';
 import { translateDbError } from '../i18n/dbErrors';
 import { UserAvatar } from '../utils/userColor';
-import { ImageCropModal } from './ImageCropModal';
+import { ImageCropModal, GifCropResult } from './ImageCropModal';
 
 interface ProfileModalProps {
   isOpen: boolean;
@@ -21,7 +21,8 @@ interface ProfileModalProps {
 const NICKNAME_REGEX = /^[a-z0-9_]{3,30}$/;
 const MAX_NAME_LEN = 60;
 const MAX_AVATAR_FILE_BYTES = 10 * 1024 * 1024;
-const ALLOWED_AVATAR_TYPES = ['image/jpeg', 'image/png', 'image/webp'];
+const MAX_GIF_AVATAR_BYTES = 3 * 1024 * 1024;
+const ALLOWED_AVATAR_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
 
 function fileOrBlobToDataUrl(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -102,11 +103,16 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
     if (!file) return;
 
     setAvatarError(null);
-    if (!ALLOWED_AVATAR_TYPES.includes(file.type)) {
+    const isGif = file.type === 'image/gif' || (!file.type && file.name.toLowerCase().endsWith('.gif'));
+    if (!ALLOWED_AVATAR_TYPES.includes(file.type) && !isGif) {
       setAvatarError(t('errors.avatarInvalidType'));
       return;
     }
-    if (file.size > MAX_AVATAR_FILE_BYTES) {
+    if (isGif && file.size > MAX_GIF_AVATAR_BYTES) {
+      setAvatarError(t('errors.avatarGifTooLarge'));
+      return;
+    }
+    if (!isGif && file.size > MAX_AVATAR_FILE_BYTES) {
       setAvatarError(t('errors.avatarTooLarge'));
       return;
     }
@@ -130,7 +136,52 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify({ imageBase64 }),
+        body: JSON.stringify({ imageBase64, kind: 'jpeg' }),
+      });
+
+      const payload = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(payload?.error || t('errors.avatarUploadFailed'));
+      }
+
+      const nextUrl: string | null = payload?.avatar_url || null;
+      setAvatarUrl(nextUrl);
+      onProfileUpdated({ avatar_url: nextUrl });
+      onShowToast?.(t('profile.avatarUpdated'));
+    } catch (err: any) {
+      setAvatarError(err?.message || t('errors.avatarUploadFailed'));
+    } finally {
+      setIsUploadingAvatar(false);
+    }
+  };
+
+  const handleApplyGifAvatarCrop = async ({ gifFile, stillBlob, crop }: GifCropResult) => {
+    setAvatarError(null);
+    setIsUploadingAvatar(true);
+    try {
+      const supabase = getSupabase();
+      if (!supabase) throw new Error(t('errors.avatarUploadFailed'));
+      const { data: sessionData } = await supabase.auth.getSession();
+      const token = sessionData.session?.access_token;
+      if (!token) throw new Error(t('errors.unauthorizedFileAction'));
+
+      const [imageBase64, stillBase64] = await Promise.all([
+        fileOrBlobToDataUrl(gifFile),
+        fileOrBlobToDataUrl(stillBlob),
+      ]);
+
+      const res = await fetch('/api/profile/avatar', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          imageBase64,
+          stillBase64,
+          kind: 'gif',
+          crop,
+        }),
       });
 
       const payload = await res.json().catch(() => ({}));
@@ -292,6 +343,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                   nickname={cleanNickPreview || null}
                   avatarUrl={avatarUrl}
                   size={72}
+                  animated
                   className="shrink-0 ring-2 ring-neutral-100 shadow-xs"
                 />
 
@@ -303,7 +355,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                     <input
                       ref={fileInputRef}
                       type="file"
-                      accept="image/jpeg,image/png,image/webp"
+                      accept="image/jpeg,image/png,image/webp,image/gif"
                       onChange={handleFileChange}
                       className="hidden"
                     />
@@ -503,9 +555,11 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
         outputSize={512}
         outputFormat="image/jpeg"
         outputQuality={0.9}
+        preserveGif
         titleText={t('profile.cropAvatarTitle')}
         onClose={() => setCropFile(null)}
         onApply={handleApplyAvatarCrop}
+        onApplyGif={handleApplyGifAvatarCrop}
       />
     </>
   );

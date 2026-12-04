@@ -1,9 +1,35 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
-import { X, Crop, Download, Film, FileText, ExternalLink, Volume2, Table, RotateCw, Loader2, Box } from 'lucide-react';
+import {
+  X,
+  Crop,
+  Download,
+  Film,
+  FileText,
+  ExternalLink,
+  Volume2,
+  Table,
+  RotateCw,
+  Loader2,
+  Box,
+  Presentation,
+  ClipboardList,
+  PenTool,
+  Folder,
+  File as FileIcon,
+  Lock,
+} from 'lucide-react';
 import { CardAttachment } from '../types';
 import { isImageAttachment, isVideoAttachment, isAudioAttachment, isPdfAttachment, isGlbAttachment } from '../utils/cardMetadata';
+import {
+  getGoogleLinkKindFromAttachment,
+  getGooglePreviewUrl,
+  getSafeGoogleExternalUrl,
+  isGoogleAttachmentPrivate,
+  isGenericGoogleAttachmentName,
+  GoogleLinkKind,
+} from '../utils/googleLinks';
 import { getSupabase } from '../lib/supabase';
 import { formatRelativeTime } from '../lib/dateUtils';
 import { TranslatableText } from './TranslatableText';
@@ -46,12 +72,14 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
   const [selectedSheetIndex, setSelectedSheetIndex] = useState(0);
   const [modelViewerReady, setModelViewerReady] = useState(false);
   const [modelStatus, setModelStatus] = useState<'loading' | 'loaded' | 'error'>('loading');
+  const [iframeLoadError, setIframeLoadError] = useState(false);
   const modelViewerRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     setActiveAtt(attachment);
     setSelectedSheetIndex(0);
     setModelStatus('loading');
+    setIframeLoadError(false);
   }, [attachment]);
 
   useEffect(() => {
@@ -67,22 +95,27 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isOpen, onClose]);
 
+  const rawGoogleKind = activeAtt ? getGoogleLinkKindFromAttachment(activeAtt) : null;
   const isTable = Boolean(
     activeAtt &&
-      (activeAtt.type === 'application/vnd.google-apps.spreadsheet' ||
+      (rawGoogleKind === 'sheet' ||
+        activeAtt.type === 'application/vnd.google-apps.spreadsheet' ||
         Boolean(activeAtt.table_snapshot) ||
         activeAtt.url?.includes('docs.google.com/spreadsheets'))
   );
+  const googleKind: Exclude<GoogleLinkKind, 'sheet'> | null =
+    !isTable && rawGoogleKind && rawGoogleKind !== 'sheet' ? rawGoogleKind : null;
 
   const isAudio = Boolean(
     activeAtt &&
       !isTable &&
+      !googleKind &&
       ((activeAtt.type && activeAtt.type.startsWith('audio/')) || isAudioAttachment(activeAtt))
   );
-  const isImg = Boolean(activeAtt && !isTable && !isAudio && isImageAttachment(activeAtt));
-  const isVid = Boolean(activeAtt && !isTable && !isAudio && isVideoAttachment(activeAtt));
-  const isPdf = Boolean(activeAtt && !isTable && !isAudio && !isImg && !isVid && isPdfAttachment(activeAtt));
-  const isGlb = Boolean(activeAtt && !isTable && !isAudio && !isImg && !isVid && !isPdf && isGlbAttachment(activeAtt));
+  const isImg = Boolean(activeAtt && !isTable && !googleKind && !isAudio && isImageAttachment(activeAtt));
+  const isVid = Boolean(activeAtt && !isTable && !googleKind && !isAudio && isVideoAttachment(activeAtt));
+  const isPdf = Boolean(activeAtt && !isTable && !googleKind && !isAudio && !isImg && !isVid && isPdfAttachment(activeAtt));
+  const isGlb = Boolean(activeAtt && !isTable && !googleKind && !isAudio && !isImg && !isVid && !isPdf && isGlbAttachment(activeAtt));
 
   // Lazy-load @google/model-viewer only when opening a 3D GLB file
   useEffect(() => {
@@ -147,7 +180,8 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
     try {
       const supabase = getSupabase();
       const session = (await supabase?.auth.getSession())?.data.session;
-      const res = await fetch('/api/tables/refresh', {
+      const endpoint = googleKind ? '/api/links/google/refresh' : '/api/tables/refresh';
+      const res = await fetch(endpoint, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -156,37 +190,90 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
         body: JSON.stringify({ attachment_id: activeAtt.id }),
       });
       const data = await res.json();
-      if (res.ok && data.table_snapshot) {
-        const updated: CardAttachment = {
-          ...activeAtt,
-          table_snapshot: data.table_snapshot,
-          snapshot_at: data.snapshot_at,
-          description: data.description,
-          description_translations: data.description_translations ?? null,
-        };
-        setActiveAtt(updated);
-        onRefreshTable?.(updated);
+      if (res.ok) {
+        if (googleKind) {
+          const updated: CardAttachment = {
+            ...activeAtt,
+            name: data.title || activeAtt.name,
+            description: data.description ?? activeAtt.description,
+            description_translations: data.description_translations ?? null,
+            is_private: Boolean(data.is_private),
+          };
+          setIframeLoadError(false);
+          setActiveAtt(updated);
+          onRefreshTable?.(updated);
+        } else if (data.table_snapshot) {
+          const updated: CardAttachment = {
+            ...activeAtt,
+            table_snapshot: data.table_snapshot,
+            snapshot_at: data.snapshot_at,
+            description: data.description,
+            description_translations: data.description_translations ?? null,
+          };
+          setActiveAtt(updated);
+          onRefreshTable?.(updated);
+        }
       }
     } catch (err) {
-      console.error('Failed to refresh table data:', err);
+      console.error('Failed to refresh Google data:', err);
     } finally {
       setIsRefreshing(false);
     }
   };
 
-  // Build live iframe URL for Google Sheets
+  // Build live iframe URL for Google Sheets & non-sheet Google links
   let iframeUrl = '';
   if (isTable && activeAtt.url) {
-    const pubMatch = activeAtt.url.match(/\/spreadsheets\/d\/e\/([a-zA-Z0-9_-]+)/);
-    const stdMatch = activeAtt.url.match(/\/spreadsheets\/d\/([a-zA-Z0-9_-]+)/);
-    if (pubMatch) {
-      iframeUrl = `https://docs.google.com/spreadsheets/d/e/${pubMatch[1]}/pubhtml?widget=true&headers=false`;
-    } else if (stdMatch) {
-      iframeUrl = `https://docs.google.com/spreadsheets/d/${stdMatch[1]}/htmlview?widget=true&headers=false`;
-    } else {
-      iframeUrl = activeAtt.url;
-    }
+    iframeUrl = getGooglePreviewUrl('sheet', activeAtt.url) || activeAtt.url;
+  } else if (googleKind && activeAtt.url) {
+    iframeUrl = getGooglePreviewUrl(googleKind, activeAtt.url) || '';
   }
+  const safeGoogleUrl = (isTable || googleKind) ? getSafeGoogleExternalUrl(activeAtt.url) : null;
+  const isGooglePrivate = Boolean(googleKind && isGoogleAttachmentPrivate(activeAtt));
+  const displayName = googleKind && isGenericGoogleAttachmentName(activeAtt.name, activeAtt.url)
+    ? t(`card.googleKind.${googleKind}`)
+    : activeAtt.name;
+
+  const googleBadgeConfig = googleKind
+    ? {
+        doc: {
+          box: 'bg-blue-950 border-blue-800/80',
+          icon: <FileText className="w-3.5 h-3.5 text-blue-400" />,
+          accent: 'text-blue-400',
+          largeIcon: <FileText className="w-12 h-12 text-blue-400" />,
+        },
+        slides: {
+          box: 'bg-amber-950 border-amber-800/80',
+          icon: <Presentation className="w-3.5 h-3.5 text-amber-400" />,
+          accent: 'text-amber-400',
+          largeIcon: <Presentation className="w-12 h-12 text-amber-400" />,
+        },
+        form: {
+          box: 'bg-purple-950 border-purple-800/80',
+          icon: <ClipboardList className="w-3.5 h-3.5 text-purple-400" />,
+          accent: 'text-purple-400',
+          largeIcon: <ClipboardList className="w-12 h-12 text-purple-400" />,
+        },
+        drawing: {
+          box: 'bg-rose-950 border-rose-800/80',
+          icon: <PenTool className="w-3.5 h-3.5 text-rose-400" />,
+          accent: 'text-rose-400',
+          largeIcon: <PenTool className="w-12 h-12 text-rose-400" />,
+        },
+        drive_file: {
+          box: 'bg-neutral-800 border-neutral-700/80',
+          icon: <FileIcon className="w-3.5 h-3.5 text-neutral-300" />,
+          accent: 'text-neutral-300',
+          largeIcon: <FileIcon className="w-12 h-12 text-neutral-300" />,
+        },
+        drive_folder: {
+          box: 'bg-neutral-800 border-neutral-700/80',
+          icon: <Folder className="w-3.5 h-3.5 text-neutral-300" />,
+          accent: 'text-neutral-300',
+          largeIcon: <Folder className="w-12 h-12 text-neutral-300" />,
+        },
+      }[googleKind]
+    : null;
 
   return createPortal(
     <div
@@ -203,6 +290,10 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
           {isTable ? (
             <div className="w-6 h-6 rounded bg-emerald-950 border border-emerald-800/80 flex items-center justify-center shrink-0">
               <Table className="w-3.5 h-3.5 text-emerald-400" />
+            </div>
+          ) : googleBadgeConfig ? (
+            <div className={`w-6 h-6 rounded border flex items-center justify-center shrink-0 ${googleBadgeConfig.box}`}>
+              {googleBadgeConfig.icon}
             </div>
           ) : isImg ? (
             <div className="w-6 h-6 rounded bg-neutral-800 flex items-center justify-center shrink-0">
@@ -229,15 +320,21 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
               <FileText className="w-3.5 h-3.5 text-neutral-400" />
             </div>
           )}
-          <span className="text-sm font-medium text-neutral-100 truncate" title={activeAtt.name}>
-            {activeAtt.name}
+          <span className="text-sm font-medium text-neutral-100 truncate" title={displayName}>
+            {displayName}
           </span>
+          {isGooglePrivate && (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-950/90 border border-amber-700/70 text-[11px] font-medium text-amber-200 shrink-0">
+              <Lock className="w-3 h-3 text-amber-400" />
+              <span>{t('card.googlePrivateBadge')}</span>
+            </span>
+          )}
           {isTable && activeAtt.snapshot_at && (
             <span className="text-[11px] text-emerald-400/90 shrink-0 ml-1">
               ({formatRelativeTime(activeAtt.snapshot_at)})
             </span>
           )}
-          {activeAtt.size && !isTable && (
+          {activeAtt.size && !isTable && !googleKind && (
             <span className="text-[11px] text-neutral-400 shrink-0">
               ({(activeAtt.size / (1024 * 1024)).toFixed(1)} {t('mediaPreview.mb')})
             </span>
@@ -262,16 +359,52 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
                 <span>{t('mediaPreview.refreshData')}</span>
               </button>
 
-              <a
-                href={activeAtt.url}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-neutral-200 hover:text-white text-xs font-medium transition-colors cursor-pointer border border-neutral-700/80"
-                title={t('mediaPreview.openGoogleSheetsTab')}
-              >
-                <ExternalLink className="w-3.5 h-3.5 text-emerald-400" />
-                <span>{t('mediaPreview.openGoogleSheets')}</span>
-              </a>
+              {safeGoogleUrl && (
+                <a
+                  href={safeGoogleUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-neutral-200 hover:text-white text-xs font-medium transition-colors cursor-pointer border border-neutral-700/80"
+                  title={t('mediaPreview.openGoogleSheetsTab')}
+                >
+                  <ExternalLink className="w-3.5 h-3.5 text-emerald-400" />
+                  <span>{t('mediaPreview.openGoogleSheets')}</span>
+                </a>
+              )}
+            </>
+          )}
+
+          {googleKind && (
+            <>
+              {activeAtt.id && (
+                <button
+                  type="button"
+                  onClick={handleRefreshData}
+                  disabled={isRefreshing}
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-neutral-100 text-xs font-medium transition-colors cursor-pointer border border-neutral-700/80 disabled:opacity-60"
+                  title={t('mediaPreview.refreshGoogleTooltip')}
+                >
+                  {isRefreshing ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <RotateCw className="w-3.5 h-3.5" />
+                  )}
+                  <span>{t('mediaPreview.refreshGoogle')}</span>
+                </button>
+              )}
+
+              {safeGoogleUrl && (
+                <a
+                  href={safeGoogleUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-neutral-200 hover:text-white text-xs font-medium transition-colors cursor-pointer border border-neutral-700/80"
+                  title={t('mediaPreview.openGoogle')}
+                >
+                  <ExternalLink className={`w-3.5 h-3.5 ${googleBadgeConfig?.accent || 'text-neutral-300'}`} />
+                  <span>{t('mediaPreview.openGoogle')}</span>
+                </a>
+              )}
             </>
           )}
 
@@ -307,7 +440,7 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
           )}
 
           {/* Download button for normal files or file spreadsheets */}
-          {(!isTable || !activeAtt.url?.includes('docs.google.com/spreadsheets')) && (
+          {!googleKind && (!isTable || !activeAtt.url?.includes('docs.google.com/spreadsheets')) && (
             <button
               type="button"
               id="preview-download-btn"
@@ -422,6 +555,98 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
               title={activeAtt.name || 'Google Sheet'}
             />
           </div>
+        ) : googleKind === 'drive_folder' ? (
+          <div className="flex flex-col items-center justify-center p-8 bg-neutral-900/90 border border-neutral-800 rounded-xl text-center max-w-md w-full">
+            <div className="w-16 h-16 rounded-2xl bg-neutral-800 border border-neutral-700 flex items-center justify-center mb-4">
+              {googleBadgeConfig?.largeIcon}
+            </div>
+            <p className="text-sm font-medium text-neutral-100 mb-1 truncate max-w-full" title={displayName}>
+              {displayName}
+            </p>
+            <p className="text-xs text-neutral-400 mb-4 leading-relaxed">
+              {t('mediaPreview.googleFolderHint')}
+            </p>
+            {activeAtt.description && (
+              <div className="w-full text-xs text-neutral-300 mb-4 px-3.5 py-2.5 text-left bg-neutral-800/70 rounded-lg border border-neutral-700/60 leading-relaxed whitespace-pre-wrap select-text">
+                <TranslatableText
+                  kind="attachment"
+                  id={activeAtt.id}
+                  text={activeAtt.description}
+                  translations={activeAtt.description_translations}
+                  theme="dark"
+                />
+              </div>
+            )}
+            {safeGoogleUrl && (
+              <a
+                href={safeGoogleUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="flex items-center gap-2 px-4 py-2 bg-neutral-100 hover:bg-white text-neutral-900 rounded-lg text-xs font-semibold transition-colors cursor-pointer"
+              >
+                <ExternalLink className="w-4 h-4" />
+                <span>{t('mediaPreview.openGoogle')}</span>
+              </a>
+            )}
+          </div>
+        ) : googleKind ? (
+          isGooglePrivate || !iframeUrl || iframeLoadError ? (
+            <div className="flex flex-col items-center justify-center p-8 bg-neutral-900/90 border border-neutral-800 rounded-xl text-center max-w-md w-full">
+              <div className={`w-16 h-16 rounded-2xl border flex items-center justify-center mb-4 ${googleBadgeConfig?.box || 'bg-neutral-800 border-neutral-700'}`}>
+                {isGooglePrivate ? <Lock className="w-8 h-8 text-amber-400" /> : googleBadgeConfig?.largeIcon}
+              </div>
+              <p className="text-sm font-medium text-neutral-100 mb-1.5 truncate max-w-full" title={displayName}>
+                {displayName}
+              </p>
+              <p className="text-xs text-neutral-400 mb-4 leading-relaxed">
+                {isGooglePrivate ? t('mediaPreview.googlePrivateHint') : t('mediaPreview.googleEmbedUnavailable')}
+              </p>
+              {activeAtt.description && (
+                <div className="w-full text-xs text-neutral-300 mb-4 px-3.5 py-2.5 text-left bg-neutral-800/70 rounded-lg border border-neutral-700/60 leading-relaxed whitespace-pre-wrap max-h-48 overflow-y-auto select-text">
+                  <TranslatableText
+                    kind="attachment"
+                    id={activeAtt.id}
+                    text={activeAtt.description}
+                    translations={activeAtt.description_translations}
+                    theme="dark"
+                  />
+                </div>
+              )}
+              <div className="flex items-center gap-2 flex-wrap justify-center">
+                {safeGoogleUrl && (
+                  <a
+                    href={safeGoogleUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="flex items-center gap-2 px-4 py-2 bg-neutral-100 hover:bg-white text-neutral-900 rounded-lg text-xs font-semibold transition-colors cursor-pointer"
+                  >
+                    <ExternalLink className="w-4 h-4" />
+                    <span>{t('mediaPreview.openGoogle')}</span>
+                  </a>
+                )}
+                {activeAtt.id && (
+                  <button
+                    type="button"
+                    onClick={handleRefreshData}
+                    disabled={isRefreshing}
+                    className="flex items-center gap-2 px-4 py-2 bg-neutral-800 hover:bg-neutral-700 text-neutral-100 rounded-lg text-xs font-medium transition-colors cursor-pointer border border-neutral-700 disabled:opacity-60"
+                  >
+                    {isRefreshing ? <Loader2 className="w-4 h-4 animate-spin" /> : <RotateCw className="w-4 h-4" />}
+                    <span>{t('mediaPreview.refreshGoogle')}</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          ) : (
+            <div className="w-full h-[82vh] rounded-xl overflow-hidden border border-neutral-800 bg-white shadow-2xl relative">
+              <iframe
+                src={iframeUrl}
+                className="w-full h-full border-none"
+                title={displayName || t(`card.googleKind.${googleKind}`)}
+                onError={() => setIframeLoadError(true)}
+              />
+            </div>
+          )
         ) : isImg ? (
           <img
             src={activeAtt.url}

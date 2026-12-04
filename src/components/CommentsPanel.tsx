@@ -1087,6 +1087,7 @@ export const CommentsPanel: React.FC<CommentsPanelProps> = ({
               person={author.person}
               userId={comment.author_id}
               size={options.isRoot ? 22 : 18}
+              animated
               title={author.tooltip}
             />
             <div className="min-w-0 flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5">

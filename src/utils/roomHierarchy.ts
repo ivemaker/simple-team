@@ -96,7 +96,7 @@ export async function resolveRoomBreadcrumbs(
       if (user?.id) {
         const { data: rootRoom } = await supabase
           .from('rooms')
-          .select('id, title, parent_card_id, owner_id')
+          .select('id, title, parent_card_id, owner_id, link_preview_public')
           .eq('owner_id', user.id)
           .is('parent_card_id', null)
           .order('created_at', { ascending: true })
@@ -119,7 +119,7 @@ export async function resolveRoomBreadcrumbs(
       try {
         const { data: rootData } = await supabase
           .from('rooms')
-          .select('id, title, parent_card_id, owner_id')
+          .select('id, title, parent_card_id, owner_id, link_preview_public')
           .eq('id', effectiveRootId)
           .maybeSingle();
         if (rootData) {

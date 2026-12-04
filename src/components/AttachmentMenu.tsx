@@ -1,6 +1,6 @@
 import React, { useEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Image as ImageIcon, FileUp, PenTool, ListTodo, Table } from 'lucide-react';
+import { Image as ImageIcon, FileUp, PenTool, ListTodo, Link2 } from 'lucide-react';
 import { CardPopover } from './CardPopover';
 
 export interface AttachmentMenuProps {
@@ -46,112 +46,94 @@ export const AttachmentMenu: React.FC<AttachmentMenuProps> = ({
 
   if (!isOpen) return null;
 
+  const items: Array<{
+    key: string;
+    id: string;
+    onClick: () => void;
+    iconBg: string;
+    icon: React.ReactNode;
+    title: string;
+    desc: string;
+  }> = [];
+
+  if (onSelectChecklist) {
+    items.push({
+      key: 'checklist',
+      id: `menu-checklist-${idPrefix}`,
+      onClick: onSelectChecklist,
+      iconBg: 'bg-purple-50 text-purple-700',
+      icon: <ListTodo className="w-3.5 h-3.5" />,
+      title: t('attachmentMenu.checklist', 'Checklist'),
+      desc: t('attachmentMenu.checklistDesc', 'To-do list with checkmarks'),
+    });
+  }
+
+  items.push({
+    key: 'media',
+    id: `menu-media-${idPrefix}`,
+    onClick: onSelectMedia,
+    iconBg: 'bg-amber-50 text-amber-700',
+    icon: <ImageIcon className="w-3.5 h-3.5" />,
+    title: t('attachmentMenu.media', 'Media'),
+    desc: t('attachmentMenu.mediaDesc', 'Image, audio or video'),
+  });
+
+  items.push({
+    key: 'file',
+    id: `menu-file-${idPrefix}`,
+    onClick: onSelectFile,
+    iconBg: 'bg-blue-50 text-blue-700',
+    icon: <FileUp className="w-3.5 h-3.5" />,
+    title: t('attachmentMenu.file', 'File'),
+    desc: t('attachmentMenu.fileDesc', 'Any file up to 50 MB'),
+  });
+
+  items.push({
+    key: 'sketch',
+    id: `menu-sketch-${idPrefix}`,
+    onClick: onSelectSketch,
+    iconBg: 'bg-emerald-50 text-emerald-700',
+    icon: <PenTool className="w-3.5 h-3.5" />,
+    title: t('attachmentMenu.sketch', 'Hand-drawn sketch'),
+    desc: t('attachmentMenu.sketchDesc', 'Apple Notes style sketch'),
+  });
+
+  if (onSelectTable) {
+    items.push({
+      key: 'table',
+      id: `menu-table-${idPrefix}`,
+      onClick: onSelectTable,
+      iconBg: 'bg-blue-50 text-blue-700',
+      icon: <Link2 className="w-3.5 h-3.5" />,
+      title: t('attachmentMenu.googleLink', 'Google link'),
+      desc: t('attachmentMenu.googleLinkDesc', 'Docs, Sheets, Slides, Forms, Drive'),
+    });
+  }
+
   const menuItems = (
     <>
-      {/* 1. Media: images, videos, audio */}
-      <button
-        type="button"
-        id={`menu-media-${idPrefix}`}
-        onClick={() => {
-          onClose();
-          onSelectMedia();
-        }}
-        className="w-full px-3 py-2 flex items-start gap-2.5 text-left hover:bg-neutral-50 transition-colors cursor-pointer text-neutral-800"
-      >
-        <div className="w-6 h-6 rounded-lg bg-amber-50 text-amber-700 flex items-center justify-center shrink-0 mt-0.5">
-          <ImageIcon className="w-3.5 h-3.5" />
-        </div>
-        <div className="flex-1 min-w-0">
-          <div className="font-medium text-neutral-900 leading-tight">{t('attachmentMenu.media', 'Media')}</div>
-          <div className="text-[10px] text-neutral-400 mt-0.5 leading-tight">
-            {t('attachmentMenu.mediaDesc', 'Image, audio or video')}
+      {items.map((item, idx) => (
+        <button
+          key={item.key}
+          type="button"
+          id={item.id}
+          onClick={() => {
+            onClose();
+            item.onClick();
+          }}
+          className={`w-full px-3 py-2 flex items-start gap-2.5 text-left hover:bg-neutral-50 transition-colors cursor-pointer text-neutral-800 ${
+            idx > 0 ? 'border-t border-neutral-100' : ''
+          }`}
+        >
+          <div className={`w-6 h-6 rounded-lg ${item.iconBg} flex items-center justify-center shrink-0 mt-0.5`}>
+            {item.icon}
           </div>
-        </div>
-      </button>
-
-      {/* 2. File: any file up to 50MB */}
-      <button
-        type="button"
-        id={`menu-file-${idPrefix}`}
-        onClick={() => {
-          onClose();
-          onSelectFile();
-        }}
-        className="w-full px-3 py-2 flex items-start gap-2.5 text-left hover:bg-neutral-50 transition-colors cursor-pointer text-neutral-800 border-t border-neutral-100"
-      >
-        <div className="w-6 h-6 rounded-lg bg-blue-50 text-blue-700 flex items-center justify-center shrink-0 mt-0.5">
-          <FileUp className="w-3.5 h-3.5" />
-        </div>
-        <div className="flex-1 min-w-0">
-          <div className="font-medium text-neutral-900 leading-tight">{t('attachmentMenu.file', 'File')}</div>
-          <div className="text-[10px] text-neutral-400 mt-0.5 leading-tight">
-            {t('attachmentMenu.fileDesc', 'Any file up to 50 MB')}
+          <div className="flex-1 min-w-0">
+            <div className="font-medium text-neutral-900 leading-tight">{item.title}</div>
+            <div className="text-[10px] text-neutral-400 mt-0.5 leading-tight">{item.desc}</div>
           </div>
-        </div>
-      </button>
-
-      {/* 3. Hand-drawn sketch: Apple Notes style */}
-      <button
-        type="button"
-        id={`menu-sketch-${idPrefix}`}
-        onClick={() => {
-          onClose();
-          onSelectSketch();
-        }}
-        className="w-full px-3 py-2 flex items-start gap-2.5 text-left hover:bg-neutral-50 transition-colors cursor-pointer text-neutral-800 border-t border-neutral-100"
-      >
-        <div className="w-6 h-6 rounded-lg bg-emerald-50 text-emerald-700 flex items-center justify-center shrink-0 mt-0.5">
-          <PenTool className="w-3.5 h-3.5" />
-        </div>
-        <div className="flex-1 min-w-0">
-          <div className="font-medium text-neutral-900 leading-tight">{t('attachmentMenu.sketch', 'Hand-drawn sketch')}</div>
-          <div className="text-[10px] text-neutral-400 mt-0.5 leading-tight">
-            {t('attachmentMenu.sketchDesc', 'Apple Notes style sketch')}
-          </div>
-        </div>
-      </button>
-
-      {/* 4. Checklist */}
-      <button
-        type="button"
-        id={`menu-checklist-${idPrefix}`}
-        onClick={() => {
-          onClose();
-          onSelectChecklist?.();
-        }}
-        className="w-full px-3 py-2 flex items-start gap-2.5 text-left hover:bg-neutral-50 transition-colors cursor-pointer text-neutral-800 border-t border-neutral-100"
-      >
-        <div className="w-6 h-6 rounded-lg bg-purple-50 text-purple-700 flex items-center justify-center shrink-0 mt-0.5">
-          <ListTodo className="w-3.5 h-3.5" />
-        </div>
-        <div className="flex-1 min-w-0">
-          <div className="font-medium text-neutral-900 leading-tight">{t('attachmentMenu.checklist', 'Checklist')}</div>
-          <div className="text-[10px] text-neutral-400 mt-0.5 leading-tight">
-            {t('attachmentMenu.checklistDesc', 'To-do list with checkmarks')}
-          </div>
-        </div>
-      </button>
-
-      {/* 5. Google Sheet Link */}
-      <button
-        type="button"
-        id={`menu-table-${idPrefix}`}
-        onClick={() => {
-          onClose();
-          onSelectTable?.();
-        }}
-        className="w-full px-3 py-2 flex items-start gap-2.5 text-left hover:bg-neutral-50 transition-colors cursor-pointer text-neutral-800 border-t border-neutral-100"
-      >
-        <div className="w-6 h-6 rounded-lg bg-emerald-50 text-emerald-700 flex items-center justify-center shrink-0 mt-0.5">
-          <Table className="w-3.5 h-3.5" />
-        </div>
-        <div className="flex-1 min-w-0">
-          <div className="font-medium text-neutral-900 leading-tight">{t('attachmentMenu.googleSheet', 'Google Sheet link')}</div>
-          <div className="text-[10px] text-neutral-400 mt-0.5 leading-tight">
-            {t('attachmentMenu.googleSheetDesc', 'Import sheet data')}
-          </div>
-        </div>
-      </button>
+        </button>
+      ))}
     </>
   );
 

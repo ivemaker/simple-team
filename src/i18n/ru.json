@@ -298,6 +298,28 @@
     "googleSheetImportTitle": "Импорт Google Таблицы",
     "googleSheetUrlLabel": "Ссылка на таблицу",
     "googleSheetHint": "Поддерживаются стандартные ссылки, ссылки с листами (?gid= или #gid=) и опубликованные таблицы.",
+    "googleLinkImportTitle": "Ссылка Google",
+    "googleLinkUrlLabel": "Ссылка Google",
+    "googleLinkHint": "Документы, Таблицы, Презентации, Формы, Рисунки и Диск.",
+    "googleLinkCommentLabel": "Комментарий (необязательно)",
+    "googleLinkCommentPlaceholder": "Что это за ссылка или зачем она здесь…",
+    "invalidGoogleLink": "Вставьте ссылку на Google Документы, Таблицы, Презентации, Формы, Рисунки или Диск",
+    "googleAttachError": "Не удалось прикрепить ссылку Google",
+    "googleRefreshError": "Не удалось обновить данные из Google",
+    "openInGoogle": "Открыть в Google",
+    "refresh": "Обновить",
+    "googlePrivateBadge": "Закрыт по ссылке",
+    "googlePrivateDesc": "Закрыт — откройте доступ по ссылке",
+    "addingLink": "Добавление ссылки",
+    "googleKind": {
+      "sheet": "Google Таблица",
+      "doc": "Google Документ",
+      "slides": "Google Презентация",
+      "form": "Google Форма",
+      "drawing": "Google Рисунок",
+      "drive_file": "Файл Google Диска",
+      "drive_folder": "Папка Google Диска"
+    },
     "mediaConflictPrompt": "Карточка уже содержит медиа. Как прикрепить?",
     "import": "Импортировать",
     "subtaskBecameItem": "Подзадача стала обычным пунктом (исполнитель и сроки сняты)",
@@ -346,7 +368,9 @@
     "checklist": "Чек-лист",
     "checklistDesc": "Список задач с отметками",
     "googleSheet": "Ссылка на Google Таблицу",
-    "googleSheetDesc": "Импорт данных таблицы"
+    "googleSheetDesc": "Импорт данных таблицы",
+    "googleLink": "Ссылка Google",
+    "googleLinkDesc": "Документы, Таблицы, Презентации, Формы, Диск"
   },
   "rescheduleModal": {
     "title": "Сокращение срока карточки",
@@ -527,7 +551,19 @@
     "leaveRoomConfirmTitle": "Покинуть «{{title}}»?",
     "leaveRoomConfirmMessage": "Вы потеряете доступ, пока вас не пригласят снова.",
     "share": "Поделиться",
-    "members": "Участники"
+    "members": "Участники",
+    "linkPreviewSection": "Превью ссылки",
+    "linkPreviewToggleLabel": "Показывать название и описание в превью ссылок",
+    "linkPreviewHint": "Если включено, название и описание комнаты и её карточек увидит любой, у кого есть ссылка",
+    "linkPreviewStatusOn": "Включено",
+    "linkPreviewStatusOff": "Выключено",
+    "linkPreviewOwnerOnlyHint": "Настройку превью может менять только владелец комнаты",
+    "linkPreviewPrivateTitle": "Комната в SimpleTeam",
+    "linkPreviewPrivateDesc": "Войдите в SimpleTeam, чтобы открыть эту комнату",
+    "linkPreviewRoomDescFallback": "Комната в SimpleTeam",
+    "linkPreviewDemoDisabled": "В демо-режиме настройка превью недоступна",
+    "linkPreviewUpdatedOn": "Превью ссылок включено",
+    "linkPreviewUpdatedOff": "Превью ссылок выключено"
   },
   "tasks": {
     "title": "Мои задачи",
@@ -816,7 +852,18 @@
     "leftRoom": "Вы вышли из комнаты «{{title}}»",
     "movedUp": "Поднято наверх",
     "goAction": "Перейти",
-    "moveUpOnlyOnline": "Перенос на уровень выше доступен только в онлайн-режиме"
+    "moveUpOnlyOnline": "Перенос на уровень выше доступен только в онлайн-режиме",
+    "cardsFitted": "Подогнано под содержимое",
+    "fitError": "Не удалось подогнать размер: {{message}}",
+    "googleLinkAttachError": "Ошибка при прикреплении ссылки Google",
+    "googleLinkCreateError": "Ошибка создания карточки по ссылке Google",
+    "insertedGoogleLinkCount_one": "Вставлена {{count}} ссылка Google",
+    "insertedGoogleLinkCount_few": "Вставлено {{count}} ссылки Google",
+    "insertedGoogleLinkCount_many": "Вставлено {{count}} ссылок Google",
+    "insertedGoogleLinkCount_other": "Вставлено {{count}} ссылки Google",
+    "googleLinkMadeCover": "Ссылка Google сделана обложкой",
+    "googleLinkPutInside": "Ссылка Google положена внутрь",
+    "googleLinkRefreshed": "Данные из Google обновлены"
   },
   "errors": {
     "generic": "Что-то пошло не так",
@@ -865,15 +912,17 @@
     "nicknameTaken": "Этот ник уже занят",
     "nicknameInvalid": "Ник: 3–30 символов, латиница, цифры и _",
     "displayNameTooLong": "Имя слишком длинное (максимум 60 символов)",
-    "avatarInvalidType": "Поддерживаются только изображения JPG, PNG или WebP",
+    "avatarInvalidType": "Поддерживаются только изображения JPG, PNG, WebP или GIF",
     "avatarTooLarge": "Файл слишком большой. Максимум 10 МБ.",
+    "avatarGifTooLarge": "GIF-файл слишком большой. Максимум 3 МБ.",
     "avatarUploadFailed": "Не удалось загрузить аватар",
     "avatarDeleteFailed": "Не удалось удалить аватар",
     "avatarCropFailed": "Не удалось обработать изображение",
     "pingTooManyRecipients": "Можно позвать не более 10 человек за раз",
     "pingRateLimit": "Слишком много сигналов (лимит — 30 в минуту)",
     "pingInvalidSignal": "Неверный тип сигнала",
-    "roomNotFound": "Комната не найдена"
+    "roomNotFound": "Комната не найдена",
+    "ownerOnlyLinkPreview": "Менять превью ссылок может только владелец"
   },
   "mediaPreview": {
     "mb": "МБ",
@@ -935,7 +984,8 @@
     "moveUpListStickerWarning": "Список исчезнет из чек-листа, пункты станут обычными карточками.",
     "moveUpConfirmButton": "Поднять",
     "translateSelected": "Перевести выделенное",
-    "comment": "Комментировать"
+    "comment": "Комментировать",
+    "fitToContent": "Подогнать под содержимое"
   },
   "sketch": {
     "title": "Скетч для карточки",
@@ -1229,13 +1279,16 @@
     "whereToPasteMessage_few": "Карточка «{{title}}» · {{count}} файла",
     "whereToPasteMessage_many": "Карточка «{{title}}» · {{count}} файлов",
     "whereToPasteMessage_other": "Карточка «{{title}}» · {{count}} файла",
+    "whereToPasteLinkMessage": "Карточка «{{title}}» · ссылка Google",
     "asCover": "Обложкой",
     "insideCard": "Внутрь карточки"
   },
   "uploadComment": {
     "titleSingle": "Комментарий к файлу",
     "titleMultiple": "Комментарий к файлам ({{count}})",
+    "titleLink": "Комментарий к ссылке",
     "placeholder": "Что это за файл или зачем он здесь…",
+    "placeholderLink": "Что это за ссылка или зачем она здесь…",
     "hint": "Подскажите, что это и зачем — описание будет точнее",
     "apply": "Применить",
     "skip": "Пропустить"
@@ -1291,8 +1344,8 @@
     "title": "Профиль",
     "subtitle": "Имя, ник и аватар видны другим участникам",
     "avatarLabel": "Аватар",
-    "uploadAvatar": "Загрузить фото",
-    "changeAvatar": "Заменить фото",
+    "uploadAvatar": "Загрузить",
+    "changeAvatar": "Заменить",
     "removeAvatar": "Удалить",
     "uploadingAvatar": "Загрузка…",
     "cropAvatarTitle": "Кадрирование аватара",
@@ -1308,7 +1361,7 @@
     "saved": "Профиль сохранён",
     "avatarUpdated": "Аватар обновлён",
     "avatarRemoved": "Аватар удалён",
-    "avatarSizeHint": "JPG, PNG или WebP, до 10 МБ"
+    "avatarSizeHint": "JPG, PNG, WebP до 10 МБ; GIF до 3 МБ"
   },
   "notifications": {
     "bellTooltip": "Уведомления",
@@ -1406,5 +1459,8 @@
     "releaseRequestToast": "{{name}} просит освободить «{{title}}»",
     "releaseNow": "Освободить",
     "later": "Позже"
+  },
+  "meta": {
+    "defaultTitle": "SimpleTeam — бесконечный холст для команды с ИИ-агентом"
   }
 }

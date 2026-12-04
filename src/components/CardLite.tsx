@@ -2,15 +2,20 @@ import React from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   ArrowUpRight,
+  ClipboardList,
+  File,
   FileText,
   Folder,
   ListTodo,
   Paperclip,
+  PenTool,
+  Presentation,
   Share2,
   Table,
   Volume2,
 } from 'lucide-react';
 import { Card, Label, SharedPinCard, TaskStatus } from '../types';
+import { getGoogleLinkKindFromAttachment } from '../utils/googleLinks';
 import { STATUS_CONFIG } from './TaskStatusPill';
 import { normalizeChecklist } from '../lib/checklistService';
 import {
@@ -114,26 +119,31 @@ const CardLiteComponent: React.FC<CardLiteProps> = ({
     cardMedia = parsedBody.attachments[0];
   }
 
+  const googleLinkKind = cardMedia ? getGoogleLinkKindFromAttachment(cardMedia) : null;
   const isMediaTable = Boolean(
     cardMedia &&
-      (cardMedia.type === 'application/vnd.google-apps.spreadsheet' ||
+      (googleLinkKind === 'sheet' ||
+        cardMedia.type === 'application/vnd.google-apps.spreadsheet' ||
         Boolean(cardMedia.table_snapshot) ||
         cardMedia.url?.includes('docs.google.com/spreadsheets'))
   );
+  const isMediaGoogleLink = Boolean(cardMedia && googleLinkKind && !isMediaTable);
   const isMediaAudio = Boolean(
     cardMedia &&
       !isMediaTable &&
+      !isMediaGoogleLink &&
       (isAudioAttachment(cardMedia) || (cardMedia.type && cardMedia.type.startsWith('audio/')))
   );
   const isMediaImage = Boolean(
-    cardMedia && !isMediaTable && !isMediaAudio && isImageAttachment(cardMedia)
+    cardMedia && !isMediaTable && !isMediaGoogleLink && !isMediaAudio && isImageAttachment(cardMedia)
   );
   const isMediaVideo = Boolean(
-    cardMedia && !isMediaTable && !isMediaAudio && isVideoAttachment(cardMedia)
+    cardMedia && !isMediaTable && !isMediaGoogleLink && !isMediaAudio && isVideoAttachment(cardMedia)
   );
   const isMediaText = Boolean(
     cardMedia &&
       !isMediaTable &&
+      !isMediaGoogleLink &&
       !isMediaAudio &&
       !isMediaImage &&
       !isMediaVideo &&
@@ -146,6 +156,7 @@ const CardLiteComponent: React.FC<CardLiteProps> = ({
   const isMediaPdf = Boolean(
     cardMedia &&
       !isMediaTable &&
+      !isMediaGoogleLink &&
       !isMediaText &&
       (cardMedia.type?.includes('pdf') || cardMedia.name?.toLowerCase().endsWith('.pdf'))
   );
@@ -243,6 +254,23 @@ const CardLiteComponent: React.FC<CardLiteProps> = ({
               <Table className="w-4 h-4 text-emerald-600 shrink-0" />
               <div className="h-2.5 flex-1 max-w-[75%] rounded bg-neutral-200/70" />
             </div>
+          ) : isMediaGoogleLink ? (
+            <div className="px-3 py-2.5 bg-neutral-100/80 flex items-center gap-2">
+              {googleLinkKind === 'doc' ? (
+                <FileText className="w-4 h-4 text-neutral-500 shrink-0" />
+              ) : googleLinkKind === 'slides' ? (
+                <Presentation className="w-4 h-4 text-neutral-500 shrink-0" />
+              ) : googleLinkKind === 'form' ? (
+                <ClipboardList className="w-4 h-4 text-neutral-500 shrink-0" />
+              ) : googleLinkKind === 'drawing' ? (
+                <PenTool className="w-4 h-4 text-neutral-500 shrink-0" />
+              ) : googleLinkKind === 'drive_folder' ? (
+                <Folder className="w-4 h-4 text-neutral-500 shrink-0" />
+              ) : (
+                <File className="w-4 h-4 text-neutral-500 shrink-0" />
+              )}
+              <div className="h-2.5 flex-1 max-w-[75%] rounded bg-neutral-200/80" />
+            </div>
           ) : isMediaAudio ? (
             <div className="px-3 py-2 bg-neutral-100/70 flex items-center gap-2">
               <Volume2 className="w-4 h-4 text-neutral-500 shrink-0" />
@@ -265,11 +293,13 @@ const CardLiteComponent: React.FC<CardLiteProps> = ({
           )}
 
           {/* Under-media filename placeholder bar without text */}
-          <div className="px-3 py-1 bg-neutral-50/90 flex items-center border-t border-neutral-100/60">
-            <div className="h-4 flex items-center w-full">
-              <div className="h-2 w-2/3 rounded bg-neutral-200/70" />
+          {!isMediaGoogleLink && (
+            <div className="px-3 py-1 bg-neutral-50/90 flex items-center border-t border-neutral-100/60">
+              <div className="h-4 flex items-center w-full">
+                <div className="h-2 w-2/3 rounded bg-neutral-200/70" />
+              </div>
             </div>
-          </div>
+          )}
         </div>
       )}
 

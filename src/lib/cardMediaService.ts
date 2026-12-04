@@ -1,5 +1,24 @@
 import { getSupabase } from './supabase';
 import { CardAttachment, RoomPreview, RoomPreviewMediaItem, RoomMemberInfo } from '../types';
+import { isGenericGoogleAttachmentName, parseGoogleLink, GoogleLinkKind } from '../utils/googleLinks';
+
+const GOOGLE_KIND_EN_NAMES: Record<GoogleLinkKind, string> = {
+  sheet: 'Google Sheet',
+  doc: 'Google Doc',
+  slides: 'Google Slides',
+  form: 'Google Form',
+  drawing: 'Google Drawing',
+  drive_file: 'Google Drive File',
+  drive_folder: 'Google Drive Folder',
+};
+
+function resolveAttachmentDisplayName(rawName: string | null | undefined, url: string | null | undefined, defaultName: string): string {
+  const parsed = url ? parseGoogleLink(url) : null;
+  if (parsed && isGenericGoogleAttachmentName(rawName, url)) {
+    return GOOGLE_KIND_EN_NAMES[parsed.kind];
+  }
+  return rawName || defaultName;
+}
 
 export const ATTACHMENT_SELECT_COLUMNS =
   'id, card_id, url, storage_path, content_type, description, description_translations, table_snapshot, snapshot_at, is_processing, created_at';
@@ -25,6 +44,7 @@ export function mapAttachmentRow(row: any, defaultName = 'Attachment'): CardAtta
       fileName = defaultName;
     }
   }
+  fileName = resolveAttachmentDisplayName(fileName, row.url, defaultName);
 
   return {
     id: row.id,
@@ -128,7 +148,11 @@ export async function fetchRoomCardMedia(
         mediaMap[cardId] = {
           id: row.attachment_id || row.id,
           card_id: cardId,
-          name: row.filename || row.name || (row.content_type?.split('/')?.[1] ? `File.${row.content_type.split('/')[1]}` : 'Media'),
+          name: resolveAttachmentDisplayName(
+            row.filename || row.name || (row.content_type?.split('/')?.[1] ? `File.${row.content_type.split('/')[1]}` : 'Media'),
+            row.url,
+            'Media'
+          ),
           url: row.url,
           storagePath: row.storage_path,
           type: row.content_type || row.type || 'application/octet-stream',
@@ -162,7 +186,11 @@ export async function fetchRoomCardMedia(
           mediaMap[row.card_id] = {
             id: row.id,
             card_id: row.card_id,
-            name: row.storage_path ? row.storage_path.split('/').pop() || 'Media' : 'Media',
+            name: resolveAttachmentDisplayName(
+              row.storage_path ? row.storage_path.split('/').pop() || 'Media' : 'Media',
+              row.url,
+              'Media'
+            ),
             url: row.url,
             storagePath: row.storage_path,
             type: row.content_type || 'application/octet-stream',

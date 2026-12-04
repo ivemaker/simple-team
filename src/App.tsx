@@ -11,7 +11,7 @@ import { LoginView } from './components/LoginView';
 import { MemoryMapView } from './components/MemoryMapView';
 import { AdminDashboardView } from './components/AdminDashboardView';
 import type { Session } from '@supabase/supabase-js';
-import { initUserLanguageAfterLogin } from './i18n';
+import i18n, { initUserLanguageAfterLogin } from './i18n';
 import { GlobalToast } from './components/GlobalToast';
 import { savePendingRoomLinkFromUrlIfPresent } from './lib/roomLinks';
 
@@ -73,6 +73,19 @@ export default function App() {
       savePendingRoomLinkFromUrlIfPresent();
     }
   }, [loading, session, offlineDemo]);
+
+  useEffect(() => {
+    const syncDefaultTitle = () => {
+      if (loading || (!session && !offlineDemo) || showAdminScreen || memoryMapRoom) {
+        document.title = i18n.t('meta.defaultTitle');
+      }
+    };
+    syncDefaultTitle();
+    i18n.on('languageChanged', syncDefaultTitle);
+    return () => {
+      i18n.off('languageChanged', syncDefaultTitle);
+    };
+  }, [loading, session, offlineDemo, showAdminScreen, memoryMapRoom]);
 
   const handleSignOut = async () => {
     const supabase = getSupabase();
