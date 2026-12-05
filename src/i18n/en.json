@@ -356,7 +356,22 @@
     "card": "Card",
     "seek": "Seek",
     "showMoreBody": "more",
-    "showLessBody": "less"
+    "showLessBody": "less",
+    "formatLinkUrlPlaceholder": "https://...",
+    "formatLinkDefaultText": "text",
+    "markdownCheatsheetButton": "Markdown cheatsheet (Ctrl/Cmd+/)",
+    "markdownCheatsheetTitle": "Description formatting",
+    "markdownCheatsheetShortcuts": "Shortcuts: Ctrl/Cmd+B bold · Ctrl/Cmd+I italic · Ctrl/Cmd+K link",
+    "markdownCheatsheetBoldSyntax": "**bold**",
+    "markdownCheatsheetItalicSyntax": "*italic*",
+    "markdownCheatsheetStrikeSyntax": "~~strikethrough~~",
+    "markdownCheatsheetCodeSyntax": "`code`",
+    "markdownCheatsheetBulletSyntax": "- list item",
+    "markdownCheatsheetOrderedSyntax": "1. numbered",
+    "markdownCheatsheetQuoteSyntax": "> quote",
+    "markdownCheatsheetHeadingSyntax": "## Heading",
+    "markdownCheatsheetLinkSyntax": "[text](https://…) and bare https://…",
+    "markdownCheatsheetLinkPreview": "[text](https://example.com) · https://example.com"
   },
   "attachmentMenu": {
     "media": "Media",

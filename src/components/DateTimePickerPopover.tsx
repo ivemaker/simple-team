@@ -301,7 +301,11 @@ export const DateTimePickerPopover: React.FC<DateTimePickerProps> = ({
   if (!isOpen) return null;
 
   const content = (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 backdrop-blur-xs p-4 animate-in fade-in duration-150">
+    <div
+      data-card-popover-portal="true"
+      data-no-canvas-zoom="true"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 backdrop-blur-xs p-4 animate-in fade-in duration-150"
+    >
       <div
         ref={popoverRef}
         data-drag-ignore="true"

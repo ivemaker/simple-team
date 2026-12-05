@@ -135,8 +135,15 @@ export const CardPopover: React.FC<CardPopoverProps> = ({
 
     // 1. Outside pointerdown / mousedown
     const handlePointerDownOutside = (e: MouseEvent | PointerEvent | TouchEvent) => {
-      const target = e.target as Node;
+      const target = e.target as Node | null;
+      if (!target) return;
       if (popoverRef.current && popoverRef.current.contains(target)) return;
+      if (
+        target instanceof Element &&
+        target.closest('[data-card-popover="true"], [data-card-popover-portal="true"]')
+      ) {
+        return;
+      }
       const anchorEl = anchorRef instanceof HTMLElement ? anchorRef : anchorRef?.current;
       if (anchorEl && anchorEl.contains(target)) return;
       onClose();
@@ -151,10 +158,21 @@ export const CardPopover: React.FC<CardPopoverProps> = ({
     };
 
     // 3. Pan / Zoom / Scroll
-    const handlePanZoom = () => {
-      if (closeOnPanZoom) {
-        onClose();
+    const handlePanZoom = (e?: Event) => {
+      if (!closeOnPanZoom) return;
+      if (e && (e.type === 'wheel' || e.type === 'scroll')) {
+        const target = e.target;
+        if (target instanceof Node) {
+          if (popoverRef.current?.contains(target)) return;
+          if (
+            target instanceof Element &&
+            target.closest('[data-card-popover="true"], [data-card-popover-portal="true"]')
+          ) {
+            return;
+          }
+        }
       }
+      onClose();
     };
 
     // 4. Card drag / Room change
@@ -217,6 +235,7 @@ export const CardPopover: React.FC<CardPopoverProps> = ({
     <div
       ref={popoverRef}
       data-drag-ignore="true"
+      data-no-canvas-zoom="true"
       data-card-popover="true"
       onPointerDown={(e) => e.stopPropagation()}
       onMouseDown={(e) => e.stopPropagation()}

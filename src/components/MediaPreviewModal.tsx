@@ -33,6 +33,7 @@ import {
 import { getSupabase } from '../lib/supabase';
 import { formatRelativeTime } from '../lib/dateUtils';
 import { TranslatableText } from './TranslatableText';
+import { CardMarkdown } from './CardMarkdown';
 import { PdfViewer } from './PdfViewer';
 
 declare module 'react' {
@@ -567,13 +568,14 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
               {t('mediaPreview.googleFolderHint')}
             </p>
             {activeAtt.description && (
-              <div className="w-full text-xs text-neutral-300 mb-4 px-3.5 py-2.5 text-left bg-neutral-800/70 rounded-lg border border-neutral-700/60 leading-relaxed whitespace-pre-wrap select-text">
+              <div className="w-full text-xs text-neutral-300 mb-4 px-3.5 py-2.5 text-left bg-neutral-800/70 rounded-lg border border-neutral-700/60 leading-relaxed select-text">
                 <TranslatableText
                   kind="attachment"
                   id={activeAtt.id}
                   text={activeAtt.description}
                   translations={activeAtt.description_translations}
                   theme="dark"
+                  renderText={(text) => <CardMarkdown content={text} theme="dark" />}
                 />
               </div>
             )}
@@ -602,13 +604,14 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
                 {isGooglePrivate ? t('mediaPreview.googlePrivateHint') : t('mediaPreview.googleEmbedUnavailable')}
               </p>
               {activeAtt.description && (
-                <div className="w-full text-xs text-neutral-300 mb-4 px-3.5 py-2.5 text-left bg-neutral-800/70 rounded-lg border border-neutral-700/60 leading-relaxed whitespace-pre-wrap max-h-48 overflow-y-auto select-text">
+                <div className="w-full text-xs text-neutral-300 mb-4 px-3.5 py-2.5 text-left bg-neutral-800/70 rounded-lg border border-neutral-700/60 leading-relaxed max-h-48 overflow-y-auto overscroll-contain select-text">
                   <TranslatableText
                     kind="attachment"
                     id={activeAtt.id}
                     text={activeAtt.description}
                     translations={activeAtt.description_translations}
                     theme="dark"
+                    renderText={(text) => <CardMarkdown content={text} theme="dark" />}
                   />
                 </div>
               )}
@@ -677,7 +680,8 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
                   text={activeAtt.description}
                   translations={activeAtt.description_translations}
                   theme="dark"
-                  className="whitespace-pre-wrap select-text"
+                  className="select-text"
+                  renderText={(text) => <CardMarkdown content={text} theme="dark" />}
                 />
               </div>
             )}
@@ -763,7 +767,7 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
             <FileText className="w-14 h-14 text-neutral-400 mb-3" />
             <p className="text-sm font-medium text-neutral-200 mb-1">{activeAtt.name}</p>
             {activeAtt.description ? (
-              <div className="w-full text-xs text-neutral-300 my-3 px-3.5 py-3 text-left bg-neutral-850 rounded-lg border border-neutral-750 leading-relaxed font-sans whitespace-pre-wrap max-h-64 overflow-y-auto select-text">
+              <div className="w-full text-xs text-neutral-300 my-3 px-3.5 py-3 text-left bg-neutral-850 rounded-lg border border-neutral-750 leading-relaxed font-sans max-h-64 overflow-y-auto overscroll-contain select-text">
                 <span className="text-neutral-400 font-medium block mb-1 text-[11px] uppercase tracking-wider">{t('mediaPreview.content')}</span>
                 <TranslatableText
                   kind="attachment"
@@ -771,6 +775,7 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
                   text={activeAtt.description}
                   translations={activeAtt.description_translations}
                   theme="dark"
+                  renderText={(text) => <CardMarkdown content={text} theme="dark" />}
                 />
               </div>
             ) : (

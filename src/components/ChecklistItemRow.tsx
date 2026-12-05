@@ -574,7 +574,7 @@ const ChecklistItemRowComponent: React.FC<ChecklistItemRowProps> = ({
                           {t('checklist.moveTo', { defaultValue: 'Move to…' })}
                         </span>
                       </div>
-                      <div className="overflow-y-auto py-1 flex-1">
+                      <div className="overflow-y-auto overscroll-contain py-1 flex-1">
                         <div className="px-3 py-1 text-[10px] text-neutral-400 uppercase tracking-wider font-medium">
                           {t('checklist.cardLists', { defaultValue: 'Lists in this card' })}
                         </div>
@@ -879,7 +879,7 @@ const ChecklistItemRowComponent: React.FC<ChecklistItemRowProps> = ({
                       placement="bottom"
                       align="start"
                     >
-                      <div className="w-52 max-h-60 overflow-y-auto bg-white/95 backdrop-blur-md rounded-xl border border-neutral-200/90 shadow-xl p-1 flex flex-col gap-0.5 text-xs select-none animate-in fade-in zoom-in-95 duration-100">
+                      <div className="w-52 max-h-60 overflow-y-auto overscroll-contain bg-white/95 backdrop-blur-md rounded-xl border border-neutral-200/90 shadow-xl p-1 flex flex-col gap-0.5 text-xs select-none animate-in fade-in zoom-in-95 duration-100">
                         <div className="px-2 py-1 text-[10px] font-semibold text-neutral-400 uppercase tracking-wider">
                           {t('checklist.setAssignee', { defaultValue: 'Assign person' })}
                         </div>

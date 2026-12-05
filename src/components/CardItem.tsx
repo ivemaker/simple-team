@@ -59,6 +59,13 @@ import {
   RotateCw,
   Link2,
 } from 'lucide-react';
+import { CardMarkdown } from './CardMarkdown';
+import {
+  applyInlineMarkdownFormat,
+  applyLinkMarkdownFormat,
+  sanitizeMarkdownUrl,
+  normalizeUserLinkUrl,
+} from '../utils/markdownFormatting';
 import type { ClaimedCardHolder } from '../hooks/useRoomPresence';
 import { ConfirmDialog } from './ConfirmDialog';
 import { UploadCommentDialog } from './UploadCommentDialog';
@@ -679,6 +686,14 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
   const initialContentRef = useRef({ title: card.title || '', body: parsedMeta.cleanBody });
   const cardRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const bodyEditorRef = useRef<HTMLDivElement>(null);
+  const cheatsheetBtnRef = useRef<HTMLButtonElement>(null);
+  const linkInputRef = useRef<HTMLInputElement>(null);
+  const [isCheatsheetOpen, setIsCheatsheetOpen] = useState(false);
+  const [isLinkPromptOpen, setIsLinkPromptOpen] = useState(false);
+  const [linkInputUrl, setLinkInputUrl] = useState('');
+  const [linkInputError, setLinkInputError] = useState(false);
+  const pendingLinkRangeRef = useRef<{ start: number; end: number }>({ start: 0, end: 0 });
   const attachMenuRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const mediaInputRef = useRef<HTMLInputElement>(null);
@@ -819,7 +834,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
   const expandedBodiesMap = useExpandedBodiesMap(userId);
   const isBodyExpanded = Boolean(expandedBodiesMap[effectiveCardId]);
   const bodyMeasureRef = useRef<HTMLDivElement | null>(null);
-  const bodyTextSpanRef = useRef<HTMLSpanElement | null>(null);
+  const bodyTextSpanRef = useRef<HTMLDivElement | null>(null);
   const [isBodyOverflowing, setIsBodyOverflowing] = useState(false);
 
   const handleToggleBodyExpanded = (e: React.MouseEvent, nextExpanded: boolean) => {
@@ -832,6 +847,9 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
     if (isTranslationRunning || isParentStickerLocked || isClaimed) {
       setIsEditingTitle(false);
       setIsBodyFocused(false);
+      setIsCheatsheetOpen(false);
+      setIsLinkPromptOpen(false);
+      setLinkInputError(false);
       setEditingTitleGroupId(null);
       setIsAttachMenuOpen(false);
       setIsLabelPickerOpen(false);
@@ -1044,6 +1062,91 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
       adjustTextareaHeight(el);
     }
   }, [adjustTextareaHeight]);
+
+  const commitTextareaEdit = useCallback(
+    (nextText: string, nextStart: number, nextEnd: number) => {
+      setProcessingFailed(false);
+      setBody(nextText);
+      notifyLocalCardEdit();
+      previewBodyHeightRef.current = 0;
+      window.requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (el) {
+          el.focus();
+          el.setSelectionRange(nextStart, nextEnd);
+          adjustTextareaHeight(el);
+        }
+      });
+    },
+    [adjustTextareaHeight]
+  );
+
+  const handleApplyBodyFormat = useCallback(
+    (kind: 'bold' | 'italic' | 'strike') => {
+      const el = textareaRef.current;
+      const start = el?.selectionStart ?? body.length;
+      const end = el?.selectionEnd ?? body.length;
+      const marker = kind === 'bold' ? '**' : kind === 'italic' ? '*' : '~~';
+      const res = applyInlineMarkdownFormat(body, start, end, marker);
+      commitTextareaEdit(res.nextText, res.nextStart, res.nextEnd);
+    },
+    [body, commitTextareaEdit]
+  );
+
+  const handleTriggerLinkFormat = useCallback(() => {
+    const el = textareaRef.current;
+    const start = el?.selectionStart ?? body.length;
+    const end = el?.selectionEnd ?? body.length;
+    const selected = body.slice(start, end).trim();
+    const safeSelectedUrl = sanitizeMarkdownUrl(selected);
+    const defaultLabel = t('card.formatLinkDefaultText', 'текст');
+
+    if (safeSelectedUrl) {
+      const res = applyLinkMarkdownFormat(body, start, end, safeSelectedUrl, defaultLabel);
+      setIsLinkPromptOpen(false);
+      setLinkInputError(false);
+      commitTextareaEdit(res.nextText, res.nextStart, res.nextEnd);
+      return;
+    }
+
+    pendingLinkRangeRef.current = { start, end };
+    setLinkInputUrl('');
+    setLinkInputError(false);
+    setIsLinkPromptOpen(true);
+    window.setTimeout(() => {
+      linkInputRef.current?.focus();
+    }, 0);
+  }, [body, commitTextareaEdit, t]);
+
+  const handleConfirmLinkPrompt = useCallback(() => {
+    const normalized = normalizeUserLinkUrl(linkInputUrl);
+    if (!normalized) {
+      setLinkInputError(true);
+      linkInputRef.current?.focus();
+      return;
+    }
+    const { start, end } = pendingLinkRangeRef.current;
+    const defaultLabel = t('card.formatLinkDefaultText', 'текст');
+    const res = applyLinkMarkdownFormat(body, start, end, normalized, defaultLabel);
+    setIsLinkPromptOpen(false);
+    setLinkInputUrl('');
+    setLinkInputError(false);
+    commitTextareaEdit(res.nextText, res.nextStart, res.nextEnd);
+  }, [body, linkInputUrl, commitTextareaEdit, t]);
+
+  const handleCancelLinkPrompt = useCallback(() => {
+    const { start, end } = pendingLinkRangeRef.current;
+    setIsLinkPromptOpen(false);
+    setLinkInputUrl('');
+    setLinkInputError(false);
+    window.requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(start, end);
+      }
+    });
+  }, []);
 
   // Processing state for media description AI generation
   const isMediaProcessing = Boolean(cardMedia?.is_processing);
@@ -4413,8 +4516,12 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                     <FileText className="w-3.5 h-3.5 text-neutral-500 shrink-0" />
                     <span className="truncate">{cardMedia.name || t("card.text")}</span>
                   </div>
-                  <div className="text-[12px] leading-relaxed text-neutral-600 line-clamp-4 break-words whitespace-pre-wrap font-sans">
-                    {displayMediaDescription || cardMedia.name || t("card.textDoc")}
+                  <div className="text-[12px] leading-relaxed text-neutral-600 line-clamp-4 break-words font-sans">
+                    {displayMediaDescription ? (
+                      <CardMarkdown content={displayMediaDescription} />
+                    ) : (
+                      cardMedia.name || t("card.textDoc")
+                    )}
                   </div>
                 </div>
               ) : isMediaGlb ? (
@@ -4883,7 +4990,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
               style={{
                 wordBreak: 'break-word',
                 overflowWrap: 'anywhere',
-                whiteSpace: 'pre-wrap',
+                whiteSpace: 'normal',
                 lineHeight: '20px',
                 minHeight: '20px',
               }}
@@ -4919,11 +5026,11 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                         overflow: 'hidden',
                         wordBreak: 'break-word',
                         overflowWrap: 'anywhere',
-                        whiteSpace: 'pre-wrap',
+                        whiteSpace: 'normal',
                         lineHeight: '20px',
                       }}
                     >
-                      {displayedDescriptionText}
+                      <CardMarkdown content={displayedDescriptionText} inline />
                     </div>
                     {isBodyOverflowing && (
                       <button
@@ -4941,7 +5048,9 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                   </div>
                 ) : (
                   <div className="w-full">
-                    <span ref={bodyTextSpanRef}>{displayedDescriptionText}</span>
+                    <div ref={bodyTextSpanRef} className="w-full">
+                      <CardMarkdown content={displayedDescriptionText} />
+                    </div>
                     {isBodyOverflowing && (
                       <button
                         type="button"
@@ -4949,7 +5058,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                         data-drag-ignore="true"
                         onPointerDown={(e) => e.stopPropagation()}
                         onClick={(e) => handleToggleBodyExpanded(e, false)}
-                        className="inline-flex items-center gap-0.5 ml-1.5 text-[11px] font-medium text-neutral-400 hover:text-neutral-700 cursor-pointer select-none align-baseline"
+                        className="inline-flex items-center gap-0.5 mt-0.5 text-[11px] font-medium text-neutral-400 hover:text-neutral-700 cursor-pointer select-none"
                       >
                         <span>{t('card.showLessBody')}</span>
                         <ChevronUp className="w-3 h-3" />
@@ -4966,6 +5075,9 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
               id={`card-body-preview-${card.id}`}
               data-drag-ignore={isClaimed && canNormallyEdit ? 'true' : undefined}
               onClick={(e) => {
+                if ((e.target as HTMLElement)?.closest('a')) {
+                  return;
+                }
                 if (isClaimed && canNormallyEdit) {
                   e.stopPropagation();
                   onBlockedAction?.(card.id);
@@ -4987,6 +5099,8 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                 }, 10);
               }}
               className={`w-full text-sm text-neutral-600 transition-colors ${
+                isEditable ? 'pr-6 ' : ''
+              }${
                 isClaimed && canNormallyEdit
                   ? 'cursor-not-allowed opacity-85 select-none'
                   : !isEditable || isBodyProcessing
@@ -4996,7 +5110,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
               style={{
                 wordBreak: 'break-word',
                 overflowWrap: 'anywhere',
-                whiteSpace: 'pre-wrap',
+                whiteSpace: 'normal',
                 lineHeight: '20px',
                 minHeight: '20px',
               }}
@@ -5041,11 +5155,11 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                         overflow: 'hidden',
                         wordBreak: 'break-word',
                         overflowWrap: 'anywhere',
-                        whiteSpace: 'pre-wrap',
+                        whiteSpace: 'normal',
                         lineHeight: '20px',
                       }}
                     >
-                      {displayedDescriptionText}
+                      <CardMarkdown content={displayedDescriptionText} inline />
                     </div>
                     {isBodyOverflowing && (
                       <button
@@ -5063,7 +5177,9 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                   </div>
                 ) : (
                   <div className="w-full">
-                    <span ref={bodyTextSpanRef}>{displayedDescriptionText}</span>
+                    <div ref={bodyTextSpanRef} className="w-full">
+                      <CardMarkdown content={displayedDescriptionText} />
+                    </div>
                     {isBodyOverflowing && (
                       <button
                         type="button"
@@ -5071,7 +5187,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                         data-drag-ignore="true"
                         onPointerDown={(e) => e.stopPropagation()}
                         onClick={(e) => handleToggleBodyExpanded(e, false)}
-                        className="inline-flex items-center gap-0.5 ml-1.5 text-[11px] font-medium text-neutral-400 hover:text-neutral-700 cursor-pointer select-none align-baseline"
+                        className="inline-flex items-center gap-0.5 mt-0.5 text-[11px] font-medium text-neutral-400 hover:text-neutral-700 cursor-pointer select-none"
                       >
                         <span>{t('card.showLessBody')}</span>
                         <ChevronUp className="w-3 h-3" />
@@ -5084,34 +5200,209 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
               )}
             </div>
           ) : (
-            <textarea
-              ref={setTextareaRef}
-              id={`card-body-${card.id}`}
-              value={body}
-              autoFocus
-              onChange={(e) => {
-                setProcessingFailed(false);
-                setBody(e.target.value);
-                notifyLocalCardEdit();
-                previewBodyHeightRef.current = 0;
-                adjustTextareaHeight(e.target);
-              }}
-              onBlur={() => {
+            <div
+              ref={bodyEditorRef}
+              data-drag-ignore="true"
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => e.stopPropagation()}
+              onBlur={(e) => {
+                const nextTarget = e.relatedTarget as Node | null;
+                if (nextTarget && bodyEditorRef.current?.contains(nextTarget)) {
+                  return;
+                }
+                setIsCheatsheetOpen(false);
+                setIsLinkPromptOpen(false);
+                setLinkInputError(false);
                 previewBodyHeightRef.current = 0;
                 setIsBodyFocused(false);
                 handleBlur();
               }}
-              placeholder={t("card.descriptionPlaceholder")}
-              style={{
-                wordBreak: 'break-word',
-                overflowWrap: 'anywhere',
-                whiteSpace: 'pre-wrap',
-                lineHeight: '20px',
-                minHeight: '20px',
-                overflowY: 'hidden',
-              }}
-              className="w-full bg-transparent text-sm text-neutral-600 placeholder:text-neutral-300 focus:outline-none resize-none cursor-text select-text shrink-0 p-0 m-0 border-0"
-            />
+              className="w-full flex flex-col gap-1 shrink-0"
+            >
+              {isLinkPromptOpen && (
+                <div className="flex items-center gap-1 px-1.5 py-1 rounded-md bg-neutral-50 border border-neutral-200/90">
+                  <input
+                    ref={linkInputRef}
+                    type="url"
+                    autoFocus
+                    value={linkInputUrl}
+                    onChange={(e) => {
+                      setLinkInputUrl(e.target.value);
+                      if (linkInputError) setLinkInputError(false);
+                    }}
+                    onKeyDown={(e) => {
+                      e.stopPropagation();
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleConfirmLinkPrompt();
+                      } else if (e.key === 'Escape') {
+                        e.preventDefault();
+                        handleCancelLinkPrompt();
+                      }
+                    }}
+                    placeholder={t('card.formatLinkUrlPlaceholder')}
+                    className={`flex-1 min-w-0 bg-white px-1.5 py-0.5 rounded border text-xs text-neutral-800 placeholder:text-neutral-400 focus:outline-none ${
+                      linkInputError
+                        ? 'border-rose-400 focus:border-rose-500'
+                        : 'border-neutral-200 focus:border-neutral-400'
+                    }`}
+                  />
+                  <button
+                    type="button"
+                    tabIndex={-1}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={handleConfirmLinkPrompt}
+                    title={t('common.ok')}
+                    className="p-1 rounded bg-neutral-900 hover:bg-black text-white cursor-pointer shrink-0"
+                  >
+                    <Check className="w-3 h-3" />
+                  </button>
+                  <button
+                    type="button"
+                    tabIndex={-1}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={handleCancelLinkPrompt}
+                    title={t('common.cancel')}
+                    className="p-1 rounded text-neutral-500 hover:bg-neutral-200/70 hover:text-neutral-800 cursor-pointer shrink-0"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </div>
+              )}
+
+              <div className="relative w-full">
+                <textarea
+                  ref={setTextareaRef}
+                  id={`card-body-${card.id}`}
+                  value={body}
+                  autoFocus
+                  onKeyDown={(e) => {
+                    const isMod = e.metaKey || e.ctrlKey;
+                    if (isMod && !e.altKey) {
+                      const code = e.code;
+                      const keyLower = e.key.toLowerCase();
+                      if (!e.shiftKey && (code === 'KeyB' || keyLower === 'b')) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        handleApplyBodyFormat('bold');
+                        return;
+                      }
+                      if (!e.shiftKey && (code === 'KeyI' || keyLower === 'i')) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        handleApplyBodyFormat('italic');
+                        return;
+                      }
+                      if (!e.shiftKey && (code === 'KeyK' || keyLower === 'k')) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        handleTriggerLinkFormat();
+                        return;
+                      }
+                      if (e.shiftKey && (code === 'KeyX' || keyLower === 'x')) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        handleApplyBodyFormat('strike');
+                        return;
+                      }
+                      if (!e.shiftKey && (code === 'Slash' || e.key === '/')) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setIsCheatsheetOpen((prev) => !prev);
+                        return;
+                      }
+                    }
+                  }}
+                  onChange={(e) => {
+                    setProcessingFailed(false);
+                    setBody(e.target.value);
+                    notifyLocalCardEdit();
+                    previewBodyHeightRef.current = 0;
+                    adjustTextareaHeight(e.target);
+                  }}
+                  placeholder={t("card.descriptionPlaceholder")}
+                  style={{
+                    wordBreak: 'break-word',
+                    overflowWrap: 'anywhere',
+                    whiteSpace: 'pre-wrap',
+                    lineHeight: '20px',
+                    minHeight: '20px',
+                    overflowY: 'hidden',
+                  }}
+                  className="block w-full bg-transparent text-sm text-neutral-600 placeholder:text-neutral-300 focus:outline-none resize-none cursor-text select-text shrink-0 pt-0 pl-0 pr-6 pb-0 m-0 border-0"
+                />
+                <button
+                  ref={cheatsheetBtnRef}
+                  type="button"
+                  tabIndex={-1}
+                  aria-label={t('card.markdownCheatsheetButton')}
+                  title={t('card.markdownCheatsheetButton')}
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setIsCheatsheetOpen((prev) => !prev);
+                  }}
+                  className={`absolute right-0 bottom-0.5 w-4 h-4 rounded-full text-[11px] font-semibold leading-none flex items-center justify-center transition-colors cursor-pointer select-none ${
+                    isCheatsheetOpen
+                      ? 'text-neutral-700 bg-neutral-200/80'
+                      : 'text-neutral-300 hover:text-neutral-600 hover:bg-neutral-100/90'
+                  }`}
+                >
+                  ?
+                </button>
+              </div>
+
+              <CardPopover
+                isOpen={isCheatsheetOpen}
+                onClose={() => setIsCheatsheetOpen(false)}
+                anchorRef={cheatsheetBtnRef}
+                placement="auto"
+                align="end"
+                offset={6}
+                closeOnPanZoom={true}
+                closeOnCardDrag={true}
+              >
+                <div
+                  onMouseDown={(e) => e.preventDefault()}
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={(e) => e.stopPropagation()}
+                  className="w-[336px] max-w-[calc(100vw-24px)] bg-white border border-neutral-200 rounded-xl shadow-lg p-2.5 text-xs text-neutral-700 select-none"
+                >
+                  <div className="text-[11px] font-semibold text-neutral-500 mb-1.5 px-1">
+                    {t('card.markdownCheatsheetTitle')}
+                  </div>
+                  <div className="divide-y divide-neutral-100">
+                    {[
+                      { syntax: t('card.markdownCheatsheetBoldSyntax'), preview: t('card.markdownCheatsheetBoldSyntax'), inline: true },
+                      { syntax: t('card.markdownCheatsheetItalicSyntax'), preview: t('card.markdownCheatsheetItalicSyntax'), inline: true },
+                      { syntax: t('card.markdownCheatsheetStrikeSyntax'), preview: t('card.markdownCheatsheetStrikeSyntax'), inline: true },
+                      { syntax: t('card.markdownCheatsheetCodeSyntax'), preview: t('card.markdownCheatsheetCodeSyntax'), inline: true },
+                      { syntax: t('card.markdownCheatsheetBulletSyntax'), preview: t('card.markdownCheatsheetBulletSyntax'), inline: false },
+                      { syntax: t('card.markdownCheatsheetOrderedSyntax'), preview: t('card.markdownCheatsheetOrderedSyntax'), inline: false },
+                      { syntax: t('card.markdownCheatsheetQuoteSyntax'), preview: t('card.markdownCheatsheetQuoteSyntax'), inline: false },
+                      { syntax: t('card.markdownCheatsheetHeadingSyntax'), preview: t('card.markdownCheatsheetHeadingSyntax'), inline: false },
+                      { syntax: t('card.markdownCheatsheetLinkSyntax'), preview: t('card.markdownCheatsheetLinkPreview'), inline: true },
+                    ].map((row, idx) => (
+                      <div
+                        key={idx}
+                        className="grid grid-cols-[minmax(0,1.05fr)_minmax(0,0.95fr)] items-center gap-2 py-1 px-1"
+                      >
+                        <span className="font-mono text-[11px] text-neutral-500 break-words leading-tight">
+                          {row.syntax}
+                        </span>
+                        <div className="text-xs text-neutral-700 min-w-0 pointer-events-none [&_ul]:my-0 [&_ol]:my-0 [&_h2]:my-0 [&_h2]:leading-tight [&_blockquote]:my-0 [&_p]:leading-tight">
+                          <CardMarkdown content={row.preview} inline={row.inline} />
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                  <div className="mt-1.5 pt-1.5 border-t border-neutral-100 px-1 text-[10px] text-neutral-400 leading-snug">
+                    {t('card.markdownCheatsheetShortcuts')}
+                  </div>
+                </div>
+              </CardPopover>
+            </div>
           )}
 
           {/* Checklist Block */}
@@ -5645,7 +5936,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                       placement="bottom"
                       align="start"
                     >
-                      <div className="w-52 max-h-60 overflow-y-auto bg-white/95 backdrop-blur-md rounded-xl border border-neutral-200/90 shadow-xl p-1 flex flex-col gap-0.5 text-xs select-none animate-in fade-in zoom-in-95 duration-100">
+                      <div className="w-52 max-h-60 overflow-y-auto overscroll-contain bg-white/95 backdrop-blur-md rounded-xl border border-neutral-200/90 shadow-xl p-1 flex flex-col gap-0.5 text-xs select-none animate-in fade-in zoom-in-95 duration-100">
                         <div className="px-2 py-1 text-[10px] font-semibold text-neutral-400 uppercase tracking-wider">
                           {t("card.assignTooltip")}
                         </div>

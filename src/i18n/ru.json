@@ -356,7 +356,22 @@
     "card": "Карточка",
     "seek": "Перемотка",
     "showMoreBody": "ещё",
-    "showLessBody": "свернуть"
+    "showLessBody": "свернуть",
+    "formatLinkUrlPlaceholder": "https://...",
+    "formatLinkDefaultText": "текст",
+    "markdownCheatsheetButton": "Шпаргалка по Markdown (Ctrl/Cmd+/)",
+    "markdownCheatsheetTitle": "Форматирование описания",
+    "markdownCheatsheetShortcuts": "Клавиши: Ctrl/Cmd+B жирный · Ctrl/Cmd+I курсив · Ctrl/Cmd+K ссылка",
+    "markdownCheatsheetBoldSyntax": "**жирный**",
+    "markdownCheatsheetItalicSyntax": "*курсив*",
+    "markdownCheatsheetStrikeSyntax": "~~зачёркнутый~~",
+    "markdownCheatsheetCodeSyntax": "`код`",
+    "markdownCheatsheetBulletSyntax": "- пункт списка",
+    "markdownCheatsheetOrderedSyntax": "1. нумерованный",
+    "markdownCheatsheetQuoteSyntax": "> цитата",
+    "markdownCheatsheetHeadingSyntax": "## Заголовок",
+    "markdownCheatsheetLinkSyntax": "[текст](https://…) и просто https://…",
+    "markdownCheatsheetLinkPreview": "[текст](https://example.com) · https://example.com"
   },
   "attachmentMenu": {
     "media": "Медиа",

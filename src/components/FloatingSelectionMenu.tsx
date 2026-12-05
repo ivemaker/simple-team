@@ -302,7 +302,7 @@ export const FloatingSelectionMenu: React.FC<FloatingSelectionMenuProps> = ({
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
       const target = e.target as HTMLElement | null;
-      if (target?.closest?.('[data-card-popover="true"]')) return;
+      if (target?.closest?.('[data-card-popover="true"], [data-card-popover-portal="true"]')) return;
       if (containerRef.current && !containerRef.current.contains(target as Node)) {
         setIsLabelPickerOpen(false);
         setIsStatusMenuOpen(false);
@@ -894,7 +894,7 @@ export const FloatingSelectionMenu: React.FC<FloatingSelectionMenuProps> = ({
                   offset={8}
                   closeOnPanZoom={false}
                 >
-                  <div className="w-48 max-h-60 overflow-y-auto bg-white/95 backdrop-blur-md rounded-xl border border-neutral-200 shadow-xl p-1.5 flex flex-col gap-1 text-xs animate-in fade-in zoom-in-95 duration-100">
+                  <div className="w-48 max-h-60 overflow-y-auto overscroll-contain bg-white/95 backdrop-blur-md rounded-xl border border-neutral-200 shadow-xl p-1.5 flex flex-col gap-1 text-xs animate-in fade-in zoom-in-95 duration-100">
                     <div className="px-2 py-1 text-[10px] font-semibold uppercase text-neutral-400">
                       {t('selectionMenu.taskAssignee')}
                     </div>

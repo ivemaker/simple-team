@@ -94,6 +94,8 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
       className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40 backdrop-blur-xs select-none"
       onClick={onCancel}
       data-confirm-dialog="true"
+      data-card-popover-portal="true"
+      data-no-canvas-zoom="true"
     >
       <div
         className={`w-full ${hasSecondary ? 'max-w-md' : 'max-w-sm'} rounded-2xl bg-white border border-neutral-200/80 shadow-2xl p-5 flex flex-col gap-4 animate-in fade-in zoom-in-95 duration-150`}
@@ -128,7 +130,7 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
                   const next = e.target.value.replace(/\r?\n/g, ' ');
                   setComment(next.slice(0, MAX_CONFIRM_COMMENT_LENGTH));
                 }}
-                className="w-full resize-none bg-transparent px-3 py-2 text-xs text-neutral-900 placeholder:text-neutral-400 focus:outline-none leading-relaxed overflow-y-auto max-h-[120px]"
+                className="w-full resize-none bg-transparent px-3 py-2 text-xs text-neutral-900 placeholder:text-neutral-400 focus:outline-none leading-relaxed overflow-y-auto overscroll-contain max-h-[120px]"
               />
             </div>
             <div className="flex items-start justify-between gap-3">

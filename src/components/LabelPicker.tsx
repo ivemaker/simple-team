@@ -108,7 +108,7 @@ export const LabelPicker: React.FC<LabelPickerProps> = ({
         </button>
       </div>
 
-      <div className="max-h-60 overflow-y-auto flex flex-col gap-0.5 py-0.5">
+      <div className="max-h-60 overflow-y-auto overscroll-contain flex flex-col gap-0.5 py-0.5">
         {/* Clear label option */}
         <button
           type="button"
