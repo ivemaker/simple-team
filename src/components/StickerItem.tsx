@@ -1,7 +1,7 @@
 import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Card, StickerLayout } from '../types';
-import { Palette, ListTodo, Settings2, Check, Plus, Minimize2, Lock, LockOpen, MessageSquare, Star, Link } from 'lucide-react';
+import { Palette, ListTodo, Settings2, Check, Plus, Lock, LockOpen, MessageSquare, Star, Link } from 'lucide-react';
 import { CardPopover } from './CardPopover';
 import { STICKER_HEADER_HEIGHT, STICKER_PADDING } from '../utils/arrangeUnits';
 import { CardTranslationButton } from './CardTranslationButton';
@@ -74,7 +74,6 @@ interface StickerItemProps {
   isColumnEmpty?: boolean;
   isColumnEndDropActive?: boolean;
   externalEditNonce?: number;
-  onFitToContent?: (stickerId: string) => void;
   openCommentsCount?: number;
   onOpenComments?: (cardId: string) => void;
   claimedHolder?: ClaimedCardHolder | null;
@@ -168,7 +167,6 @@ const StickerItemComponent: React.FC<StickerItemProps> = ({
   isColumnEmpty = false,
   isColumnEndDropActive = false,
   externalEditNonce = 0,
-  onFitToContent,
   openCommentsCount = 0,
   onOpenComments,
   claimedHolder = null,
@@ -900,28 +898,6 @@ const StickerItemComponent: React.FC<StickerItemProps> = ({
                         <span>{t('sticker.layoutColumn', 'Column')}</span>
                         {isColumn && <Check className="w-3.5 h-3.5 text-neutral-800 shrink-0" />}
                       </button>
-                      {!isColumn && (
-                        <>
-                          <div className="my-0.5 border-t border-neutral-100" />
-                          <button
-                            type="button"
-                            disabled={memberCards.length === 0}
-                            onClick={() => {
-                              if (memberCards.length === 0) return;
-                              setIsLayoutMenuOpen(false);
-                              onFitToContent?.(card.id);
-                            }}
-                            className={`w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-left transition-colors whitespace-nowrap ${
-                              memberCards.length === 0
-                                ? 'text-neutral-400 cursor-not-allowed opacity-60'
-                                : 'text-neutral-700 hover:bg-neutral-50 cursor-pointer'
-                            }`}
-                          >
-                            <Minimize2 className="w-3.5 h-3.5 shrink-0" />
-                            <span>{t('sticker.fitToContent', 'Fit to content')}</span>
-                          </button>
-                        </>
-                      )}
                     </div>
                   </CardPopover>
                 </div>

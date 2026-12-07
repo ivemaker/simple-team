@@ -140,6 +140,13 @@ export const FloatingSelectionMenu: React.FC<FloatingSelectionMenuProps> = ({
   const assigneeBtnRef = useRef<HTMLButtonElement>(null);
 
   const normalCards = selectedCards.filter((c) => c.type !== 'sticker');
+  const fittableStickers = selectedCards.filter(
+    (c) =>
+      c.type === 'sticker' &&
+      c.sticker_layout !== 'column' &&
+      allCards.some((m) => m.type !== 'sticker' && !m.deleted_at && m.sticker_id === c.id)
+  );
+  const hasFittableSelection = normalCards.length > 0 || fittableStickers.length > 0;
   const isSingleSticker = selectedCards.length === 1 && selectedCards[0].type === 'sticker';
 
   const canRenderSingleSticker =
@@ -407,6 +414,18 @@ export const FloatingSelectionMenu: React.FC<FloatingSelectionMenuProps> = ({
           )}
           {canEdit && (
             <>
+              {hasFittableSelection && onFitCardsToContent && (
+                <button
+                  type="button"
+                  id="btn-fit-selected-cards"
+                  title={t('selectionMenu.fitStickerToContent')}
+                  aria-label={t('selectionMenu.fitStickerToContent')}
+                  onClick={onFitCardsToContent}
+                  className="p-1.5 rounded-lg text-neutral-600 hover:text-neutral-900 hover:bg-neutral-100 transition-colors cursor-pointer"
+                >
+                  <Minimize2 className="w-4 h-4" />
+                </button>
+              )}
               <button
                 type="button"
                 title={t('selectionMenu.duplicate')}
@@ -705,8 +724,8 @@ export const FloatingSelectionMenu: React.FC<FloatingSelectionMenuProps> = ({
             </>
           )}
 
-          {/* Fit to content button (when 1+ normal cards are selected) */}
-          {canEdit && normalCards.length >= 1 && onFitCardsToContent && (
+          {/* Fit to content button (when 1+ fittable items are selected) */}
+          {canEdit && hasFittableSelection && onFitCardsToContent && (
             <button
               type="button"
               id="btn-fit-selected-cards"

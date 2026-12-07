@@ -17,6 +17,7 @@ export const DB_ERROR_MAP: Record<string, string> = {
   'Пункт не связан с карточкой': 'errors.itemNotLinked',
   'Карточка пункта не найдена': 'errors.itemCardNotFound',
   'Список не найден': 'errors.listNotFound',
+  'Список уже есть в этой карточке': 'errors.listAlreadyInCard',
   'Неверный стикер': 'errors.invalidSticker',
   'Неверный режим': 'errors.invalidMode',
   'Неверный статус': 'errors.invalidStatus',

@@ -310,6 +310,105 @@ export async function checklistItemToCard(params: {
   return (data || {}) as ChecklistItemToCardResult;
 }
 
+export interface MoveChecklistListResult {
+  changed?: boolean;
+  list_id?: string;
+  target_card_id?: string;
+  title?: string;
+  sticker_id?: string | null;
+  target_room_id?: string;
+  moved_items?: number;
+}
+
+export interface ChecklistListToCardResult extends MoveChecklistListResult {
+  card_id?: string;
+  card_title?: string;
+}
+
+/**
+ * Move an entire checklist group inside the same card or to another card in the same room.
+ * Calls SQL function move_checklist_list.
+ */
+export async function moveChecklistList(params: {
+  srcCardId: string;
+  listId: string;
+  targetCardId: string;
+  userId?: string | null;
+  position?: number | null;
+  logRoomId?: string | null;
+}): Promise<MoveChecklistListResult> {
+  const supabase = getSupabase();
+  if (!supabase) throw new Error('Supabase client not available');
+
+  let requestingUserId = params.userId;
+  if (!requestingUserId) {
+    try {
+      const { data: { session } } = await supabase.auth.getSession();
+      requestingUserId = session?.user?.id;
+    } catch {}
+  }
+
+  const { data, error } = await supabase.rpc('move_checklist_list', {
+    p_src_card: params.srcCardId,
+    p_list_id: params.listId,
+    p_target_card: params.targetCardId,
+    requesting_user_id: requestingUserId,
+    p_position: params.position !== undefined ? params.position : null,
+    p_log_room: params.logRoomId ?? null,
+  });
+
+  if (error) {
+    console.error('move_checklist_list RPC error:', error);
+    throw error;
+  }
+
+  return (data || {}) as MoveChecklistListResult;
+}
+
+/**
+ * Extract an entire checklist group onto the canvas (or into an unlocked sticker) as a new card.
+ * Calls SQL function checklist_list_to_card.
+ */
+export async function checklistListToCard(params: {
+  srcCardId: string;
+  listId: string;
+  userId?: string | null;
+  posX: number;
+  posY: number;
+  stickerId?: string | null;
+  logRoomId?: string | null;
+  width?: number;
+}): Promise<ChecklistListToCardResult> {
+  const supabase = getSupabase();
+  if (!supabase) throw new Error('Supabase client not available');
+
+  let requestingUserId = params.userId;
+  if (!requestingUserId) {
+    try {
+      const { data: { session } } = await supabase.auth.getSession();
+      requestingUserId = session?.user?.id;
+    } catch {}
+  }
+
+  const { data, error } = await supabase.rpc('checklist_list_to_card', {
+    p_src_card: params.srcCardId,
+    p_list_id: params.listId,
+    requesting_user_id: requestingUserId,
+    p_x: params.posX,
+    p_y: params.posY,
+    p_sticker_id: params.stickerId ?? null,
+    p_log_room: params.logRoomId ?? null,
+    p_width: params.width !== undefined ? params.width : 320,
+  });
+
+  if (error) {
+    console.error('checklist_list_to_card RPC error:', error);
+    throw error;
+  }
+
+  return (data || {}) as ChecklistListToCardResult;
+}
+
 export interface AttachCardsToListResult {
   attached?: number;
 }

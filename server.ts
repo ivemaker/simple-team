@@ -4590,6 +4590,26 @@ SimpleTeam — это бесконечный интерактивный холс
             },
           },
           {
+            name: 'move_checklist',
+            description:
+              'Перенести список (чек-лист) целиком вместе со всеми пунктами: переставить внутри карточки, перенести в другую карточку этой же комнаты или вынести на холст отдельной карточкой («перенеси список целиком», «вынеси список на холст»).',
+            parameters: {
+              type: 'OBJECT',
+              properties: {
+                card_ref: { type: 'STRING', description: "Номер исходной карточки вида 'K1', 'K2'" },
+                card_title: { type: 'STRING', description: 'Название исходной карточки' },
+                card_id: { type: 'STRING', description: 'ID исходной карточки' },
+                list_title: { type: 'STRING', description: 'Название переносимого списка (чек-листа)' },
+                target_card_ref: { type: 'STRING', description: "Номер целевой карточки вида 'K1', 'K2'" },
+                target_card_title: { type: 'STRING', description: 'Название целевой карточки' },
+                target_card_id: { type: 'STRING', description: 'ID целевой карточки' },
+                position: { type: 'INTEGER', description: 'Позиция списка в целевой карточке (с 1; без неё — в конец)' },
+                to_canvas: { type: 'BOOLEAN', description: 'true — вынести список на холст в виде отдельной карточки' },
+              },
+              required: [],
+            },
+          },
+          {
             name: 'cards_to_checklist',
             description:
               'Превратить карточки на холсте в пункты чек-листа целевой карточки («добавь эти карточки в чек-лист»).',
@@ -5244,6 +5264,7 @@ ${knowledgeBaseBlock}
 - Удалить список целиком с пунктами: delete_checklist.
 - Прочитать полное содержимое файла карточки (текст txt/md/csv/json, PDF, таблица): read_file (вызывай, когда нужно реальное содержимое файла, а не только его краткое описание).
 - Перенести пункт чек-листа в другой список, на другую позицию или в другую карточку: move_checklist_item («перенеси пункт»).
+- Перенести список чек-листа целиком в другую карточку, на другую позицию или вынести на холст отдельной карточкой: move_checklist (чтобы перенести список целиком — move_checklist, не переносить пункты по одному).
 - Сделать пункт чек-листа отдельной задачей / комнатой: checklist_item_to_card («сделай пункт отдельной задачей», «вынеси в комнату», mode 'inside' или 'canvas').
 - Превратить карточки на холсте в пункты чек-листа целевой карточки: cards_to_checklist («добавь эти карточки в чек-лист»).
 - Положить карточки внутрь целевой карточки-комнаты: move_cards_into_card («положи внутрь»).
@@ -5944,6 +5965,7 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
             'bulk_update_cards',
             'update_checklist',
             'move_checklist_item',
+            'move_checklist',
             'checklist_item_to_card',
             'cards_to_checklist',
             'move_cards_into_card',
@@ -8011,6 +8033,221 @@ ${cardsContext ? cardsContext : 'Карточки в текущей комнат
                       })
                     );
                   }
+                }
+              }
+            }
+
+            // J3b. move_checklist
+            else if (funcName === 'move_checklist') {
+              const { cards: srcCards, errorReply: srcErr } = await resolveCardsForTool(args, 'move_checklist');
+              if (!srcCards || srcCards.length === 0) {
+                actionReplies.push(srcErr || st(userLang, 'card.not_found_in_room'));
+                continue;
+              }
+              if (srcCards.length > 1) {
+                actionReplies.push(st(userLang, 'action.multiple_cards_specify'));
+                continue;
+              }
+              const srcCard = srcCards[0];
+              const { allowed: srcAllowed, skippedNotice: srcLockedNotice } = await partitionLockedStickerCards(
+                supabase,
+                roomId,
+                [srcCard],
+                userLang
+              );
+              if (srcAllowed.length === 0) {
+                actionReplies.push(srcLockedNotice);
+                continue;
+              }
+
+              let srcGroups: any[] = Array.isArray(srcCard.checklist) ? JSON.parse(JSON.stringify(srcCard.checklist)) : [];
+              if (srcGroups.length > 0 && (!srcGroups[0].items || !Array.isArray(srcGroups[0].items))) {
+                srcGroups = [
+                  {
+                    id: 'group_default',
+                    title: st(userLang, 'format.checklist_1'),
+                    items: srcGroups,
+                  },
+                ];
+              }
+              if (srcGroups.length === 0) {
+                actionReplies.push(
+                  st(userLang, 'checklist.no_lists_on_card', {
+                    title: srcCard.title || st(userLang, 'action.unnamed_card'),
+                  })
+                );
+                continue;
+              }
+
+              let matchedGroup: any = null;
+              if (args.list_title && String(args.list_title).trim()) {
+                const reqTitle = String(args.list_title).trim().toLowerCase();
+                const exactMatches = srcGroups.filter((g: any) => (g.title || '').trim().toLowerCase() === reqTitle);
+                if (exactMatches.length === 1) {
+                  matchedGroup = exactMatches[0];
+                } else if (exactMatches.length > 1) {
+                  actionReplies.push(st(userLang, 'checklist.multiple_exact_lists', { title: args.list_title }));
+                  continue;
+                } else {
+                  const subMatches = srcGroups.filter((g: any) => (g.title || '').toLowerCase().includes(reqTitle));
+                  if (subMatches.length === 1) {
+                    matchedGroup = subMatches[0];
+                  } else if (subMatches.length > 1) {
+                    const listNames = subMatches.map((g: any) => `«${g.title}»`).join(', ');
+                    actionReplies.push(st(userLang, 'checklist.multiple_similar_lists', { lists: listNames }));
+                    continue;
+                  } else {
+                    const available = srcGroups.map((g: any) => `«${g.title || st(userLang, 'format.checklist')}»`).join(', ');
+                    actionReplies.push(
+                      st(userLang, 'checklist.list_not_found', {
+                        title: args.list_title,
+                        cardTitle: srcCard.title || st(userLang, 'action.unnamed_card'),
+                        available,
+                      })
+                    );
+                    continue;
+                  }
+                }
+              } else if (srcGroups.length === 1) {
+                matchedGroup = srcGroups[0];
+              } else {
+                const available = srcGroups.map((g: any) => `«${g.title || st(userLang, 'format.checklist')}»`).join(', ');
+                actionReplies.push(
+                  st(userLang, 'checklist.multiple_lists_specify', {
+                    title: srcCard.title || st(userLang, 'action.unnamed_card'),
+                    available,
+                  })
+                );
+                continue;
+              }
+
+              const origListTitle = matchedGroup.title || st(userLang, 'format.checklist');
+
+              if (args.to_canvas === true) {
+                const posX = Math.round((srcCard.pos_x || 0) + (srcCard.width || 240) + 40);
+                const posY = Math.round(srcCard.pos_y || 0);
+                const { data: rpcRes, error: rpcErr } = await supabase.rpc('checklist_list_to_card', {
+                  p_src_card: srcCard.id,
+                  p_list_id: matchedGroup.id,
+                  requesting_user_id: user.id,
+                  p_x: posX,
+                  p_y: posY,
+                  p_sticker_id: null,
+                  p_log_room: roomId,
+                  p_width: 320,
+                });
+
+                if (rpcErr) {
+                  console.error('checklist_list_to_card RPC error:', rpcErr);
+                  actionReplies.push(st(userLang, 'checklist.move_list_failed', { message: rpcErr.message }));
+                } else {
+                  anyCardCreated = true;
+                  anyCardUpdated = true;
+                  const resObj = (rpcRes || {}) as any;
+                  const newCardId = resObj.card_id || resObj.target_card_id;
+                  if (newCardId) {
+                    lastCreatedCardId = newCardId;
+                    clientActions.push({
+                      type: 'focus',
+                      room_id: roomId,
+                      card_ids: [newCardId],
+                    });
+                  }
+                  const notes =
+                    resObj.title && resObj.title !== origListTitle
+                      ? st(userLang, 'checklist.list_renamed_note', { title: resObj.title })
+                      : '';
+                  actionReplies.push(
+                    st(userLang, 'checklist.move_list_to_canvas', {
+                      listTitle: origListTitle,
+                      cardTitle: resObj.card_title || resObj.title || origListTitle,
+                      notes,
+                    })
+                  );
+                }
+                continue;
+              }
+
+              let targetCard = srcCard;
+              if (args.target_card_ref || args.target_card_title || args.target_card_id) {
+                const targetRes = await resolveCardsForTool(
+                  {
+                    card_ref: args.target_card_ref,
+                    card_title: args.target_card_title,
+                    card_id: args.target_card_id,
+                  },
+                  'move_checklist'
+                );
+                if (!targetRes.cards || targetRes.cards.length === 0) {
+                  actionReplies.push(targetRes.errorReply || st(userLang, 'card.target_not_found'));
+                  continue;
+                }
+                targetCard = targetRes.cards[0];
+                const { allowed: targetAllowed, skippedNotice: targetLockedNotice } = await partitionLockedStickerCards(
+                  supabase,
+                  roomId,
+                  [targetCard],
+                  userLang
+                );
+                if (targetAllowed.length === 0) {
+                  actionReplies.push(targetLockedNotice);
+                  continue;
+                }
+              }
+
+              let pPosition: number | null = null;
+              if (typeof args.position === 'number' && Number.isFinite(args.position) && args.position > 0) {
+                const pos1 = Math.round(args.position);
+                if (targetCard.id === srcCard.id) {
+                  pPosition = Math.min(Math.max(0, pos1 - 1), Math.max(0, srcGroups.length - 1));
+                } else {
+                  const targetGroups = Array.isArray(targetCard.checklist) ? targetCard.checklist : [];
+                  pPosition = Math.min(Math.max(0, pos1 - 1), targetGroups.length);
+                }
+              }
+
+              const { data: rpcRes, error: rpcErr } = await supabase.rpc('move_checklist_list', {
+                p_src_card: srcCard.id,
+                p_list_id: matchedGroup.id,
+                p_target_card: targetCard.id,
+                requesting_user_id: user.id,
+                p_position: pPosition,
+                p_log_room: roomId,
+              });
+
+              if (rpcErr) {
+                console.error('move_checklist_list RPC error:', rpcErr);
+                actionReplies.push(st(userLang, 'checklist.move_list_failed', { message: rpcErr.message }));
+              } else {
+                anyCardUpdated = true;
+                lastTargetCardId = targetCard.id;
+                clientActions.push({
+                  type: 'focus',
+                  room_id: roomId,
+                  card_ids: Array.from(new Set([srcCard.id, targetCard.id])),
+                });
+                const resObj = (rpcRes || {}) as any;
+                const notes =
+                  resObj.title && resObj.title !== origListTitle
+                    ? st(userLang, 'checklist.list_renamed_note', { title: resObj.title })
+                    : '';
+                if (targetCard.id === srcCard.id) {
+                  actionReplies.push(
+                    st(userLang, 'checklist.move_list_same_card', {
+                      listTitle: origListTitle,
+                      cardTitle: srcCard.title || st(userLang, 'action.unnamed_card'),
+                      notes,
+                    })
+                  );
+                } else {
+                  actionReplies.push(
+                    st(userLang, 'checklist.move_list_different_card', {
+                      listTitle: origListTitle,
+                      srcTitle: srcCard.title || st(userLang, 'action.unnamed_card'),
+                      targetTitle: targetCard.title || st(userLang, 'action.unnamed_card'),
+                      notes,
+                    })
+                  );
                 }
               }
             }

@@ -307,6 +307,24 @@ interface CardItemProps {
     isDragging?: boolean;
     target?: any;
   } | null;
+  onStartDragChecklistList?: (
+    e: React.PointerEvent,
+    cardId: string,
+    groupId: string
+  ) => void;
+  activeChecklistListDrag?: {
+    srcCardId: string;
+    groupId: string;
+    isDragging?: boolean;
+    target?: {
+      type: 'list_slot' | 'card' | 'canvas' | 'forbidden';
+      targetCardId?: string;
+      insertIndex?: number;
+      stickerId?: string | null;
+      canvasX?: number;
+      canvasY?: number;
+    } | null;
+  } | null;
   activeCardDragHoverTarget?: {
     type: 'checklist_slot' | 'checklist_header' | 'card_drop_inside';
     targetCardId: string;
@@ -399,6 +417,8 @@ const CardItemComponent: React.FC<CardItemProps> = ({
   isNewlyCreatedRevealing,
   onStartDragChecklistItem,
   activeChecklistDrag,
+  onStartDragChecklistList,
+  activeChecklistListDrag,
   activeCardDragHoverTarget,
   isSemiTransparent,
   isPositionTransitioning,
@@ -1648,6 +1668,12 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
     activeChecklistDrag?.target?.type === 'card' &&
     (activeChecklistDrag.target.targetCardId === card.id ||
       activeChecklistDrag.target.cardId === card.id);
+
+  const isCardTargetOfListDrop = Boolean(
+    activeChecklistListDrag?.isDragging &&
+    activeChecklistListDrag.target?.type === 'card' &&
+    activeChecklistListDrag.target.targetCardId === card.id
+  );
 
   const isCardTargetOfDropInside =
     activeCardDragHoverTarget?.type === 'card_drop_inside' &&
@@ -4090,6 +4116,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
         ref={cardRef}
         id={`card-${card.id}`}
         data-card-item="true"
+        data-card-full="true"
         data-card-id={card.id}
         data-card-shared={variant === 'shared' ? 'true' : 'false'}
         onPointerDown={(e) => {
@@ -4146,7 +4173,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
             : {}),
         }}
         className={`group bg-white rounded-lg border transition-shadow duration-150 flex flex-col select-none touch-none overflow-hidden relative [contain:layout_paint_style] ${
-          isCardTargetOfItemDrop || isCardTargetOfDropInside ? 'ring-2 ring-blue-500 ring-offset-2 border-blue-500 shadow-md ' : ''
+          isCardTargetOfItemDrop || isCardTargetOfDropInside || isCardTargetOfListDrop ? 'ring-2 ring-blue-500 ring-offset-2 border-blue-500 shadow-md ' : ''
         }${
           isHighlighted ? 'card-focus-highlight ' : ''
         }${
@@ -5421,7 +5448,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                 </div>
               )}
 
-              {checklist.map((group) => {
+              {checklist.map((group, gIdx) => {
                 const visibleItems = (group.items || []).filter(
                   (it) =>
                     !it.hidden &&
@@ -5458,12 +5485,45 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                   ? (activeChecklistDrag?.target?.position ?? activeCardDragHoverTarget?.position ?? null)
                   : null;
 
+                const isThisListDragged = Boolean(
+                  activeChecklistListDrag?.isDragging &&
+                    activeChecklistListDrag.srcCardId === card.id &&
+                    activeChecklistListDrag.groupId === group.id
+                );
+                const isListSlotTargetCard = Boolean(
+                  activeChecklistListDrag?.isDragging &&
+                    activeChecklistListDrag.target?.type === 'list_slot' &&
+                    activeChecklistListDrag.target.targetCardId === card.id
+                );
+                const listSlotInsertIndex = isListSlotTargetCard
+                  ? (activeChecklistListDrag?.target?.insertIndex ?? null)
+                  : null;
+                const showListInsertBefore = gIdx === 0 && listSlotInsertIndex === 0;
+                const showListInsertAfter = listSlotInsertIndex === gIdx + 1;
+
+                const canInteractListHandle = Boolean(
+                  onStartDragChecklistList &&
+                    !isTranslationRunning &&
+                    !isParentStickerLocked &&
+                    editingTitleGroupId !== group.id &&
+                    (isEditable ||
+                      (isClaimed &&
+                        (variant === 'shared'
+                          ? accessRole === 'editor' && canEdit !== false
+                          : canNormallyEdit)))
+                );
+
                 return (
                   <div
                     key={group.id}
                     data-checklist-group-container={group.id}
-                    className="flex flex-col gap-1 border-b border-neutral-100/60 pb-1.5 last:border-b-0 [contain:layout_paint_style]"
+                    className={`relative flex flex-col gap-1 border-b border-neutral-100/60 pb-1.5 last:border-b-0 [contain:layout_paint_style] transition-opacity ${
+                      isThisListDragged ? 'opacity-50' : ''
+                    }`}
                   >
+                    {showListInsertBefore && (
+                      <div className="pointer-events-none absolute top-0 left-0 right-0 h-[2px] bg-blue-500 rounded-full z-20" />
+                    )}
                     {/* List Group Header */}
                     <div
                       data-checklist-group-header={group.id}
@@ -5482,7 +5542,32 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                           {isCollapsed ? <ChevronDown className="w-3 h-3" /> : <ChevronUp className="w-3 h-3" />}
                         </button>
 
-                        <ListTodo className="w-3 h-3 text-neutral-400 shrink-0" />
+                        {canInteractListHandle ? (
+                          <button
+                            type="button"
+                            data-drag-ignore="true"
+                            data-checklist-drag-handle="true"
+                            onPointerDown={(e) => {
+                              e.stopPropagation();
+                              if (isClaimed) {
+                                e.preventDefault();
+                                onBlockedAction?.(card.id);
+                                return;
+                              }
+                              onStartDragChecklistList?.(e, card.id, group.id);
+                            }}
+                            className={`p-0.5 rounded shrink-0 transition-colors ${
+                              isClaimed
+                                ? 'text-neutral-300 cursor-not-allowed'
+                                : 'text-neutral-400 hover:text-neutral-700 hover:bg-neutral-100 cursor-grab active:cursor-grabbing'
+                            }`}
+                            title={t("checklist.dragList")}
+                          >
+                            <ListTodo className="w-3 h-3" />
+                          </button>
+                        ) : (
+                          <ListTodo className="w-3 h-3 text-neutral-400 shrink-0" />
+                        )}
 
                         {/* Title: click to edit */}
                         {editingTitleGroupId === group.id ? (
@@ -5729,6 +5814,9 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                           </button>
                         )}
                       </div>
+                    )}
+                    {showListInsertAfter && (
+                      <div className="pointer-events-none absolute bottom-0 left-0 right-0 h-[2px] bg-blue-500 rounded-full z-20" />
                     )}
                   </div>
                 );
