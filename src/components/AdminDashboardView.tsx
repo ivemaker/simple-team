@@ -28,6 +28,7 @@ import {
   Save,
   Check,
   Sparkles,
+  Send,
 } from 'lucide-react';
 
 interface AdminDashboardViewProps {
@@ -75,6 +76,27 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   const [reindexProgress, setReindexProgress] = useState<{ processed: number; remaining: number } | null>(null);
   const [reindexResult, setReindexResult] = useState<{ processed: number; failed: number; remaining: number } | null>(null);
   const [reindexError, setReindexError] = useState<string | null>(null);
+
+  // Telegram Bot & Webhook State
+  const [tgWebhookLoading, setTgWebhookLoading] = useState(false);
+  const [tgWebhookSetting, setTgWebhookSetting] = useState(false);
+  const [tgWebhookError, setTgWebhookError] = useState<string | null>(null);
+  const [tgWebhookSuccess, setTgWebhookSuccess] = useState<string | null>(null);
+  const [tgWebhookUrlInput, setTgWebhookUrlInput] = useState('');
+  const [tgWebhookStatus, setTgWebhookStatus] = useState<{
+    configured: boolean;
+    tokenConfigured: boolean;
+    secretConfigured: boolean;
+    botUsername: string | null;
+    expectedWebhookUrl: string;
+    webhookInfo: {
+      url?: string;
+      pending_update_count?: number;
+      last_error_message?: string;
+      last_error_date?: number;
+    } | null;
+    apiError?: string | null;
+  } | null>(null);
 
   // Knowledge Base State
   const [knowledgeList, setKnowledgeList] = useState<AppKnowledge[]>([]);
@@ -152,6 +174,66 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   const fetchMissingEmbeddingsCount = useCallback(async () => {
     await fetchEmbeddingStatus();
   }, [fetchEmbeddingStatus]);
+
+  const fetchTelegramWebhookStatus = useCallback(async () => {
+    setTgWebhookLoading(true);
+    setTgWebhookError(null);
+    try {
+      const token = sessionToken || (await getSupabase()?.auth.getSession())?.data.session?.access_token;
+      if (!token) return;
+
+      const res = await fetch('/api/admin/telegram/webhook', {
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data?.error || t('admin.serverError', { status: res.status }));
+      }
+      setTgWebhookStatus(data);
+      setTgWebhookUrlInput((prev) =>
+        prev.trim() ? prev : data?.webhookInfo?.url || data?.expectedWebhookUrl || ''
+      );
+    } catch (err: any) {
+      setTgWebhookError(t('admin.telegramWebhookError', { message: err?.message || '' }));
+    } finally {
+      setTgWebhookLoading(false);
+    }
+  }, [sessionToken, t]);
+
+  const handleSetTelegramWebhook = async () => {
+    setTgWebhookSetting(true);
+    setTgWebhookError(null);
+    setTgWebhookSuccess(null);
+    try {
+      const token = sessionToken || (await getSupabase()?.auth.getSession())?.data.session?.access_token;
+      if (!token) {
+        throw new Error(t('admin.sessionMissing'));
+      }
+
+      const res = await fetch('/api/admin/telegram/webhook', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          url: tgWebhookUrlInput.trim() || tgWebhookStatus?.expectedWebhookUrl || undefined,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data?.error || t('admin.serverError', { status: res.status }));
+      }
+      setTgWebhookSuccess(t('admin.telegramWebhookSaved'));
+      await fetchTelegramWebhookStatus();
+    } catch (err: any) {
+      setTgWebhookError(t('admin.telegramWebhookError', { message: err?.message || '' }));
+    } finally {
+      setTgWebhookSetting(false);
+    }
+  };
 
   const handleReindex = async () => {
     setIsReindexing(true);
@@ -260,8 +342,8 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
         setUserUsageList(rows);
       }
 
-      // 3. Fetch missing embeddings count
-      await fetchMissingEmbeddingsCount();
+      // 3. Fetch missing embeddings count & Telegram webhook info
+      await Promise.all([fetchMissingEmbeddingsCount(), fetchTelegramWebhookStatus()]);
     } catch (err: any) {
       console.error('Unexpected error loading admin stats:', err);
       setStatsError(err?.message ? translateDbError(err.message) : t('admin.loadError', { message: '' }));
@@ -269,7 +351,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
       setLoading(false);
       setRefreshing(false);
     }
-  }, [selectedDays, fetchMissingEmbeddingsCount]);
+  }, [selectedDays, fetchMissingEmbeddingsCount, fetchTelegramWebhookStatus]);
 
   useEffect(() => {
     setLoading(true);
@@ -851,6 +933,167 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                   >
                     ✕
                   </button>
+                </div>
+              )}
+            </div>
+
+            {/* Telegram Bot & Webhook Section */}
+            <div className="bg-white rounded-xl border border-neutral-200/80 shadow-xs p-5 space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div className="space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Send className="w-4 h-4 text-sky-600" />
+                    <h3 className="text-sm font-semibold text-neutral-900">
+                      {t('admin.telegramTitle')}
+                    </h3>
+                    {tgWebhookStatus && (
+                      <span
+                        className={`text-[11px] font-medium px-2 py-0.5 rounded-full border ${
+                          tgWebhookStatus.configured
+                            ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                            : 'bg-amber-50 border-amber-200 text-amber-800'
+                        }`}
+                      >
+                        {tgWebhookStatus.configured
+                          ? t('admin.telegramActive')
+                          : t('admin.telegramInactive')}
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs text-neutral-500 leading-relaxed">
+                    {t('admin.telegramDesc')}
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  id="btn-admin-telegram-refresh"
+                  onClick={fetchTelegramWebhookStatus}
+                  disabled={tgWebhookLoading}
+                  className="flex items-center gap-1.5 text-xs font-medium text-neutral-700 bg-neutral-50 hover:bg-neutral-100 border border-neutral-200 px-3 py-1.5 rounded-lg transition-colors cursor-pointer disabled:opacity-50 shrink-0 self-start sm:self-center"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 text-neutral-500 ${tgWebhookLoading ? 'animate-spin' : ''}`} />
+                  <span>{t('admin.refresh')}</span>
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+                <div className="p-3 rounded-lg bg-neutral-50 border border-neutral-200/70">
+                  <div className="text-[11px] text-neutral-500">{t('admin.telegramBotLabel')}</div>
+                  <div className="font-mono font-semibold text-neutral-900 mt-0.5">
+                    {tgWebhookStatus?.botUsername ? `@${tgWebhookStatus.botUsername}` : '—'}
+                  </div>
+                </div>
+                <div className="p-3 rounded-lg bg-neutral-50 border border-neutral-200/70">
+                  <div className="text-[11px] text-neutral-500">{t('admin.telegramTokenLabel')}</div>
+                  <div className="mt-0.5 font-medium">
+                    <span
+                      className={
+                        tgWebhookStatus?.tokenConfigured ? 'text-emerald-700' : 'text-amber-700'
+                      }
+                    >
+                      {tgWebhookStatus?.tokenConfigured
+                        ? t('admin.telegramConfigured')
+                        : t('admin.telegramMissing')}
+                    </span>
+                  </div>
+                </div>
+                <div className="p-3 rounded-lg bg-neutral-50 border border-neutral-200/70">
+                  <div className="text-[11px] text-neutral-500">{t('admin.telegramSecretLabel')}</div>
+                  <div className="mt-0.5 font-medium">
+                    <span
+                      className={
+                        tgWebhookStatus?.secretConfigured ? 'text-emerald-700' : 'text-amber-700'
+                      }
+                    >
+                      {tgWebhookStatus?.secretConfigured
+                        ? t('admin.telegramConfigured')
+                        : t('admin.telegramMissing')}
+                    </span>
+                  </div>
+                </div>
+                <div className="p-3 rounded-lg bg-neutral-50 border border-neutral-200/70">
+                  <div className="text-[11px] text-neutral-500">{t('admin.telegramPendingUpdates')}</div>
+                  <div className="font-mono font-semibold text-neutral-900 mt-0.5">
+                    {typeof tgWebhookStatus?.webhookInfo?.pending_update_count === 'number'
+                      ? formatNumber(tgWebhookStatus.webhookInfo.pending_update_count)
+                      : '0'}
+                  </div>
+                </div>
+              </div>
+
+              <div className="space-y-1 text-xs">
+                <div className="text-[11px] text-neutral-500">{t('admin.telegramCurrentWebhook')}</div>
+                <div className="font-mono text-[11px] px-3 py-2 rounded-lg bg-neutral-50 border border-neutral-200/70 text-neutral-800 break-all">
+                  {tgWebhookStatus?.webhookInfo?.url || t('admin.telegramWebhookNotSet')}
+                </div>
+              </div>
+
+              {tgWebhookStatus?.webhookInfo?.last_error_message && (
+                <div className="p-3 rounded-lg bg-amber-50 border border-amber-200 text-amber-900 text-xs flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                  <div>
+                    <span className="font-semibold">{t('admin.telegramLastError')}: </span>
+                    <span className="font-mono text-[11px]">
+                      {tgWebhookStatus.webhookInfo.last_error_message}
+                    </span>
+                  </div>
+                </div>
+              )}
+
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-end gap-2">
+                <div className="flex-1">
+                  <label
+                    htmlFor="input-admin-telegram-webhook-url"
+                    className="block text-[11px] font-medium text-neutral-500 mb-1"
+                  >
+                    {t('admin.telegramWebhookUrlLabel')}
+                  </label>
+                  <input
+                    id="input-admin-telegram-webhook-url"
+                    type="url"
+                    value={tgWebhookUrlInput}
+                    onChange={(e) => setTgWebhookUrlInput(e.target.value)}
+                    placeholder={tgWebhookStatus?.expectedWebhookUrl || 'https://.../api/telegram/webhook'}
+                    className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-neutral-200 bg-white text-neutral-900 focus:outline-none focus:ring-1 focus:ring-neutral-400"
+                  />
+                </div>
+                <button
+                  type="button"
+                  id="btn-admin-telegram-set-webhook"
+                  onClick={handleSetTelegramWebhook}
+                  disabled={
+                    tgWebhookSetting ||
+                    !tgWebhookStatus?.tokenConfigured ||
+                    !tgWebhookStatus?.secretConfigured
+                  }
+                  className="flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-neutral-900 hover:bg-neutral-800 text-white text-xs font-medium shadow-xs transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed shrink-0"
+                >
+                  {tgWebhookSetting ? (
+                    <>
+                      <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                      <span>{t('admin.telegramSettingWebhook')}</span>
+                    </>
+                  ) : (
+                    <>
+                      <Send className="w-3.5 h-3.5" />
+                      <span>{t('admin.telegramSetWebhook')}</span>
+                    </>
+                  )}
+                </button>
+              </div>
+
+              {tgWebhookSuccess && (
+                <div className="p-3 rounded-lg bg-emerald-50/80 border border-emerald-200/80 text-emerald-900 text-xs flex items-center gap-2">
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                  <span>{tgWebhookSuccess}</span>
+                </div>
+              )}
+
+              {(tgWebhookError || tgWebhookStatus?.apiError) && (
+                <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-red-800 text-xs flex items-center gap-2">
+                  <AlertOctagon className="w-4 h-4 text-red-600 shrink-0" />
+                  <span>{tgWebhookError || tgWebhookStatus?.apiError}</span>
                 </div>
               )}
             </div>

@@ -1,0 +1,368 @@
+import crypto from 'crypto';
+import express, { Router } from 'express';
+import { getSupabaseAdmin, requireOwnerAdmin, requireUser } from '../supabase';
+import { sleep } from '../gemini';
+import { processTelegramUpdate } from './bot';
+import { callTelegramApi, getBotInfoCached } from './rawApi';
+import { cleanupOldUpdates, flushTelegramOutbox } from './outbox';
+
+function safeSecretMatch(provided: string | undefined, expected: string | undefined): boolean {
+  const a = (provided || '').trim();
+  const b = (expected || '').trim();
+  if (!a || !b) return false;
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function buildExpectedTelegramWebhookUrl(req: express.Request): string {
+  const envAppUrl = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
+  if (envAppUrl && envAppUrl !== 'MY_APP_URL' && /^https?:\/\//i.test(envAppUrl)) {
+    return `${envAppUrl}/api/telegram/webhook`;
+  }
+  const host = req.get('x-forwarded-host') || req.get('host') || 'localhost:3000';
+  const rawProto = (req.get('x-forwarded-proto') || req.protocol || 'https').split(',')[0].trim();
+  const proto = host.startsWith('localhost') || host.startsWith('127.0.0.1') ? rawProto : 'https';
+  return `${proto}://${host}/api/telegram/webhook`;
+}
+
+async function acquireChatLock(
+  supabase: ReturnType<typeof getSupabaseAdmin>,
+  chatId: number,
+  lockToken: string
+): Promise<boolean> {
+  const tryRpcOnce = async (): Promise<boolean> => {
+    const variants: Array<Record<string, any>> = [
+      { p_chat_id: chatId, p_lock_token: lockToken, p_ttl_seconds: 90 },
+      { p_chat_id: chatId, p_lock_token: lockToken, p_ttl: 90 },
+      { p_chat_id: chatId, p_lock_token: lockToken },
+    ];
+    for (const args of variants) {
+      const { data, error } = await supabase.rpc('tg_acquire_chat_lock', args);
+      if (!error) {
+        if (typeof data === 'boolean') return data;
+        if (data && typeof data === 'object' && 'acquired' in data) return Boolean((data as any).acquired);
+        return Boolean(data);
+      }
+      if (error.code !== 'PGRST202') {
+        console.warn('tg_acquire_chat_lock error:', error.message);
+        return false;
+      }
+    }
+    return false;
+  };
+
+  const deadline = Date.now() + 15_000;
+  while (Date.now() <= deadline) {
+    const ok = await tryRpcOnce();
+    if (ok) return true;
+    await sleep(200);
+  }
+  return false;
+}
+
+async function releaseChatLock(
+  supabase: ReturnType<typeof getSupabaseAdmin>,
+  chatId: number,
+  lockToken: string
+): Promise<void> {
+  try {
+    const { error } = await supabase.rpc('tg_release_chat_lock', {
+      p_chat_id: chatId,
+      p_lock_token: lockToken,
+    });
+    if (error) {
+      console.warn('tg_release_chat_lock warning:', error.message);
+    }
+  } catch (err: any) {
+    console.warn('tg_release_chat_lock exception:', err?.message || err);
+  }
+}
+
+export function createTelegramRouter(): Router {
+  const router = express.Router();
+
+  router.post('/api/telegram/webhook', async (req, res) => {
+    try {
+      const providedSecret = req.get('x-telegram-bot-api-secret-token');
+      const expectedSecret = process.env.TELEGRAM_WEBHOOK_SECRET;
+      if (!safeSecretMatch(providedSecret, expectedSecret)) {
+        return res.status(403).json({ error: 'Forbidden' });
+      }
+
+      const update = req.body;
+      const updateId = update?.update_id;
+      if (typeof updateId !== 'number' || !Number.isFinite(updateId)) {
+        return res.status(400).json({ error: 'Invalid update_id' });
+      }
+
+      const supabase = getSupabaseAdmin();
+      const { error: insertErr } = await supabase
+        .from('tg_updates')
+        .insert({
+          update_id: updateId,
+          status: 'processing',
+          received_at: new Date().toISOString(),
+        });
+
+      if (insertErr) {
+        if (insertErr.code === '23505') {
+          return res.status(200).json({ ok: true, duplicate: true });
+        }
+        console.error('tg_updates insert error:', insertErr);
+        return res.status(500).json({ ok: false, error: insertErr.message });
+      }
+
+      const rawChatId =
+        update?.message?.chat?.id ??
+        update?.edited_message?.chat?.id ??
+        update?.callback_query?.message?.chat?.id ??
+        null;
+      const chatId = typeof rawChatId === 'number' && Number.isFinite(rawChatId) ? rawChatId : null;
+      const lockToken = crypto.randomUUID();
+      let lockAcquired = false;
+
+      if (chatId !== null) {
+        lockAcquired = await acquireChatLock(supabase, chatId, lockToken);
+        if (!lockAcquired) {
+          await supabase.from('tg_updates').delete().eq('update_id', updateId);
+          return res.status(503).json({ ok: false, error: 'Chat lock timeout' });
+        }
+      }
+
+      try {
+        await processTelegramUpdate(update);
+        await supabase
+          .from('tg_updates')
+          .update({
+            status: 'done',
+            finished_at: new Date().toISOString(),
+          })
+          .eq('update_id', updateId);
+      } catch (procErr: any) {
+        console.error('processTelegramUpdate error:', procErr);
+        await supabase
+          .from('tg_updates')
+          .update({
+            status: 'error',
+            error: String(procErr?.message || procErr || 'Unknown error').slice(0, 1000),
+            finished_at: new Date().toISOString(),
+          })
+          .eq('update_id', updateId);
+      } finally {
+        if (chatId !== null && lockAcquired) {
+          await releaseChatLock(supabase, chatId, lockToken);
+        }
+      }
+
+      return res.status(200).json({ ok: true });
+    } catch (err: any) {
+      console.error('POST /api/telegram/webhook error:', err);
+      return res.status(500).json({ ok: false, error: err?.message || 'Internal error' });
+    }
+  });
+
+  router.post('/api/telegram/flush', async (req, res) => {
+    try {
+      const headerSecret = req.get('x-telegram-cron-secret');
+      const authHeader = req.get('authorization');
+      const bearerSecret =
+        authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : undefined;
+      const expectedSecret = process.env.TELEGRAM_CRON_SECRET;
+
+      if (
+        !safeSecretMatch(headerSecret, expectedSecret) &&
+        !safeSecretMatch(bearerSecret, expectedSecret)
+      ) {
+        return res.status(403).json({ error: 'Forbidden' });
+      }
+
+      const limit =
+        typeof req.body?.limit === 'number' && req.body.limit > 0 && req.body.limit <= 200
+          ? Math.floor(req.body.limit)
+          : 50;
+
+      const stats = await flushTelegramOutbox(limit);
+      const cleanedUpdates = await cleanupOldUpdates();
+
+      return res.json({
+        ok: true,
+        ...stats,
+        cleanedUpdates,
+      });
+    } catch (err: any) {
+      console.error('POST /api/telegram/flush error:', err);
+      return res.status(500).json({ ok: false, error: err?.message || 'Flush failed' });
+    }
+  });
+
+  router.get('/api/telegram/status', async (req, res) => {
+    try {
+      const auth = await requireUser(req, res);
+      if (!auth) return;
+
+      const { user, supabase } = auth;
+      const [{ data: tgAcc }, { data: profile }, botInfo] = await Promise.all([
+        supabase.from('tg_accounts').select('*').eq('user_id', user.id).maybeSingle(),
+        supabase.from('profiles').select('timezone').eq('id', user.id).maybeSingle(),
+        getBotInfoCached(),
+      ]);
+
+      return res.json({
+        linked: Boolean(tgAcc),
+        tg_user_id: tgAcc?.tg_user_id ?? null,
+        username: tgAcc?.tg_username ?? tgAcc?.username ?? null,
+        first_name: tgAcc?.tg_first_name ?? tgAcc?.first_name ?? null,
+        blocked_at: tgAcc?.blocked_at ?? null,
+        inbox_card_id: tgAcc?.inbox_card_id ?? null,
+        linked_at: tgAcc?.linked_at ?? tgAcc?.created_at ?? null,
+        timezone: profile?.timezone ?? null,
+        botUsername: botInfo?.username ?? null,
+      });
+    } catch (err: any) {
+      console.error('GET /api/telegram/status error:', err);
+      return res.status(500).json({ error: 'Failed to load Telegram status' });
+    }
+  });
+
+  router.post('/api/telegram/link-code', async (req, res) => {
+    try {
+      const auth = await requireUser(req, res);
+      if (!auth) return;
+
+      const { user, supabase } = auth;
+      const { error: delUnusedErr } = await supabase
+        .from('tg_link_codes')
+        .delete()
+        .eq('user_id', user.id)
+        .is('used_at', null);
+
+      if (delUnusedErr) {
+        await supabase.from('tg_link_codes').delete().eq('user_id', user.id);
+      }
+
+      const code = crypto.randomBytes(8).toString('hex');
+      const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+
+      const { error: insErr } = await supabase.from('tg_link_codes').insert({
+        code,
+        user_id: user.id,
+        expires_at: expiresAt,
+      });
+
+      if (insErr) {
+        console.error('tg_link_codes insert error:', insErr);
+        return res.status(500).json({ error: insErr.message || 'Failed to generate Telegram link code' });
+      }
+
+      const botInfo = await getBotInfoCached();
+      const botUsername = botInfo?.username ?? null;
+      const deepLink = botUsername ? `https://t.me/${botUsername}?start=link_${code}` : null;
+
+      return res.json({
+        code,
+        expires_at: expiresAt,
+        botUsername,
+        deepLink,
+      });
+    } catch (err: any) {
+      console.error('POST /api/telegram/link-code error:', err);
+      return res.status(500).json({ error: err?.message || 'Failed to generate Telegram link code' });
+    }
+  });
+
+  router.post('/api/telegram/unlink', async (req, res) => {
+    try {
+      const auth = await requireUser(req, res);
+      if (!auth) return;
+
+      const { user, supabase } = auth;
+      await supabase.from('tg_outbox').delete().eq('user_id', user.id);
+      await supabase.from('tg_link_codes').delete().eq('user_id', user.id);
+      await supabase.from('tg_accounts').delete().eq('user_id', user.id);
+
+      return res.json({ unlinked: true });
+    } catch (err: any) {
+      console.error('POST /api/telegram/unlink error:', err);
+      return res.status(500).json({ error: err?.message || 'Failed to unlink Telegram' });
+    }
+  });
+
+  router.get('/api/admin/telegram/webhook', async (req, res) => {
+    try {
+      const admin = await requireOwnerAdmin(req, res);
+      if (!admin) return;
+
+      const tokenConfigured = Boolean(process.env.TELEGRAM_BOT_TOKEN?.trim());
+      const secretConfigured = Boolean(process.env.TELEGRAM_WEBHOOK_SECRET?.trim());
+      const expectedWebhookUrl = buildExpectedTelegramWebhookUrl(req);
+
+      let botInfo = null;
+      let webhookInfo: any = null;
+      let apiError: string | null = null;
+
+      if (tokenConfigured) {
+        botInfo = await getBotInfoCached();
+        try {
+          webhookInfo = await callTelegramApi('getWebhookInfo');
+        } catch (err: any) {
+          apiError = err?.message || 'Failed to fetch getWebhookInfo';
+        }
+      }
+
+      return res.json({
+        configured: Boolean(tokenConfigured && secretConfigured && webhookInfo?.url),
+        tokenConfigured,
+        secretConfigured,
+        botUsername: botInfo?.username ?? null,
+        expectedWebhookUrl,
+        webhookInfo,
+        apiError,
+      });
+    } catch (err: any) {
+      console.error('GET /api/admin/telegram/webhook error:', err);
+      return res.status(500).json({ error: err?.message || 'Failed to inspect Telegram webhook' });
+    }
+  });
+
+  router.post('/api/admin/telegram/webhook', async (req, res) => {
+    try {
+      const admin = await requireOwnerAdmin(req, res);
+      if (!admin) return;
+
+      const token = process.env.TELEGRAM_BOT_TOKEN?.trim();
+      const webhookSecret = process.env.TELEGRAM_WEBHOOK_SECRET?.trim();
+      if (!token) {
+        return res.status(400).json({ error: 'TELEGRAM_BOT_TOKEN is not configured' });
+      }
+      if (!webhookSecret) {
+        return res.status(400).json({ error: 'TELEGRAM_WEBHOOK_SECRET is not configured' });
+      }
+
+      const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+      const targetUrl = rawUrl || buildExpectedTelegramWebhookUrl(req);
+      if (!/^https:\/\//i.test(targetUrl)) {
+        return res.status(400).json({ error: 'Webhook URL must start with https://' });
+      }
+
+      const setResult = await callTelegramApi('setWebhook', {
+        url: targetUrl,
+        secret_token: webhookSecret,
+        allowed_updates: ['message', 'edited_message', 'callback_query'],
+      });
+      const webhookInfo = await callTelegramApi('getWebhookInfo');
+
+      return res.json({
+        ok: true,
+        result: setResult,
+        webhookInfo,
+      });
+    } catch (err: any) {
+      console.error('POST /api/admin/telegram/webhook error:', err);
+      return res.status(500).json({ error: err?.message || 'Failed to set Telegram webhook' });
+    }
+  });
+
+  return router;
+}

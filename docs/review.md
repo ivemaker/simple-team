@@ -1,0 +1,113 @@
+# SimpleTeam — архитектурный обзор (Этап 0, шаги 0.1–0.3)
+
+Актуальная версия клиента: `0.19.1` (`src/version.ts`).
+
+## Стек
+
+- **Frontend:** React 19, TypeScript, Vite, Tailwind CSS (`src/`).
+- **Backend:** Express (`server.ts`, порт `3000`), сборка production-сервера через `esbuild` в `dist/server.cjs` (CommonJS).
+- **БД и авторизация:** Supabase (PostgreSQL, RPC-функции, публичный бакет Storage `attachments`, Auth).
+- **ИИ-сервисы:** Gemini REST API (`gemini-3.5-flash-lite`, `gemini-embedding-001`).
+- **Telegram-интеграция:** `grammy` (webhook-режим) + прямой клиент Bot API (`fetch`) и очередь исходящих `tg_outbox`.
+
+## Переменные окружения (`.env.example`)
+
+Серверные секреты (без префикса `VITE_`):
+- `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY` — доступ сервера к Supabase.
+- `GEMINI_API_KEY`, `GEMINI_API_KEY_AGENTS` — ключи Gemini API.
+- `TELEGRAM_BOT_TOKEN` — токен бота Telegram (при отсутствии сервер стартует в обычном режиме, а вебхук/админка сообщают, что токен не настроен).
+- `TELEGRAM_WEBHOOK_SECRET` — секрет заголовка `X-Telegram-Bot-Api-Secret-Token` для `POST /api/telegram/webhook`.
+- `TELEGRAM_CRON_SECRET` — секрет (`X-Telegram-Cron-Secret` или `Authorization: Bearer ...`) для `POST /api/telegram/flush`.
+- `APP_URL` — базовый URL сервера для формирования ссылок и ожидаемого Webhook URL.
+
+## Модульная архитектура сервера (`server/`)
+
+Серверная бизнес-логика вынесена из `server.ts` в независимые модули без циклических зависимостей. Модули `server/gemini.ts`, `server/services/attachments.ts`, `server/services/agentCore.ts` и `server/telegram/*` не импортируют `express`.
+
+### `server/supabase.ts`
+- `getSupabaseAdmin()`, `getSupabaseAdminSafe()` — ленивая инициализация admin-клиента Supabase по переменным окружения (`SUPABASE_URL` / `VITE_SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`).
+- `getUserLang(userId)`, `invalidateUserLangCache(userId)` — определение языка пользователя (`ru` / `en`) с кэшем в памяти на 5 минут.
+- `requireUser(req, res)`, `requireOwnerAdmin(req, res)` — проверка Bearer JWT и прав доступа администратора/владельца для Express-эндпоинтов.
+- `canEditCard(cardId, userId, supabaseClient?)` — проверка прав редактирования карточки через RPC `user_can_edit_room`.
+- `ensureStorageBucket()` — проверка, создание и обновление публичного бакета `attachments` в Supabase Storage (`public: true`, `fileSizeLimit: 52428800`, `allowedMimeTypes: null`).
+
+### `server/gemini.ts`
+- `geminiPost(...)` — очередь запросов к Gemini REST API с минимальным интервалом между вызовами и экспоненциальным backoff при `429` / `503`.
+- `logAiUsage(entry)` — асинхронное логирование токенов и расчётной стоимости в таблицу `ai_usage_log` с поддержкой канала `channel: 'web' | 'telegram'`.
+- `embedText(...)`, `updateCardEmbedding(...)`, `refreshEmbeddings(...)` — генерация и обновление 768-мерных эмбеддингов карточек.
+- `generateAgentReply(...)` — вызов модели ИИ-агента с передачей `tools` и обработкой ответа.
+
+### `server/services/attachments.ts`
+- Обработка вложений карточек и чата (`uploadCardAttachmentBuffer`, `describeAttachmentWithTitle`, `describeAttachment`, `transcribeAudioVerbatimWithTitle`, `transcribeVoiceMessage`, `transcribeCardAudioWithTitle`).
+- Импорт и обработка таблиц (`.xlsx`/`.csv`) и Google-ссылок (Docs, Sheets, Slides, Drive) через `attachGoogleLinkForUser`, `processGoogleLinkAttachment`, `generateTableSummaryWithGemini`.
+- Суммаризация при объединении карточек (`summarizeMergedCard`) и привязка вложений из чата (`linkChatAttachmentToCard`).
+
+### `server/services/agentCore.ts`
+- `runRoomAgentTurn(params)` — основной цикл ИИ-агента комнаты: сбор контекста (`K1..Kn` карточки, `S1..Sn` стикеры, `M1..Mn` чанки памяти, комментарии, вложения), семантический поиск (`match_cards`), вызов инструментов Gemini, система подтверждений (`pendingConfirmations`) и возврат `client_actions`.
+- `triggerCompression(roomId, userId?, channel?)` — рекурсивная компрессия истории чата и чанков памяти (`memory_chunks`) по уровням.
+- `embedCardForUser(params)` — пересчёт векторного эмбеддинга карточки с проверкой прав доступа пользователя.
+
+### `server/telegram/` (Этап 0, шаг 0.2)
+- `server/telegram/rawApi.ts`:
+  - `callTelegramApi(method, payload?)` — прямой вызов Telegram Bot API (`fetch`) с таймаутом и разбором ошибок (`403`, `429` с `parameters.retry_after`).
+  - `getBotInfoCached()` — получение и кэширование `{ id, username, first_name }` (`getMe`) на 1 час со сбросом при ошибке или смене токена.
+- `server/telegram/inbox.ts`:
+  - `ensureUserInboxRoom(userId, lang)` — гарантирует наличие корневой комнаты пользователя и вложенной комнаты «Входящие» / «Inbox» с привязкой `tg_accounts.inbox_card_id`.
+- `server/telegram/outbox.ts`:
+  - `enqueueTelegramOutbox(...)` — добавление исходящего сообщения в `tg_outbox` (`status: 'pending'`).
+  - `flushTelegramOutbox(limit = 50)` — отправка очереди с соблюдением лимитов (~30/сек глобально и ~1050 мс на чат), обработкой `403` (блокировка бота -> `tg_accounts.blocked_at`, `status: 'canceled'`) и `429`/временных сбоев (backoff до 5 попыток -> `'failed'`).
+  - `cleanupOldUpdates()` — удаление записей `tg_updates` старше 7 дней.
+- `server/telegram/bot.ts`:
+  - Ленивая инициализация `Bot` (`grammy`) через `bot.init()` и экспорт `processTelegramUpdate(update)`.
+  - Команды `/start` (привязка по `link_<code>` через `tg_link_account_by_code`, проверка групповых чатов, создание «Входящих», выбор часового пояса inline-кнопками), `/help`, `/unlink`, inline-callback выбора часового пояса (`tz:*` -> `profiles.timezone`) и Stage 0 ответы в ЛС.
+  - Тестовые хелперы `resetTelegramBotForTests()` и `setTelegramBotApiTransformerForTests()` для перехвата вызовов `bot.api` в изолированных юнит-тестах.
+- `server/telegram/routes.ts`:
+  - `createTelegramRouter()` — изолированный Express-роутер для всех Telegram-маршрутов, который монтируется в `server.ts` и тестируется через `supertest` без запуска Vite и прослушивания порта `3000`.
+
+### Вспомогательные серверные модули
+- `server/attachmentTitleUtils.ts` — нормализация и очистка заголовков карточек при загрузке файлов и комментариев.
+- `server/i18n/` (`types.ts`, `index.ts`, `ru.ts`, `en.ts`) — серверные переводы для агента, описаний вложений и Telegram-бота (`tg.*`).
+- `server/metaTags.ts` — серверная подстановка OpenGraph/meta-тегов для маршрутов приложения.
+
+## HTTP-маршруты (`server.ts`)
+
+- `POST /api/agent` — выполнение хода агента, пересчёт эмбеддинга (`action: 'embed'`) и фоновая компрессия памяти.
+- `POST /api/links/google`, `POST /api/links/google/refresh` — прикрепление и обновление Google-документов/ссылок.
+- `POST /api/tables/google`, `POST /api/tables/refresh` — импорт и обновление снимков Google Sheets и табличных файлов.
+- `POST /api/cards/summarize-merge` — генерация описания объединённой карточки.
+- `POST /api/storage/upload`, `POST /api/attachments/process` — загрузка и ИИ-описание/транскрибация файлов.
+- `POST /api/translate`, `POST /api/translate-card`, `POST /api/translate-comments` — перевод контента с учётом кэша/хешей.
+- `POST /api/admin/embedding-status`, `POST /api/admin/reindex`, `POST /api/admin/reset` — административные эндпоинты переиндексации и сброса.
+- `POST /api/profile/avatar`, `DELETE /api/profile/avatar` — загрузка и удаление аватара профиля.
+- **Telegram маршруты (`server/telegram/routes.ts` -> `createTelegramRouter()`):**
+  - `POST /api/telegram/webhook` — приём обновлений Telegram с проверкой `X-Telegram-Bot-Api-Secret-Token`, дедупликацией по `tg_updates.update_id` и распределённой блокировкой чата (`tg_acquire_chat_lock` / `tg_release_chat_lock`).
+  - `POST /api/telegram/flush` — cron-эндпоинт с проверкой `TELEGRAM_CRON_SECRET` для отправки `tg_outbox` и очистки `tg_updates`.
+  - `GET /api/telegram/status`, `POST /api/telegram/link-code`, `POST /api/telegram/unlink` — маршруты профиля пользователя (`requireUser`).
+  - `GET /api/admin/telegram/webhook`, `POST /api/admin/telegram/webhook` — маршруты админки (`requireOwnerAdmin`) для проверки и регистрации вебхука (`setWebhook` / `getWebhookInfo`).
+
+## Отчёт по шагу 0.2
+
+- Проверен бакет Storage: используется строго публичный `'attachments'` (`public: true`, `fileSizeLimit: 52428800`, `allowedMimeTypes: null as any`).
+- Подключён `grammy` и создана структура `server/telegram/` (`rawApi.ts`, `inbox.ts`, `outbox.ts`, `bot.ts`).
+- Реализована привязка Telegram по одноразовому 10-минутному коду (`deep link`), авто-создание папки «Входящие» и настройка часового пояса.
+- Добавлены UI-блоки в `ProfileModal.tsx` (подключение/отвязка, статус блокировки бота) и `AdminDashboardView.tsx` (карточка `Telegram Bot & Webhook` на вкладке статистики).
+
+## Тестирование и CI (Этап 0, шаг 0.3)
+
+- **Конфигурация Vitest (`vitest.config.ts`):** окружение `node`, запуск тестов из `server/__tests__/**/*.test.ts`, автоматический сброс моков (`clearMocks: true`).
+- **`server/__tests__/telegramWebhook.test.ts`:** HTTP-тесты роутера `createTelegramRouter()` через `supertest` с моками БД/бота:
+  - отсутствие или неверный `X-Telegram-Bot-Api-Secret-Token` на `POST /api/telegram/webhook` -> `403`;
+  - повторный `update_id` (конфликт уникальности `23505` в `tg_updates`) -> `200 { ok: true, duplicate: true }` без повторного вызова `processTelegramUpdate`;
+  - `POST /api/telegram/flush` без валидного `TELEGRAM_CRON_SECRET` -> `403`.
+- **`server/__tests__/telegramAuthAndOutbox.test.ts`:** юнит-тесты бизнес-логики без реальных сетевых вызовов:
+  - `/start link_<code>` при успехе вызывает `ensureUserInboxRoom` и отправляет приветствие с предложением выбрать часовой пояс;
+  - при ошибках кода привязки (`already_used`, `expired`, `invalid_code`) отправляет понятное сообщение и не создаёт «Входящие»;
+  - `/unlink` удаляет связку и подтверждает отвязку;
+  - `flushTelegramOutbox` корректно обрабатывает `200` (`sent` + `tg_message_id`), `403` (`tg_accounts.blocked_at` + `canceled`) и `429` (инкремент `attempts` и сдвиг `send_after` по `retry_after`).
+- **GitHub Actions CI (`.github/workflows/ci.yml`):** запускается на `push` в `main` и `pull_request` (Node `22`, `npm ci`, `npx tsc --noEmit`, `npm test`, `npm run build` с фиктивными `VITE_SUPABASE_URL` и `VITE_SUPABASE_ANON_KEY`).
+
+## Сборка и проверка
+
+- Проверка типов: `npx tsc --noEmit`
+- Автотесты: `npm test` (`vitest run`)
+- Production-сборка (клиент + серверный CJS-бандл `dist/server.cjs`): `npm run build`

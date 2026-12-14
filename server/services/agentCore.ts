@@ -1,0 +1,3755 @@
+import { randomUUID } from 'crypto';
+import { getSupabaseAdmin, getUserLang, SupabaseAdminClient } from '../supabase';
+import {
+  AiChannel,
+  embedText,
+  generateAgentReply,
+  geminiPost,
+  logAiUsage,
+  updateCardEmbedding,
+} from '../gemini';
+import { ServerLang, st } from '../i18n';
+import {
+  HttpServiceError,
+  attachGoogleLinkForUser,
+  linkChatAttachmentToCard,
+  summarizeMergedCard,
+} from './attachments';
+import { computeArrangedPositions, ArrangeMode } from '../../src/utils/arrangeCards';
+import { detectTextLang } from '../../src/utils/textLang';
+import { inspectCardTranslationState } from '../../src/utils/cardTranslationPieces';
+
+interface NormalizedChecklistGroup {
+  id: string;
+  title: string;
+  items: any[];
+  sticker_id: string | null;
+}
+
+function normalizeChecklist(data: any): NormalizedChecklistGroup[] {
+  if (!data) return [];
+  let parsed = data;
+  if (typeof parsed === 'string') {
+    try {
+      parsed = JSON.parse(parsed);
+    } catch {
+      return [];
+    }
+  }
+  if (!Array.isArray(parsed) || parsed.length === 0) return [];
+  if (parsed[0] && typeof parsed[0] === 'object' && 'items' in parsed[0] && Array.isArray(parsed[0].items)) {
+    return parsed.map((g: any) => ({
+      id: String(g.id || ''),
+      title: String(g.title ?? ''),
+      items: Array.isArray(g.items) ? g.items : [],
+      sticker_id: g.sticker_id ?? null,
+    }));
+  }
+  return [
+    {
+      id: randomUUID(),
+      title: 'Checklist 1',
+      items: parsed,
+      sticker_id: null,
+    },
+  ];
+}
+
+export interface AgentTurnUser {
+  id: string;
+  email?: string;
+}
+
+export interface ClientAction {
+  type: 'select' | 'focus' | 'translate';
+  room_id: string;
+  card_ids: string[];
+  mode?: 'replace' | 'add';
+  target?: 'en' | 'ru';
+  sticker_id?: string;
+}
+
+export interface AgentTurnResult {
+  payload: {
+    reply: string;
+    cardCreated?: boolean;
+    cardAttached?: boolean;
+    cardUpdated?: boolean;
+    cardDeleted?: boolean;
+    attachmentRemoved?: boolean;
+    actionUndone?: boolean;
+    actionRedone?: boolean;
+    newCardId?: string | null;
+    targetCardId?: string | null;
+    cardId?: string | null;
+    client_actions?: ClientAction[];
+    usedCardIds?: string[];
+    usedMemoryChunkLabels?: string[];
+    usedCardsInfo?: Array<{ id: string; title: string; roomId: string }>;
+  };
+  shouldCompress: boolean;
+  userLang: ServerLang;
+}
+
+// Track active compressions to avoid parallel runs on the same room
+const activeCompressions = new Set<string>();
+
+/**
+ * Recursively merges 5 unmerged chunks of the same level into 1 chunk of level + 1.
+ */
+async function compressLevel(
+  roomId: string,
+  level: number,
+  userId?: string | null,
+  channel: AiChannel = 'web'
+): Promise<void> {
+  const supabase = getSupabaseAdmin();
+
+  const { data: unmerged, error } = await supabase
+    .from('memory_chunks')
+    .select('id, summary, covers_from, covers_until, created_at')
+    .eq('room_id', roomId)
+    .eq('level', level)
+    .eq('is_top', true)
+    .order('covers_from', { ascending: true });
+
+  if (error || !unmerged || unmerged.length < 5) {
+    return;
+  }
+
+  const batch = unmerged.slice(0, 5);
+  const childIds = batch.map((c: any) => c.id);
+  const coversFrom = batch[0].covers_from || batch[0].created_at;
+  const coversUntil = batch[batch.length - 1].covers_until || batch[batch.length - 1].created_at;
+
+  const combinedText = batch
+    .map((c: any, idx: number) => `Fragment ${idx + 1} (${c.covers_from || ''}):\n${c.summary}`)
+    .join('\n\n---\n\n');
+
+  const promptText = `You are a workspace memory compressor.
+Below are ${batch.length} sequential memory summaries of level ${level} from an AI assistant conversation.
+Merge them into a single dense, factual, structured summary of level ${level + 1} in the dominant language of the fragments (Russian or English).
+Preserve key decisions, created/updated cards, tasks, dates, assignees, open questions, and facts.
+Keep it concise (under 350 words). Output ONLY the merged summary text.
+
+FRAGMENTS:
+${combinedText}`;
+
+  const model = 'gemini-3.5-flash-lite';
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+
+  const data = await geminiPost(
+    endpoint,
+    {
+      contents: [{ role: 'user', parts: [{ text: promptText }] }],
+      generationConfig: { temperature: 0.2 },
+    },
+    'memoryCompressLevel'
+  );
+
+  if (userId) {
+    logAiUsage({
+      userId,
+      roomId,
+      channel,
+      actionType: 'memory_compress',
+      model,
+      usageMetadata: data?.usageMetadata,
+    });
+  }
+
+  const mergedSummary = (data?.candidates?.[0]?.content?.parts || [])
+    .map((p: any) => (typeof p.text === 'string' ? p.text : ''))
+    .join('')
+    .trim();
+
+  if (!mergedSummary) return;
+
+  const { data: inserted, error: insErr } = await supabase
+    .from('memory_chunks')
+    .insert({
+      room_id: roomId,
+      level: level + 1,
+      summary: mergedSummary,
+      child_ids: childIds,
+      covers_from: coversFrom,
+      covers_until: coversUntil,
+      is_top: true,
+    })
+    .select('id')
+    .single();
+
+  if (insErr || !inserted?.id) {
+    console.warn(`compressLevel insert error (room ${roomId}, level ${level}):`, insErr?.message);
+    return;
+  }
+
+  await supabase
+    .from('memory_chunks')
+    .update({ is_top: false })
+    .in('id', childIds);
+
+  await compressLevel(roomId, level + 1, userId, channel);
+}
+
+/**
+ * Triggers asynchronous recursive memory compression for a room when raw messages accumulate.
+ */
+export async function triggerCompression(
+  roomId: string,
+  userId?: string | null,
+  channel: AiChannel = 'web'
+): Promise<void> {
+  if (!roomId || activeCompressions.has(roomId)) return;
+  activeCompressions.add(roomId);
+
+  try {
+    const supabase = getSupabaseAdmin();
+
+    // Find latest covers_until across level 1 chunks so we only compress newer messages
+    const { data: latestChunk } = await supabase
+      .from('memory_chunks')
+      .select('covers_until')
+      .eq('room_id', roomId)
+      .eq('level', 1)
+      .order('covers_until', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+
+    let msgQuery = supabase
+      .from('agent_messages')
+      .select('id, role, content, attachment_description, created_at')
+      .eq('room_id', roomId)
+      .order('created_at', { ascending: true });
+
+    if (latestChunk?.covers_until) {
+      msgQuery = msgQuery.gt('created_at', latestChunk.covers_until);
+    }
+
+    const { data: rawMsgs, error: msgErr } = await msgQuery;
+    if (msgErr || !rawMsgs || rawMsgs.length < 24) {
+      return;
+    }
+
+    // Keep the most recent 14 messages uncompressed in live context; compress older ones in chunks of 10
+    const toCompressCount = rawMsgs.length - 14;
+    if (toCompressCount < 10) return;
+
+    const batch = rawMsgs.slice(0, Math.min(toCompressCount, 12));
+    const coversFrom = batch[0].created_at;
+    const coversUntil = batch[batch.length - 1].created_at;
+
+    const transcript = batch
+      .map((m: any) => {
+        const who = m.role === 'assistant' ? 'Assistant' : 'User';
+        const att = m.attachment_description ? ` [Attachment: ${m.attachment_description}]` : '';
+        return `${who} (${m.created_at}): ${m.content || ''}${att}`;
+      })
+      .join('\n');
+
+    const prompt = `Summarize this dialogue excerpt between User and Assistant in the dominant language (Russian or English).
+Focus strictly on facts, decisions, created/modified/deleted cards, tasks, dates, assignees, and key answers.
+Keep it under 280 words. Output ONLY the summary.
+
+DIALOGUE:
+${transcript.slice(0, 24000)}`;
+
+    const model = 'gemini-3.5-flash-lite';
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+
+    const data = await geminiPost(
+      endpoint,
+      {
+        contents: [{ role: 'user', parts: [{ text: prompt }] }],
+        generationConfig: { temperature: 0.2 },
+      },
+      'memoryCompressL1'
+    );
+
+    if (userId) {
+      logAiUsage({
+        userId,
+        roomId,
+        channel,
+        actionType: 'memory_compress',
+        model,
+        usageMetadata: data?.usageMetadata,
+      });
+    }
+
+    const summary = (data?.candidates?.[0]?.content?.parts || [])
+      .map((p: any) => (typeof p.text === 'string' ? p.text : ''))
+      .join('')
+      .trim();
+
+    if (!summary) return;
+
+    const { error: insErr } = await supabase.from('memory_chunks').insert({
+      room_id: roomId,
+      level: 1,
+      summary,
+      child_ids: batch.map((m: any) => m.id),
+      covers_from: coversFrom,
+      covers_until: coversUntil,
+      is_top: true,
+    });
+
+    if (insErr) {
+      console.warn(`triggerCompression L1 insert error (${roomId}):`, insErr.message);
+      return;
+    }
+
+    await compressLevel(roomId, 1, userId, channel);
+  } catch (err: any) {
+    console.warn(`triggerCompression failed for room ${roomId}:`, err?.message || err);
+  } finally {
+    activeCompressions.delete(roomId);
+  }
+}
+
+/**
+ * Triggers single-card embedding refresh after checking room access.
+ */
+export async function embedCardForUser(params: {
+  userId: string;
+  cardId: string;
+  roomId?: string | null;
+  supabase?: SupabaseAdminClient;
+  channel?: AiChannel;
+}): Promise<{ ok: boolean }> {
+  const supabase = params.supabase || getSupabaseAdmin();
+  const lang = await getUserLang(params.userId);
+
+  if (!params.cardId || typeof params.cardId !== 'string') {
+    throw new HttpServiceError(400, st(lang, 'error.card_id_required'));
+  }
+
+  const { data: card, error: cardErr } = await supabase
+    .from('cards')
+    .select('id, room_id, deleted_at')
+    .eq('id', params.cardId)
+    .maybeSingle();
+
+  if (cardErr || !card || card.deleted_at) {
+    throw new HttpServiceError(404, st(lang, 'error.card_not_found'));
+  }
+
+  const targetRoomId = params.roomId || card.room_id;
+  if (targetRoomId) {
+    const { data: hasAccess } = await supabase.rpc('user_has_room_access', {
+      target_room_id: targetRoomId,
+      uid: params.userId,
+    });
+    if (!hasAccess) {
+      throw new HttpServiceError(403, st(lang, 'error.forbidden_room'));
+    }
+  }
+
+  await updateCardEmbedding(params.cardId, {
+    userId: params.userId,
+    roomId: targetRoomId,
+    channel: params.channel || 'web',
+  });
+
+  return { ok: true };
+}
+
+// ---------------------------------------------------------------------------
+// Pending Confirmations
+// ---------------------------------------------------------------------------
+
+interface PendingConfirmation {
+  action: string;
+  params: Record<string, any>;
+  summary: string;
+  createdAt: number;
+  lastTargetCardId?: string | null;
+}
+
+const CONFIRMATION_TTL_MS = 5 * 60 * 1000;
+const pendingConfirmations = new Map<string, PendingConfirmation>();
+
+function confirmationKey(userId: string, roomId: string): string {
+  return `${userId}:${roomId}`;
+}
+
+function checkConfirmationResponse(message: string): 'yes' | 'no' | null {
+  const clean = message
+    .trim()
+    .toLowerCase()
+    .replace(/[.!?,:;'"«»—–-]+$/g, '')
+    .trim();
+
+  if (!clean || clean.length > 40) return null;
+
+  const yesRe = /^(да|ага|угу|ок|окей|подтверждаю|согласен|конечно|делай|выполняй|удаляй|yes|yep|yeah|ok|okay|confirm|confirmed|sure|do it|go ahead|proceed)$/i;
+  const noRe = /^(нет|не|отмена|отменить|не надо|стой|отбой|no|nope|nah|cancel|abort|stop|don't|dont)$/i;
+
+  if (yesRe.test(clean)) return 'yes';
+  if (noRe.test(clean)) return 'no';
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// Room Hierarchy & Resolution Helpers
+// ---------------------------------------------------------------------------
+
+interface VisibleRoomNode {
+  roomId: string;
+  title: string;
+  parentCardId: string | null;
+}
+
+async function getVisibleRoomChain(
+  supabase: SupabaseAdminClient,
+  startRoomId: string,
+  userId: string
+): Promise<VisibleRoomNode[]> {
+  const chain: VisibleRoomNode[] = [];
+  const visited = new Set<string>();
+  let curId: string | null = startRoomId;
+
+  for (let depth = 0; depth < 12 && curId; depth++) {
+    if (visited.has(curId)) break;
+    visited.add(curId);
+
+    const { data: room } = await supabase
+      .from('rooms')
+      .select('id, title, parent_card_id')
+      .eq('id', curId)
+      .maybeSingle();
+
+    if (!room) break;
+
+    const { data: hasAccess } = await supabase.rpc('user_has_room_access', {
+      target_room_id: room.id,
+      uid: userId,
+    });
+    if (!hasAccess && depth > 0) break;
+
+    chain.unshift({
+      roomId: room.id,
+      title: (room.title || '').trim() || 'Room',
+      parentCardId: room.parent_card_id || null,
+    });
+
+    if (!room.parent_card_id) break;
+
+    const { data: parentCard } = await supabase
+      .from('cards')
+      .select('id, room_id')
+      .eq('id', room.parent_card_id)
+      .is('deleted_at', null)
+      .maybeSingle();
+
+    curId = parentCard?.room_id || null;
+  }
+
+  return chain;
+}
+
+async function formatRoomLocation(
+  supabase: SupabaseAdminClient,
+  targetRoomId: string,
+  currentRoomId: string,
+  userId: string,
+  lang: ServerLang
+): Promise<string> {
+  if (targetRoomId === currentRoomId) {
+    return st(lang, 'format.in_this_room');
+  }
+  const currentChain = await getVisibleRoomChain(supabase, currentRoomId, userId);
+  const idx = currentChain.findIndex((n) => n.roomId === targetRoomId);
+  if (idx !== -1) {
+    const distance = currentChain.length - 1 - idx;
+    if (distance > 0) {
+      return st(lang, 'format.in_room_levels_above', {
+        roomName: currentChain[idx].title,
+        distance,
+      });
+    }
+  }
+  const { data: roomRow } = await supabase
+    .from('rooms')
+    .select('title')
+    .eq('id', targetRoomId)
+    .maybeSingle();
+  const roomName = (roomRow?.title || '').trim() || st(lang, 'format.main_room');
+  return st(lang, 'format.room_quotes', { name: roomName });
+}
+
+function parseAgentDateInput(raw: unknown): { iso: string; hasTime: boolean } | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  // Date only: YYYY-MM-DD
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    return {
+      iso: `${trimmed}T12:00:00.000Z`,
+      hasTime: false,
+    };
+  }
+
+  const dt = new Date(trimmed);
+  if (Number.isNaN(dt.getTime())) return null;
+  const hasTime = /[T\s]\d{1,2}:\d{2}/.test(trimmed);
+  return {
+    iso: dt.toISOString(),
+    hasTime,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Reference & Member Resolvers
+// ---------------------------------------------------------------------------
+
+interface RoomCardRow {
+  id: string;
+  room_id: string;
+  child_room_id: string | null;
+  title: string;
+  body: string;
+  pos_x: number;
+  pos_y: number;
+  width: number;
+  height: number;
+  type: 'note' | 'task' | 'sticker';
+  status: string | null;
+  assignee_id: string | null;
+  start_at: string | null;
+  due_at: string | null;
+  has_start_time: boolean;
+  has_due_time: boolean;
+  checklist: any;
+  label_id: string | null;
+  sticker_id: string | null;
+  sticker_layout: string | null;
+  sticker_locked: boolean;
+  created_at?: string;
+}
+
+function normalizeStr(s: string): string {
+  return (s || '').trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+interface CardIndex {
+  byRef: Map<string, RoomCardRow>;
+  byId: Map<string, RoomCardRow>;
+  refById: Map<string, string>;
+  cards: RoomCardRow[];
+  stickers: RoomCardRow[];
+}
+
+function buildCardIndex(allRows: RoomCardRow[]): CardIndex {
+  const cards = allRows.filter((c) => c.type !== 'sticker');
+  const stickers = allRows.filter((c) => c.type === 'sticker');
+  const byRef = new Map<string, RoomCardRow>();
+  const byId = new Map<string, RoomCardRow>();
+  const refById = new Map<string, string>();
+
+  cards.forEach((c, idx) => {
+    const ref = `K${idx + 1}`;
+    byRef.set(ref, c);
+    byId.set(c.id, c);
+    refById.set(c.id, ref);
+  });
+
+  stickers.forEach((s, idx) => {
+    const ref = `S${idx + 1}`;
+    byRef.set(ref, s);
+    byId.set(s.id, s);
+    refById.set(s.id, ref);
+  });
+
+  return { byRef, byId, refById, cards, stickers };
+}
+
+function resolveCardReference(
+  refOrTitle: string | undefined | null,
+  idx: CardIndex,
+  lang: ServerLang
+): { card?: RoomCardRow; error?: string } {
+  if (!refOrTitle || !String(refOrTitle).trim()) {
+    return { error: st(lang, 'action.card_not_specified') };
+  }
+  const raw = String(refOrTitle).trim();
+  const upper = raw.toUpperCase();
+
+  // Direct ID
+  if (idx.byId.has(raw)) {
+    return { card: idx.byId.get(raw) };
+  }
+  // K1 / S1 notation (also accept Cyrillic К1)
+  const normRef = upper.startsWith('К') ? `K${upper.slice(1)}` : upper;
+  if (idx.byRef.has(normRef)) {
+    return { card: idx.byRef.get(normRef) };
+  }
+
+  const needle = normalizeStr(raw);
+  const exactMatches = idx.cards.filter((c) => normalizeStr(c.title) === needle);
+  if (exactMatches.length === 1) return { card: exactMatches[0] };
+  if (exactMatches.length > 1) {
+    const list = exactMatches
+      .slice(0, 5)
+      .map((c) => `${idx.refById.get(c.id) || ''}: «${c.title}»`)
+      .join(', ');
+    return { error: st(lang, 'card.multiple_similar_matches', { list }) };
+  }
+
+  const partialMatches = idx.cards.filter((c) => normalizeStr(c.title).includes(needle));
+  if (partialMatches.length === 1) return { card: partialMatches[0] };
+  if (partialMatches.length > 1) {
+    const list = partialMatches
+      .slice(0, 5)
+      .map((c) => `${idx.refById.get(c.id) || ''}: «${c.title}»`)
+      .join(', ');
+    return { error: st(lang, 'card.multiple_similar_matches', { list }) };
+  }
+
+  return { error: st(lang, 'card.not_found_ref', { ref: raw }) };
+}
+
+function resolveMultipleCardReferences(
+  refs: string[] | undefined,
+  idx: CardIndex,
+  selectedCardIds: string[],
+  lang: ServerLang
+): { cards: RoomCardRow[]; missing: string[] } {
+  const result: RoomCardRow[] = [];
+  const seen = new Set<string>();
+  const missing: string[] = [];
+
+  const inputs = refs && refs.length > 0 ? refs : selectedCardIds;
+  for (const r of inputs) {
+    const res = resolveCardReference(r, idx, lang);
+    if (res.card && !seen.has(res.card.id)) {
+      seen.add(res.card.id);
+      result.push(res.card);
+    } else if (!res.card) {
+      missing.push(String(r));
+    }
+  }
+
+  return { cards: result, missing };
+}
+
+function resolveStickerReference(
+  refOrTitle: string | undefined | null,
+  idx: CardIndex,
+  lang: ServerLang
+): { sticker?: RoomCardRow; error?: string } {
+  const raw = (refOrTitle || '').trim();
+  const avail = idx.stickers.map((s) => `«${s.title || st(lang, 'format.sticker')}»`).join(', ');
+  const availableNote = avail ? st(lang, 'sticker.available_list', { list: avail }) : '';
+
+  if (!raw) {
+    return { error: st(lang, 'sticker.title_required') };
+  }
+
+  if (idx.byId.has(raw)) {
+    const found = idx.byId.get(raw)!;
+    if (found.type === 'sticker') return { sticker: found };
+  }
+
+  const upper = raw.toUpperCase();
+  if (idx.byRef.has(upper) && idx.byRef.get(upper)!.type === 'sticker') {
+    return { sticker: idx.byRef.get(upper)! };
+  }
+
+  const needle = normalizeStr(raw);
+  const exact = idx.stickers.filter((s) => normalizeStr(s.title) === needle);
+  if (exact.length === 1) return { sticker: exact[0] };
+  if (exact.length > 1) {
+    return {
+      error: st(lang, 'sticker.multiple_matches', {
+        title: raw,
+        list: exact.map((s) => `${idx.refById.get(s.id)}: «${s.title}»`).join(', '),
+      }),
+    };
+  }
+
+  const partial = idx.stickers.filter((s) => normalizeStr(s.title).includes(needle));
+  if (partial.length === 1) return { sticker: partial[0] };
+  if (partial.length > 1) {
+    return {
+      error: st(lang, 'sticker.multiple_matches', {
+        title: raw,
+        list: partial.map((s) => `${idx.refById.get(s.id)}: «${s.title}»`).join(', '),
+      }),
+    };
+  }
+
+  return { error: st(lang, 'sticker.not_found', { title: raw, available: availableNote }) };
+}
+
+interface MemberInfo {
+  user_id: string;
+  email: string | null;
+  display_name?: string | null;
+  nickname?: string | null;
+}
+
+function resolveAssignee(
+  rawInput: string | undefined | null,
+  members: MemberInfo[],
+  lang: ServerLang
+): { member?: MemberInfo; clear?: boolean; error?: string } {
+  if (rawInput === null || rawInput === '' || /^(none|null|clear|снять|убрать|очистить)$/i.test(String(rawInput).trim())) {
+    return { clear: true };
+  }
+  const needle = String(rawInput).trim().replace(/^@/, '').toLowerCase();
+  if (!needle) return { clear: true };
+
+  // Exact email or nickname match first
+  const exactNickOrEmail = members.filter(
+    (m) =>
+      (m.email && m.email.toLowerCase() === needle) ||
+      (m.nickname && m.nickname.replace(/^@/, '').toLowerCase() === needle)
+  );
+  if (exactNickOrEmail.length === 1) return { member: exactNickOrEmail[0] };
+
+  // Display name or partial match
+  const nameMatches = members.filter(
+    (m) =>
+      (m.display_name && m.display_name.toLowerCase() === needle) ||
+      (m.display_name && m.display_name.toLowerCase().includes(needle)) ||
+      (m.nickname && m.nickname.toLowerCase().includes(needle)) ||
+      (m.email && m.email.toLowerCase().startsWith(needle))
+  );
+  if (nameMatches.length === 1) return { member: nameMatches[0] };
+  if (nameMatches.length > 1) {
+    const list = nameMatches
+      .map((m) => m.nickname || m.display_name || m.email || m.user_id)
+      .join(', ');
+    return { error: st(lang, 'card.assignee_ambiguous', { input: rawInput, list }) };
+  }
+
+  return { error: st(lang, 'card.assignee_not_found', { email: rawInput }) };
+}
+
+function getLabelMatch(
+  labelName: string | undefined | null,
+  labels: Array<{ id: string; name: string; color: string }>
+): { id: string; name: string } | null {
+  if (!labelName) return null;
+  const needle = normalizeStr(labelName);
+  const exact = labels.find((l) => normalizeStr(l.name) === needle);
+  if (exact) return exact;
+  return labels.find((l) => normalizeStr(l.name).includes(needle)) || null;
+}
+
+function findNextFreePosition(cards: RoomCardRow[]): { x: number; y: number } {
+  if (!cards.length) return { x: 100, y: 100 };
+  const active = cards.filter((c) => !c.sticker_id);
+  const base = active.length > 0 ? active : cards;
+  let maxX = -Infinity;
+  let avgY = 0;
+  for (const c of base) {
+    const right = (c.pos_x || 0) + (c.width || 240);
+    if (right > maxX) maxX = right;
+    avgY += c.pos_y || 0;
+  }
+  avgY = Math.round(avgY / base.length);
+  return { x: Math.round((Number.isFinite(maxX) ? maxX : 0) + 48), y: avgY };
+}
+
+function isCardLockedBySticker(card: RoomCardRow, idx: CardIndex): boolean {
+  if (card.type === 'sticker') return Boolean(card.sticker_locked);
+  if (!card.sticker_id) return false;
+  const stk = idx.byId.get(card.sticker_id);
+  return Boolean(stk?.sticker_locked);
+}
+
+// ---------------------------------------------------------------------------
+// Tool Declarations for Gemini
+// ---------------------------------------------------------------------------
+
+const AGENT_TOOLS = [
+  {
+    functionDeclarations: [
+      {
+        name: 'query_cards',
+        description:
+          'Search cards semantically or by keyword across all accessible rooms (when the answer might be outside current room or in nested rooms).',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            query: { type: 'STRING', description: 'Search query or keywords.' },
+            limit: { type: 'INTEGER', description: 'Max results to return (default 8).' },
+          },
+          required: ['query'],
+        },
+      },
+      {
+        name: 'expand_memory_chunk',
+        description:
+          'Expand a compressed memory chunk label (e.g. M1, M2) to read earlier detailed dialogue history.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            chunk_label: { type: 'STRING', description: 'Memory chunk label like M1, M2.' },
+          },
+          required: ['chunk_label'],
+        },
+      },
+      {
+        name: 'create_card',
+        description: 'Create a new note or task card in the current room.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            title: { type: 'STRING', description: 'Card title.' },
+            body: { type: 'STRING', description: 'Markdown body content of the card.' },
+            type: { type: 'STRING', enum: ['note', 'task'], description: 'Card type: note or task.' },
+            status: { type: 'STRING', enum: ['todo', 'doing', 'done'], description: 'Task status.' },
+            assignee: { type: 'STRING', description: 'Assignee @nickname, name, or email.' },
+            start_at: { type: 'STRING', description: 'Start date YYYY-MM-DD or ISO.' },
+            due_at: { type: 'STRING', description: 'Due date YYYY-MM-DD or ISO.' },
+            label_name: { type: 'STRING', description: 'Color label name.' },
+            sticker_title: { type: 'STRING', description: 'Optional sticker title or S# ref to place card inside.' },
+            attach_pending_file: { type: 'BOOLEAN', description: 'Attach uploaded chat file to this new card.' },
+          },
+          required: ['title'],
+        },
+      },
+      {
+        name: 'update_card',
+        description: 'Update an existing card (title, body, type, status, assignee, dates, or label).',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            card_ref: { type: 'STRING', description: 'Card ref (K1, K2...) or title.' },
+            title: { type: 'STRING', description: 'New card title.' },
+            body: { type: 'STRING', description: 'New markdown body.' },
+            type: { type: 'STRING', enum: ['note', 'task'], description: 'New card type.' },
+            status: { type: 'STRING', enum: ['todo', 'doing', 'done'], description: 'New task status.' },
+            assignee: { type: 'STRING', description: 'New assignee (@nickname, name, email) or "none" to clear.' },
+            start_at: { type: 'STRING', description: 'New start date YYYY-MM-DD / ISO, or "none" to clear.' },
+            due_at: { type: 'STRING', description: 'New due date YYYY-MM-DD / ISO, or "none" to clear.' },
+            label_name: { type: 'STRING', description: 'Color label name, or "none" to clear.' },
+          },
+          required: ['card_ref'],
+        },
+      },
+      {
+        name: 'bulk_update_cards',
+        description: 'Update status, assignee, dates, label, or type for multiple cards at once.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            card_refs: { type: 'ARRAY', items: { type: 'STRING' }, description: 'List of card refs (K1, K2...) or titles.' },
+            type: { type: 'STRING', enum: ['note', 'task'] },
+            status: { type: 'STRING', enum: ['todo', 'doing', 'done'] },
+            assignee: { type: 'STRING' },
+            start_at: { type: 'STRING' },
+            due_at: { type: 'STRING' },
+            label_name: { type: 'STRING' },
+            clear_label: { type: 'BOOLEAN' },
+          },
+        },
+      },
+      {
+        name: 'delete_card',
+        description: 'Delete one or more specified cards (soft-delete, undoable).',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            card_refs: { type: 'ARRAY', items: { type: 'STRING' }, description: 'Card refs (K1, K2...) or titles.' },
+          },
+          required: ['card_refs'],
+        },
+      },
+      {
+        name: 'delete_all_cards_in_room',
+        description: 'Delete all cards without nested rooms in the current room (requires user confirmation).',
+        parameters: {
+          type: 'OBJECT',
+          properties: {},
+        },
+      },
+      {
+        name: 'duplicate_card',
+        description: 'Duplicate one or more cards or a sticker.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            card_refs: { type: 'ARRAY', items: { type: 'STRING' }, description: 'Card/sticker refs or titles.' },
+          },
+          required: ['card_refs'],
+        },
+      },
+      {
+        name: 'arrange_cards',
+        description: 'Arrange or align cards on the canvas without overlap.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            card_refs: { type: 'ARRAY', items: { type: 'STRING' }, description: 'Cards to arrange (defaults to selected or all cards).' },
+            mode: {
+              type: 'STRING',
+              enum: ['grid', 'align_left', 'align_top', 'distribute_h', 'distribute_v'],
+              description: 'Arrangement layout mode.',
+            },
+          },
+          required: ['mode'],
+        },
+      },
+      {
+        name: 'set_card_label',
+        description: 'Assign or remove a color label on one or more cards.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            card_refs: { type: 'ARRAY', items: { type: 'STRING' } },
+            label_name: { type: 'STRING', description: 'Label name, or omit/null to remove label.' },
+          },
+        },
+      },
+      {
+        name: 'group_cards_into_room',
+        description: 'Group 2 or more cards into a new nested room card.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            card_refs: { type: 'ARRAY', items: { type: 'STRING' } },
+            title: { type: 'STRING', description: 'Title for the new room card.' },
+          },
+          required: ['card_refs'],
+        },
+      },
+      {
+        name: 'merge_cards',
+        description: 'Merge 2 or more cards into one combined card (with AI text synthesis).',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            card_refs: { type: 'ARRAY', items: { type: 'STRING' } },
+            title: { type: 'STRING', description: 'Title for the merged card.' },
+          },
+          required: ['card_refs'],
+        },
+      },
+      {
+        name: 'move_cards_into_card',
+        description: 'Move cards inside a target card nested room.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            card_refs: { type: 'ARRAY', items: { type: 'STRING' } },
+            target_card_ref: { type: 'STRING' },
+          },
+          required: ['card_refs', 'target_card_ref'],
+        },
+      },
+      {
+        name: 'move_cards_up',
+        description: 'Move cards or a sticker one level up to the parent room.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            card_refs: { type: 'ARRAY', items: { type: 'STRING' } },
+            sticker_title: { type: 'STRING' },
+            with_members: { type: 'BOOLEAN', description: 'For stickers: true moves cards together with sticker, false leaves cards here.' },
+          },
+        },
+      },
+      {
+        name: 'create_sticker',
+        description: 'Create a sticker container (freeform or column) on the canvas, optionally capturing existing cards.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            title: { type: 'STRING' },
+            layout: { type: 'STRING', enum: ['free', 'column'] },
+            card_refs: { type: 'ARRAY', items: { type: 'STRING' } },
+          },
+          required: ['title'],
+        },
+      },
+      {
+        name: 'update_sticker_layout',
+        description: 'Switch an existing sticker between free and column layout.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            sticker_title: { type: 'STRING' },
+            layout: { type: 'STRING', enum: ['free', 'column'] },
+          },
+          required: ['sticker_title', 'layout'],
+        },
+      },
+      {
+        name: 'move_cards_to_sticker',
+        description: 'Move cards into a sticker or remove them from stickers onto the canvas.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            card_refs: { type: 'ARRAY', items: { type: 'STRING' } },
+            sticker_title: { type: 'STRING', description: 'Target sticker title or S# ref.' },
+            to_canvas: { type: 'BOOLEAN', description: 'Set true to remove cards from stickers onto canvas.' },
+          },
+          required: ['card_refs'],
+        },
+      },
+      {
+        name: 'delete_sticker',
+        description: 'Delete a sticker (keeping cards on canvas, or deleting list items if requested).',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            sticker_title: { type: 'STRING' },
+            delete_items: { type: 'BOOLEAN', description: 'True to delete cards/items inside sticker as well.' },
+          },
+          required: ['sticker_title'],
+        },
+      },
+      {
+        name: 'create_checklists',
+        description: 'Create one or more checklist lists and items on a card.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            card_ref: { type: 'STRING' },
+            lists: {
+              type: 'ARRAY',
+              items: {
+                type: 'OBJECT',
+                properties: {
+                  title: { type: 'STRING' },
+                  items: { type: 'ARRAY', items: { type: 'STRING' } },
+                  is_task: { type: 'BOOLEAN' },
+                },
+                required: ['items'],
+              },
+            },
+          },
+          required: ['lists'],
+        },
+      },
+      {
+        name: 'add_checklist_item',
+        description: 'Add a single item to a card checklist.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            card_ref: { type: 'STRING' },
+            list_title: { type: 'STRING' },
+            text: { type: 'STRING' },
+            is_task: { type: 'BOOLEAN' },
+          },
+          required: ['card_ref', 'text'],
+        },
+      },
+      {
+        name: 'update_checklist_item',
+        description: 'Toggle, rename, or update task fields of a checklist item.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            card_ref: { type: 'STRING' },
+            list_title: { type: 'STRING' },
+            item_index: { type: 'INTEGER', description: '1-based item index inside the list.' },
+            item_text: { type: 'STRING', description: 'Item text to match.' },
+            done: { type: 'BOOLEAN' },
+            new_text: { type: 'STRING' },
+            status: { type: 'STRING', enum: ['todo', 'doing', 'done'] },
+            assignee: { type: 'STRING' },
+            due_at: { type: 'STRING' },
+          },
+          required: ['card_ref'],
+        },
+      },
+      {
+        name: 'delete_checklist_item',
+        description: 'Delete a specific checklist item from a card.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            card_ref: { type: 'STRING' },
+            list_title: { type: 'STRING' },
+            item_index: { type: 'INTEGER' },
+            item_text: { type: 'STRING' },
+          },
+          required: ['card_ref'],
+        },
+      },
+      {
+        name: 'rename_checklist',
+        description: 'Rename a checklist group on a card.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            card_ref: { type: 'STRING' },
+            old_title: { type: 'STRING' },
+            new_title: { type: 'STRING' },
+          },
+          required: ['card_ref', 'old_title', 'new_title'],
+        },
+      },
+      {
+        name: 'delete_checklist',
+        description: 'Delete an entire checklist list from a card.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            card_ref: { type: 'STRING' },
+            list_title: { type: 'STRING' },
+          },
+          required: ['card_ref'],
+        },
+      },
+      {
+        name: 'cards_to_checklist_items',
+        description: 'Convert existing cards in the room into checklist items inside a target card.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            card_refs: { type: 'ARRAY', items: { type: 'STRING' } },
+            target_card_ref: { type: 'STRING' },
+            list_title: { type: 'STRING' },
+          },
+          required: ['card_refs', 'target_card_ref'],
+        },
+      },
+      {
+        name: 'checklist_item_to_card',
+        description: 'Extract a checklist item into a standalone card on canvas or inside the card room.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            card_ref: { type: 'STRING' },
+            list_title: { type: 'STRING' },
+            item_index: { type: 'INTEGER' },
+            item_text: { type: 'STRING' },
+            mode: { type: 'STRING', enum: ['canvas', 'inside'] },
+          },
+          required: ['card_ref'],
+        },
+      },
+      {
+        name: 'attach_file_to_card',
+        description: 'Attach the file/voice uploaded in the current chat turn to an existing card.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            card_ref: { type: 'STRING' },
+          },
+          required: ['card_ref'],
+        },
+      },
+      {
+        name: 'delete_card_attachment',
+        description: 'Delete an attachment from a card.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            card_ref: { type: 'STRING' },
+            attachment_index: { type: 'INTEGER', description: '1-based attachment index if multiple.' },
+          },
+          required: ['card_ref'],
+        },
+      },
+      {
+        name: 'attach_google_link',
+        description: 'Attach a Google Docs, Sheets, Slides, Forms, Drawings, or Drive link to a card or create a new card with it.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            url: { type: 'STRING' },
+            card_ref: { type: 'STRING', description: 'Optional card ref to attach to (if omitted, creates new card).' },
+          },
+          required: ['url'],
+        },
+      },
+      {
+        name: 'read_table',
+        description: 'Read rows/columns from an attached Google Sheet or spreadsheet file on a card.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            card_ref: { type: 'STRING' },
+            sheet_index: { type: 'INTEGER' },
+            offset: { type: 'INTEGER' },
+            limit: { type: 'INTEGER' },
+          },
+          required: ['card_ref'],
+        },
+      },
+      {
+        name: 'read_file',
+        description: 'Read full text or extract content (PDF, TXT, MD, CSV, image OCR) from an attachment on a card.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            card_ref: { type: 'STRING' },
+          },
+          required: ['card_ref'],
+        },
+      },
+      {
+        name: 'list_comments',
+        description: 'List open or resolved comment threads in the current room or for a specific card/sticker.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            card_ref: { type: 'STRING' },
+            include_resolved: { type: 'BOOLEAN' },
+          },
+        },
+      },
+      {
+        name: 'select_cards',
+        description: 'Select (highlight on canvas) cards matching references or clear selection.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            card_refs: { type: 'ARRAY', items: { type: 'STRING' } },
+            clear: { type: 'BOOLEAN' },
+            mode: { type: 'STRING', enum: ['replace', 'add'] },
+          },
+        },
+      },
+      {
+        name: 'translate_cards',
+        description: 'Start translation of cards in the room into en or ru.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            card_refs: { type: 'ARRAY', items: { type: 'STRING' } },
+            target: { type: 'STRING', enum: ['en', 'ru'] },
+          },
+          required: ['target'],
+        },
+      },
+      {
+        name: 'undo_action',
+        description: 'Undo the last workspace action.',
+        parameters: { type: 'OBJECT', properties: {} },
+      },
+      {
+        name: 'redo_action',
+        description: 'Redo the last undone workspace action.',
+        parameters: { type: 'OBJECT', properties: {} },
+      },
+    ],
+  },
+];
+
+// ---------------------------------------------------------------------------
+// Checklist & Sticker Item Lookup Helper
+// ---------------------------------------------------------------------------
+
+interface ResolvedChecklistItem {
+  group: any;
+  item: any;
+  cardRow?: RoomCardRow;
+  text: string;
+}
+
+async function loadCardChecklistDetails(
+  supabase: SupabaseAdminClient,
+  card: RoomCardRow,
+  lang: ServerLang
+): Promise<Array<{ id: string; title: string; sticker_id: string | null; items: Array<{ id: string; card_id: string | null; text: string; done: boolean; cardRow?: RoomCardRow }> }>> {
+  const groups = normalizeChecklist(card.checklist);
+  if (groups.length === 0) return [];
+
+  const childIds: string[] = [];
+  for (const g of groups) {
+    for (const it of g.items || []) {
+      if (it.card_id) childIds.push(it.card_id);
+    }
+  }
+
+  const childMap = new Map<string, RoomCardRow>();
+  if (childIds.length > 0) {
+    const { data: childCards } = await supabase
+      .from('cards')
+      .select('id, room_id, child_room_id, title, body, type, status, assignee_id, start_at, due_at, has_start_time, has_due_time, label_id, sticker_id')
+      .in('id', childIds)
+      .is('deleted_at', null);
+
+    for (const c of childCards || []) {
+      childMap.set(c.id, c as any);
+    }
+  }
+
+  return groups.map((g, gi) => ({
+    id: g.id,
+    title: g.title || st(lang, 'checklist.default_title', { index: gi + 1 }),
+    sticker_id: g.sticker_id ?? null,
+    items: (g.items || []).map((it) => {
+      const child = it.card_id ? childMap.get(it.card_id) : undefined;
+      return {
+        id: it.id,
+        card_id: it.card_id || null,
+        text: child ? child.title : (it.text || ''),
+        done: child ? child.status === 'done' : Boolean(it.done),
+        cardRow: child,
+      };
+    }),
+  }));
+}
+
+function findChecklistGroup(
+  groups: Awaited<ReturnType<typeof loadCardChecklistDetails>>,
+  cardTitle: string,
+  listTitle: string | undefined | null,
+  lang: ServerLang
+): { group?: (typeof groups)[number]; error?: string } {
+  if (groups.length === 0) {
+    return { error: st(lang, 'checklist.no_lists_on_card', { title: cardTitle }) };
+  }
+  if (!listTitle || !listTitle.trim()) {
+    if (groups.length === 1) return { group: groups[0] };
+    const available = groups.map((g) => `«${g.title}»`).join(', ');
+    return {
+      error: st(lang, 'checklist.multiple_lists_specify', { title: cardTitle, available }),
+    };
+  }
+  const needle = normalizeStr(listTitle);
+  const exact = groups.filter((g) => normalizeStr(g.title) === needle);
+  if (exact.length === 1) return { group: exact[0] };
+  if (exact.length > 1) {
+    return { error: st(lang, 'checklist.multiple_exact_lists', { title: listTitle }) };
+  }
+  const partial = groups.filter((g) => normalizeStr(g.title).includes(needle));
+  if (partial.length === 1) return { group: partial[0] };
+  if (partial.length > 1) {
+    return {
+      error: st(lang, 'checklist.multiple_similar_lists', {
+        lists: partial.map((g) => `«${g.title}»`).join(', '),
+      }),
+    };
+  }
+  return {
+    error: st(lang, 'checklist.list_not_found', {
+      title: listTitle,
+      cardTitle,
+      available: groups.map((g) => `«${g.title}»`).join(', '),
+    }),
+  };
+}
+
+function findChecklistItem(
+  groups: Awaited<ReturnType<typeof loadCardChecklistDetails>>,
+  cardTitle: string,
+  opts: { listTitle?: string; itemIndex?: number; itemText?: string },
+  lang: ServerLang
+): { resolved?: ResolvedChecklistItem; error?: string } {
+  const allItemsCount = groups.reduce((s, g) => s + g.items.length, 0);
+  if (allItemsCount === 0) {
+    return { error: st(lang, 'checklist.no_items_on_card', { title: cardTitle }) };
+  }
+
+  let candidateGroups = groups;
+  if (opts.listTitle) {
+    const gRes = findChecklistGroup(groups, cardTitle, opts.listTitle, lang);
+    if (gRes.error || !gRes.group) return { error: gRes.error };
+    candidateGroups = [gRes.group];
+  }
+
+  if (typeof opts.itemIndex === 'number' && Number.isFinite(opts.itemIndex)) {
+    if (candidateGroups.length > 1) {
+      return { error: st(lang, 'checklist.specify_list_for_index') };
+    }
+    const grp = candidateGroups[0];
+    const i0 = Math.round(opts.itemIndex) - 1;
+    if (i0 < 0 || i0 >= grp.items.length) {
+      return {
+        error: st(lang, 'checklist.item_index_out_of_bounds', {
+          index: opts.itemIndex,
+          title: grp.title,
+          count: grp.items.length,
+        }),
+      };
+    }
+    const it = grp.items[i0];
+    return { resolved: { group: grp, item: it, cardRow: it.cardRow, text: it.text } };
+  }
+
+  if (opts.itemText && opts.itemText.trim()) {
+    const needle = normalizeStr(opts.itemText);
+    const exactMatches: ResolvedChecklistItem[] = [];
+    const partialMatches: ResolvedChecklistItem[] = [];
+    for (const g of candidateGroups) {
+      for (const it of g.items) {
+        const normText = normalizeStr(it.text);
+        if (normText === needle) {
+          exactMatches.push({ group: g, item: it, cardRow: it.cardRow, text: it.text });
+        } else if (normText.includes(needle)) {
+          partialMatches.push({ group: g, item: it, cardRow: it.cardRow, text: it.text });
+        }
+      }
+    }
+    const matches = exactMatches.length > 0 ? exactMatches : partialMatches;
+    if (matches.length === 1) return { resolved: matches[0] };
+    if (matches.length > 1) {
+      const variants = matches
+        .slice(0, 5)
+        .map((m) => `«${m.text}» (${m.group.title})`)
+        .join(', ');
+      return { error: st(lang, 'checklist.item_text_multiple_matches', { variants }) };
+    }
+    return { error: st(lang, 'checklist.item_text_not_found', { text: opts.itemText, title: cardTitle }) };
+  }
+
+  return { error: st(lang, 'checklist.item_specify_index_or_text') };
+}
+
+// ---------------------------------------------------------------------------
+// Confirmed Destructive / Bulk Action Executor
+// ---------------------------------------------------------------------------
+
+async function executeConfirmedAction(params: {
+  pending: PendingConfirmation;
+  supabase: SupabaseAdminClient;
+  userId: string;
+  roomId: string;
+  lang: ServerLang;
+  channel: AiChannel;
+  flags: {
+    cardCreated?: boolean;
+    cardUpdated?: boolean;
+    cardDeleted?: boolean;
+    newCardId?: string | null;
+    targetCardId?: string | null;
+    cardId?: string | null;
+  };
+}): Promise<string> {
+  const { pending, supabase, userId, roomId, lang, channel, flags } = params;
+  const p = pending.params;
+
+  switch (pending.action) {
+    case 'delete_all_cards_in_room': {
+      const cardIds: string[] = Array.isArray(p.cardIds) ? p.cardIds : [];
+      if (cardIds.length === 0) return st(lang, 'card.delete_none_in_room');
+      const { error } = await supabase.rpc('delete_cards', {
+        card_ids: cardIds,
+        requesting_user_id: userId,
+      });
+      if (error) return st(lang, 'action.failed_text_reply') + `: ${error.message}`;
+      flags.cardDeleted = true;
+      const preserved = Number(p.preservedCount || 0);
+      return (
+        st(lang, 'card.delete_all_success', { count: cardIds.length }) +
+        (preserved > 0 ? st(lang, 'card.delete_all_rooms_preserved', { count: preserved }) : '')
+      );
+    }
+
+    case 'delete_card': {
+      const cardIds: string[] = Array.isArray(p.cardIds) ? p.cardIds : [];
+      const names: string = p.names || '';
+      if (cardIds.length === 0) return st(lang, 'card.delete_not_found');
+      const { error } = await supabase.rpc('delete_cards', {
+        card_ids: cardIds,
+        requesting_user_id: userId,
+      });
+      if (error) return error.message;
+      flags.cardDeleted = true;
+      if (cardIds.length === 1) {
+        return st(lang, 'card.deleted_single', { name: names });
+      }
+      return st(lang, 'card.deleted_multiple', { count: cardIds.length, names });
+    }
+
+    case 'bulk_update_cards': {
+      const { error } = await supabase.rpc('bulk_update_cards_logged', {
+        card_ids: p.cardIds,
+        requesting_user_id: userId,
+        new_status: p.new_status ?? null,
+        new_assignee_email: p.new_assignee_email ?? null,
+        new_label_name: p.new_label_name ?? null,
+        clear_label: Boolean(p.clear_label),
+        new_start_at: p.new_start_at ?? null,
+        new_due_at: p.new_due_at ?? null,
+        new_has_start_time: p.new_has_start_time ?? null,
+        new_has_due_time: p.new_has_due_time ?? null,
+        new_type: p.new_type ?? null,
+      });
+      if (error) return st(lang, 'card.bulk_update_failed', { message: error.message });
+      flags.cardUpdated = true;
+      for (const cid of p.cardIds || []) {
+        void updateCardEmbedding(cid, { userId, roomId, channel });
+      }
+      return st(lang, 'card.bulk_update_success', {
+        count: (p.cardIds || []).length,
+        details: p.details || '',
+        converted: p.convertedText || '',
+      });
+    }
+
+    case 'duplicate_card': {
+      const { data, error } = await supabase.rpc('duplicate_cards', {
+        card_ids: p.cardIds,
+        requesting_user_id: userId,
+      });
+      if (error) return st(lang, 'card.duplicate_failed', { message: error.message });
+      flags.cardCreated = true;
+      const newIds: string[] = Array.isArray(data?.new_card_ids) ? data.new_card_ids : [];
+      if (newIds[0]) flags.newCardId = newIds[0];
+      return st(lang, 'card.duplicate_success_multiple', { count: (p.cardIds || []).length });
+    }
+
+    case 'arrange_cards': {
+      const { error } = await supabase.rpc('move_cards', {
+        moves: p.moves,
+        requesting_user_id: userId,
+      });
+      if (error) return error.message;
+      flags.cardUpdated = true;
+      return st(lang, 'card.arrange_success', {
+        count: (p.moves || []).length,
+        mode: p.modeLabel || '',
+      });
+    }
+
+    case 'set_card_label': {
+      const { error } = await supabase.rpc('bulk_update_cards_logged', {
+        card_ids: p.cardIds,
+        requesting_user_id: userId,
+        new_status: null,
+        new_assignee_email: null,
+        new_label_name: p.labelName ?? null,
+        clear_label: Boolean(p.clearLabel),
+        new_start_at: null,
+        new_due_at: null,
+        new_has_start_time: null,
+        new_has_due_time: null,
+        new_type: null,
+      });
+      if (error) {
+        return p.clearLabel
+          ? st(lang, 'label.remove_failed', { message: error.message })
+          : st(lang, 'label.set_failed', { message: error.message });
+      }
+      flags.cardUpdated = true;
+      if (p.clearLabel) {
+        return st(lang, 'label.remove_multiple', { count: (p.cardIds || []).length });
+      }
+      return st(lang, 'label.set_multiple', {
+        label: p.labelName,
+        count: (p.cardIds || []).length,
+      });
+    }
+
+    case 'group_cards_into_room': {
+      const { data, error } = await supabase.rpc('group_cards_into_room', {
+        card_ids: p.cardIds,
+        requesting_user_id: userId,
+        new_card_title: p.title || null,
+      });
+      if (error) return st(lang, 'group.failed', { message: error.message });
+      flags.cardCreated = true;
+      if (data?.new_card_id) flags.newCardId = data.new_card_id;
+      return st(lang, 'group.success', {
+        count: (p.cardIds || []).length,
+        title: data?.title || p.title || st(lang, 'format.room_1'),
+      });
+    }
+
+    case 'merge_cards': {
+      const { data, error } = await supabase.rpc('merge_cards_into_one', {
+        card_ids: p.cardIds,
+        requesting_user_id: userId,
+        new_title: p.title || null,
+      });
+      if (error) return st(lang, 'merge.failed', { message: error.message });
+      flags.cardCreated = true;
+      flags.cardDeleted = true;
+      const newCardId = data?.new_card_id || null;
+      if (newCardId) {
+        flags.newCardId = newCardId;
+        void summarizeMergedCard(newCardId, userId, roomId, channel);
+      }
+      const keptInside = Number(data?.kept_inside || 0);
+      const assigneeDropped = Boolean(data?.assignee_dropped);
+      return (
+        st(lang, 'merge.success', { title: data?.title || p.title || st(lang, 'format.room_1') }) +
+        (keptInside > 0 ? st(lang, 'merge.kept_inside', { count: keptInside }) : '') +
+        (assigneeDropped ? st(lang, 'merge.assignees_cleared') : '')
+      );
+    }
+
+    case 'move_cards_up': {
+      const { error } = await supabase.rpc('move_cards_up', {
+        card_ids: p.cardIds,
+        requesting_user_id: userId,
+        p_log_room: roomId,
+        p_with_members: Boolean(p.withMembers),
+        p_moves: p.moves || [],
+      });
+      if (error) return st(lang, 'move_up.failed', { message: error.message });
+      flags.cardDeleted = true;
+      return st(lang, 'move_up.success', {
+        count: (p.cardIds || []).length,
+        roomTitle: p.parentRoomTitle || st(lang, 'format.parent_room'),
+      });
+    }
+
+    case 'delete_checklist': {
+      const targetListId = p.list_id || p.target_list_id;
+      const { error } = await supabase.rpc('delete_checklist_list', {
+        p_card: p.card_id,
+        requesting_user_id: userId,
+        p_list_id: targetListId,
+        p_log_room: roomId,
+      });
+      if (error) return st(lang, 'checklist.delete_list_failed', { message: error.message });
+      flags.cardUpdated = true;
+      flags.targetCardId = p.card_id;
+      return st(lang, 'checklist.delete_list_success', {
+        title: p.list_title || st(lang, 'format.checklist'),
+        cardTitle: p.card_title || '',
+      });
+    }
+
+    case 'delete_sticker': {
+      const { error } = await supabase.rpc('delete_sticker_with_cards', {
+        p_sticker: p.sticker_id,
+        requesting_user_id: userId,
+        p_log_room: roomId,
+      });
+      if (error) return st(lang, 'sticker.delete_failed', { message: error.message });
+      flags.cardDeleted = true;
+      return st(lang, 'sticker.deleted_list_with_items', { title: p.sticker_title || '' });
+    }
+
+    default:
+      return st(lang, 'confirm.completed', { summary: pending.summary });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Main Room Agent Turn
+// ---------------------------------------------------------------------------
+
+export async function runRoomAgentTurn(params: {
+  user: AgentTurnUser;
+  supabase?: SupabaseAdminClient;
+  roomId: string;
+  message?: string | null;
+  attachment_url?: string | null;
+  attachment_content_type?: string | null;
+  attachment_description?: string | null;
+  attachment_storage_path?: string | null;
+  selected_card_ids?: string[];
+  channel?: AiChannel;
+}): Promise<AgentTurnResult> {
+  const supabase = params.supabase || getSupabaseAdmin();
+  const userId = params.user.id;
+  const userLang = await getUserLang(userId);
+  const channel: AiChannel = params.channel || 'web';
+  const roomId = params.roomId;
+
+  const userMessageText = typeof params.message === 'string' ? params.message.trim() : '';
+  const hasAttachment = Boolean(params.attachment_url);
+
+  if (!roomId || (!userMessageText && !hasAttachment)) {
+    throw new HttpServiceError(400, st(userLang, 'error.room_id_and_message_required'));
+  }
+
+  // 1. Check room access & edit permission
+  const { data: hasAccess } = await supabase.rpc('user_has_room_access', {
+    target_room_id: roomId,
+    uid: userId,
+  });
+  if (!hasAccess) {
+    throw new HttpServiceError(403, st(userLang, 'error.forbidden_room'));
+  }
+
+  const { data: canEditData } = await supabase.rpc('user_can_edit_room', {
+    target_room_id: roomId,
+    uid: userId,
+  });
+  const canEditRoom = canEditData === true;
+
+  // 2. Save incoming user message to agent_messages
+  const effectiveUserText =
+    userMessageText ||
+    (params.attachment_description
+      ? `[Attachment]: ${params.attachment_description}`
+      : st(userLang, 'action.empty_attachment'));
+
+  await supabase.from('agent_messages').insert({
+    room_id: roomId,
+    user_id: userId,
+    role: 'user',
+    content: effectiveUserText,
+    attachment_url: params.attachment_url || null,
+    attachment_content_type: params.attachment_content_type || null,
+    attachment_description: params.attachment_description || null,
+  });
+
+  // Shared response state flags
+  const responseFlags: {
+    cardCreated?: boolean;
+    cardAttached?: boolean;
+    cardUpdated?: boolean;
+    cardDeleted?: boolean;
+    attachmentRemoved?: boolean;
+    actionUndone?: boolean;
+    actionRedone?: boolean;
+    newCardId?: string | null;
+    targetCardId?: string | null;
+    cardId?: string | null;
+  } = {};
+  const clientActions: ClientAction[] = [];
+  const usedCardIdsSet = new Set<string>();
+  const usedCardsInfoMap = new Map<string, { id: string; title: string; roomId: string }>();
+  const usedMemoryChunkLabelsSet = new Set<string>();
+
+  const recordUsedCard = (c: { id: string; title?: string | null; room_id?: string | null }) => {
+    if (!c?.id) return;
+    usedCardIdsSet.add(c.id);
+    usedCardsInfoMap.set(c.id, {
+      id: c.id,
+      title: (c.title || '').trim() || st(userLang, 'action.unnamed_card'),
+      roomId: c.room_id || roomId,
+    });
+  };
+
+  // Helper to persist assistant reply and build return payload
+  const finalizeReply = async (replyText: string): Promise<AgentTurnResult> => {
+    const cleanReply = (replyText || '').trim() || st(userLang, 'action.failed_text_reply');
+
+    await supabase.from('agent_messages').insert({
+      room_id: roomId,
+      user_id: null,
+      role: 'assistant',
+      content: cleanReply,
+    });
+
+    const { count: rawCount } = await supabase
+      .from('agent_messages')
+      .select('id', { count: 'exact', head: true })
+      .eq('room_id', roomId);
+
+    const shouldCompress = (rawCount ?? 0) >= 24;
+
+    return {
+      payload: {
+        reply: cleanReply,
+        ...responseFlags,
+        ...(clientActions.length > 0 ? { client_actions: clientActions } : {}),
+        ...(usedCardIdsSet.size > 0 ? { usedCardIds: Array.from(usedCardIdsSet) } : {}),
+        ...(usedMemoryChunkLabelsSet.size > 0
+          ? { usedMemoryChunkLabels: Array.from(usedMemoryChunkLabelsSet) }
+          : {}),
+        ...(usedCardsInfoMap.size > 0
+          ? { usedCardsInfo: Array.from(usedCardsInfoMap.values()) }
+          : {}),
+      },
+      shouldCompress,
+      userLang,
+    };
+  };
+
+  // 3. Check pending confirmation before invoking Gemini
+  const confKey = confirmationKey(userId, roomId);
+  const existingPending = pendingConfirmations.get(confKey);
+  if (existingPending) {
+    if (Date.now() - existingPending.createdAt > CONFIRMATION_TTL_MS) {
+      pendingConfirmations.delete(confKey);
+    } else {
+      const decision = checkConfirmationResponse(userMessageText);
+      if (decision === 'no') {
+        pendingConfirmations.delete(confKey);
+        return finalizeReply(st(userLang, 'action.canceled'));
+      }
+      if (decision === 'yes') {
+        pendingConfirmations.delete(confKey);
+        if (!canEditRoom) {
+          return finalizeReply(st(userLang, 'action.no_edit_permission'));
+        }
+        const execMsg = await executeConfirmedAction({
+          pending: existingPending,
+          supabase,
+          userId,
+          roomId,
+          lang: userLang,
+          channel,
+          flags: responseFlags,
+        });
+        return finalizeReply(execMsg);
+      }
+      // User changed topic -> drop stale confirmation
+      pendingConfirmations.delete(confKey);
+    }
+  }
+
+  // 4. Load Room Context (cards, attachments, members, labels, memory, app_knowledge, history)
+  const [
+    roomRes,
+    cardsRes,
+    membersRes,
+    labelsRes,
+    knowledgeRes,
+    memoryRes,
+    historyRes,
+    chain,
+  ] = await Promise.all([
+    supabase.from('rooms').select('id, title, parent_card_id').eq('id', roomId).maybeSingle(),
+    supabase
+      .from('cards')
+      .select(
+        'id, room_id, child_room_id, title, body, pos_x, pos_y, width, height, type, status, assignee_id, start_at, due_at, has_start_time, has_due_time, checklist, label_id, sticker_id, sticker_layout, sticker_locked, created_at'
+      )
+      .eq('room_id', roomId)
+      .is('deleted_at', null)
+      .order('created_at', { ascending: true }),
+    supabase.rpc('get_room_members', { target_room_id: roomId }),
+    supabase
+      .from('labels')
+      .select('id, name, color, owner_id')
+      .or(`owner_id.is.null,owner_id.eq.${userId}`)
+      .order('sort_order', { ascending: true }),
+    supabase.from('app_knowledge').select('section, content').order('sort_order', { ascending: true }),
+    supabase
+      .from('memory_chunks')
+      .select('id, level, summary, covers_from, covers_until')
+      .eq('room_id', roomId)
+      .eq('is_top', true)
+      .order('covers_from', { ascending: true }),
+    supabase
+      .from('agent_messages')
+      .select('role, content, attachment_description, created_at')
+      .eq('room_id', roomId)
+      .order('created_at', { ascending: false })
+      .limit(20),
+    getVisibleRoomChain(supabase, roomId, userId),
+  ]);
+
+  const roomTitle = (roomRes.data?.title || '').trim() || st(userLang, 'format.current_room');
+  const allRoomRows: RoomCardRow[] = (cardsRes.data || []) as RoomCardRow[];
+  const cardIdx = buildCardIndex(allRoomRows);
+  const selectedSet = new Set(Array.isArray(params.selected_card_ids) ? params.selected_card_ids : []);
+  const members: MemberInfo[] = Array.isArray(membersRes.data)
+    ? membersRes.data.map((m: any) => ({
+        user_id: m.id || m.user_id,
+        email: m.email || null,
+        display_name: m.display_name || null,
+        nickname: m.nickname || null,
+      }))
+    : [];
+  const memberById = new Map(members.map((m) => [m.user_id, m]));
+  const labelsList: Array<{ id: string; name: string; color: string }> = (labelsRes.data || []) as any[];
+  const labelById = new Map(labelsList.map((l) => [l.id, l]));
+
+  // Load attachment summaries for current room cards
+  const attMap = new Map<string, Array<{ id: string; content_type: string; description: string | null; url: string | null; table_snapshot: any }>>();
+  if (cardIdx.cards.length > 0) {
+    const { data: roomAtts } = await supabase
+      .from('attachments')
+      .select('id, card_id, content_type, description, url, table_snapshot')
+      .in('card_id', cardIdx.cards.map((c) => c.id))
+      .is('deleted_at', null);
+
+    for (const att of roomAtts || []) {
+      const list = attMap.get(att.card_id) || [];
+      list.push(att as any);
+      attMap.set(att.card_id, list);
+    }
+  }
+
+  // Memory chunk map M1..Mn
+  const memoryChunks = Array.isArray(memoryRes.data) ? memoryRes.data : [];
+  const memoryChunkByLabel = new Map<string, any>();
+  const memoryLines: string[] = [];
+  memoryChunks.forEach((mc: any, idx: number) => {
+    const label = `M${idx + 1}`;
+    memoryChunkByLabel.set(label, mc);
+    memoryLines.push(`[${label}] (L${mc.level}, ${mc.covers_from || ''}): ${mc.summary}`);
+  });
+
+  // Format canvas context
+  const cardLines: string[] = cardIdx.cards.map((c) => {
+    const ref = cardIdx.refById.get(c.id) || c.id;
+    const flagsArr: string[] = [];
+    if (selectedSet.has(c.id)) flagsArr.push('SELECTED');
+    if (c.type === 'task') flagsArr.push(`TASK:${c.status || 'todo'}`);
+    if (c.child_room_id) flagsArr.push('HAS_NESTED_ROOM');
+    if (c.assignee_id) {
+      const m = memberById.get(c.assignee_id);
+      flagsArr.push(`assignee=${m?.nickname || m?.display_name || m?.email || c.assignee_id}`);
+    }
+    if (c.due_at) flagsArr.push(`due=${c.due_at.slice(0, 10)}`);
+    if (c.label_id && labelById.has(c.label_id)) {
+      flagsArr.push(`label="${labelById.get(c.label_id)!.name}"`);
+    }
+    if (c.sticker_id && cardIdx.byId.has(c.sticker_id)) {
+      const stk = cardIdx.byId.get(c.sticker_id)!;
+      flagsArr.push(`in_sticker="${stk.title || 'Sticker'}"${stk.sticker_locked ? '(LOCKED)' : ''}`);
+    }
+    const atts = attMap.get(c.id) || [];
+    if (atts.length > 0) {
+      const attDescs = atts.map((a) => `${a.content_type}: ${a.description || a.url || 'file'}`).join('; ');
+      flagsArr.push(`attachments=[${attDescs.slice(0, 220)}]`);
+    }
+    const checklists = normalizeChecklist(c.checklist);
+    if (checklists.length > 0) {
+      flagsArr.push(
+        `checklists=[${checklists.map((g) => `"${g.title}" (${g.items.length} items)`).join(', ')}]`
+      );
+    }
+    const bodySnippet = (c.body || '').trim().replace(/\s+/g, ' ').slice(0, 220);
+    return `- [${ref}] "${c.title || 'Untitled'}" (${flagsArr.join(', ')})${bodySnippet ? `: ${bodySnippet}` : ''}`;
+  });
+
+  const stickerLines: string[] = cardIdx.stickers.map((s) => {
+    const ref = cardIdx.refById.get(s.id) || s.id;
+    return `- [${ref}] "${s.title || 'Sticker'}" (layout=${s.sticker_layout || 'free'}, locked=${Boolean(s.sticker_locked)})`;
+  });
+
+  const knowledgeText = (knowledgeRes.data || [])
+    .map((k: any) => `### ${k.section}\n${k.content}`)
+    .join('\n\n');
+
+  const breadcrumbsStr = chain.map((n) => n.title).join(' / ') || roomTitle;
+  const membersStr = members
+    .map((m) => `${m.display_name || m.email || 'Member'}${m.nickname ? ` (${m.nickname})` : ''}`)
+    .join(', ');
+  const labelsStr = labelsList.map((l) => l.name).join(', ');
+
+  const systemInstruction = `You are the built-in AI assistant inside SimpleTeam — a collaborative infinite spatial canvas workspace with rooms, note/task cards, checklists, stickers, file/media attachments, comments, and vector search.
+
+USER LANGUAGE: ${userLang === 'ru' ? 'Russian (respond in Russian unless user explicitly writes/asks in English)' : 'English (respond in English unless user explicitly writes/asks in Russian)'}.
+PERMISSIONS: ${canEditRoom ? 'User CAN edit this room.' : 'READ-ONLY access (user CANNOT modify cards/checklists/stickers; answer questions and search only).'}
+CURRENT DATE/TIME (UTC): ${new Date().toISOString()}
+CURRENT ROOM PATH: ${breadcrumbsStr} (roomId: ${roomId})
+ROOM MEMBERS: ${membersStr || 'none'}
+AVAILABLE LABELS: ${labelsStr || 'none'}
+
+${knowledgeText ? `APP KNOWLEDGE:\n${knowledgeText}\n` : ''}
+STICKERS IN CURRENT ROOM (${stickerLines.length}):
+${stickerLines.join('\n') || '(none)'}
+
+CARDS IN CURRENT ROOM (${cardLines.length}):
+${cardLines.join('\n') || '(empty room)'}
+
+${memoryLines.length > 0 ? `LONG-TERM MEMORY SUMMARIES (use expand_memory_chunk if details needed):\n${memoryLines.join('\n')}\n` : ''}
+${
+  hasAttachment
+    ? `CURRENT CHAT TURN HAS AN UPLOADED ATTACHMENT:
+- URL: ${params.attachment_url}
+- Content-Type: ${params.attachment_content_type || 'unknown'}
+- Description/Transcript: ${params.attachment_description || '(none)'}
+If the user asks to save/create a card with it or attach it to a card, call create_card(attach_pending_file=true) or attach_file_to_card.`
+    : ''
+}
+
+OPERATING RULES:
+1. Be concise, accurate, and helpful. Format lists and summaries cleanly with Markdown.
+2. When referencing cards in tools, prefer K1, K2... refs from the context above. Never invent card facts not present in context or tool output.
+3. For questions that may span nested rooms or other rooms, call query_cards first.
+4. For destructive or wide-impact actions (delete_all_cards_in_room, deleting multiple cards, bulk operations), call the corresponding tool — it will ask the user for confirmation automatically when needed.
+5. Respect locked stickers: never claim a card inside a locked sticker was edited/deleted.`;
+
+  // Build Gemini chat contents from recent history
+  const historyRows = (historyRes.data || []).slice().reverse();
+  const contents: any[] = [];
+  for (const h of historyRows) {
+    const role = h.role === 'assistant' ? 'model' : 'user';
+    const text =
+      (h.content || '') +
+      (h.attachment_description ? `\n[Attachment context: ${h.attachment_description}]` : '');
+    if (!text.trim()) continue;
+    // Merge consecutive turns of the same role to satisfy Gemini turn alternation
+    if (contents.length > 0 && contents[contents.length - 1].role === role) {
+      contents[contents.length - 1].parts.push({ text });
+    } else {
+      contents.push({ role, parts: [{ text }] });
+    }
+  }
+  if (contents.length === 0 || contents[contents.length - 1].role !== 'user') {
+    contents.push({ role: 'user', parts: [{ text: effectiveUserText }] });
+  }
+
+  // Track if a confirmation question was set during tool execution
+  let directReplyOverride: string | null = null;
+
+  // Execute tool call dispatcher
+  const runToolCall = async (name: string, args: Record<string, any>): Promise<Record<string, any>> => {
+    const writeTools = new Set([
+      'create_card',
+      'update_card',
+      'bulk_update_cards',
+      'delete_card',
+      'delete_all_cards_in_room',
+      'duplicate_card',
+      'arrange_cards',
+      'set_card_label',
+      'group_cards_into_room',
+      'merge_cards',
+      'move_cards_into_card',
+      'move_cards_up',
+      'create_sticker',
+      'update_sticker_layout',
+      'move_cards_to_sticker',
+      'delete_sticker',
+      'create_checklists',
+      'add_checklist_item',
+      'update_checklist_item',
+      'delete_checklist_item',
+      'rename_checklist',
+      'delete_checklist',
+      'cards_to_checklist_items',
+      'checklist_item_to_card',
+      'attach_file_to_card',
+      'delete_card_attachment',
+      'attach_google_link',
+      'translate_cards',
+      'undo_action',
+      'redo_action',
+    ]);
+
+    if (writeTools.has(name) && !canEditRoom) {
+      return { error: st(userLang, 'action.no_edit_permission') };
+    }
+
+    switch (name) {
+      case 'query_cards': {
+        const query = String(args.query || '').trim();
+        const limit = Math.min(20, Math.max(1, Number(args.limit || 8)));
+        if (!query) return { results: [] };
+
+        const matchedRows: any[] = [];
+        const seenIds = new Set<string>();
+
+        // Semantic search via embedText + match_cards RPC
+        try {
+          const vec = await embedText(query, {
+            userId,
+            roomId,
+            channel,
+            actionType: 'agent_search',
+          });
+          if (vec.length > 0) {
+            const { data: semRows, error: semErr } = await supabase.rpc('match_cards', {
+              query_embedding: vec,
+              match_threshold: 0.45,
+              match_count: limit,
+              requesting_user_id: userId,
+            });
+            if (!semErr && Array.isArray(semRows)) {
+              for (const r of semRows) {
+                const cid = r.id || r.card_id;
+                if (cid && !seenIds.has(cid)) {
+                  seenIds.add(cid);
+                  matchedRows.push(r);
+                }
+              }
+            }
+          }
+        } catch (err) {
+          console.warn('Semantic search fallback triggered:', err);
+        }
+
+        // Fallback keyword search across accessible rooms
+        if (matchedRows.length < limit) {
+          const { data: kwRows } = await supabase
+            .from('cards')
+            .select('id, room_id, title, body, type, status, due_at')
+            .is('deleted_at', null)
+            .or(`title.ilike.%${query.replace(/[%_,]/g, '')}%,body.ilike.%${query.replace(/[%_,]/g, '')}%`)
+            .limit(limit * 2);
+
+          for (const r of kwRows || []) {
+            if (seenIds.has(r.id)) continue;
+            const { data: ok } = await supabase.rpc('user_has_room_access', {
+              target_room_id: r.room_id,
+              uid: userId,
+            });
+            if (ok) {
+              seenIds.add(r.id);
+              matchedRows.push(r);
+              if (matchedRows.length >= limit) break;
+            }
+          }
+        }
+
+        const results: any[] = [];
+        for (const row of matchedRows.slice(0, limit)) {
+          const cid = row.id || row.card_id;
+          let fullRow = row;
+          if (!fullRow.room_id || fullRow.title === undefined) {
+            const { data: fetched } = await supabase
+              .from('cards')
+              .select('id, room_id, title, body, type, status, due_at')
+              .eq('id', cid)
+              .is('deleted_at', null)
+              .maybeSingle();
+            if (fetched) fullRow = fetched;
+          }
+          if (!fullRow?.id) continue;
+          const location = await formatRoomLocation(
+            supabase,
+            fullRow.room_id || roomId,
+            roomId,
+            userId,
+            userLang
+          );
+          recordUsedCard(fullRow);
+          results.push({
+            id: fullRow.id,
+            ref: cardIdx.refById.get(fullRow.id) || null,
+            title: fullRow.title,
+            body: (fullRow.body || '').slice(0, 500),
+            type: fullRow.type,
+            status: fullRow.status,
+            due_at: fullRow.due_at,
+            location,
+          });
+        }
+        return { results };
+      }
+
+      case 'expand_memory_chunk': {
+        const label = String(args.chunk_label || '').trim().toUpperCase();
+        const mc = memoryChunkByLabel.get(label);
+        if (!mc) return { error: st(userLang, 'memory.no_such_summary') };
+        usedMemoryChunkLabelsSet.add(label);
+
+        if (mc.level > 1 && Array.isArray(mc.child_ids) && mc.child_ids.length > 0) {
+          const { data: childChunks } = await supabase
+            .from('memory_chunks')
+            .select('id, level, summary, covers_from, covers_until')
+            .in('id', mc.child_ids)
+            .order('covers_from', { ascending: true });
+          return {
+            label,
+            level: mc.level,
+            children: childChunks || [],
+          };
+        }
+
+        const childIds: string[] = Array.isArray(mc.child_ids) ? mc.child_ids : [];
+        let msgsQuery = supabase
+          .from('agent_messages')
+          .select('role, content, attachment_description, created_at')
+          .eq('room_id', roomId)
+          .order('created_at', { ascending: true });
+        if (childIds.length > 0) {
+          msgsQuery = msgsQuery.in('id', childIds);
+        } else if (mc.covers_from && mc.covers_until) {
+          msgsQuery = msgsQuery.gte('created_at', mc.covers_from).lte('created_at', mc.covers_until);
+        }
+        const { data: msgs } = await msgsQuery.limit(30);
+        return {
+          label,
+          level: mc.level,
+          messages: (msgs || []).map((m: any) => ({
+            role: m.role === 'assistant' ? st(userLang, 'memory.role_assistant') : st(userLang, 'memory.role_user'),
+            content: m.content,
+            attachment: m.attachment_description || null,
+            created_at: m.created_at,
+          })),
+        };
+      }
+
+      case 'create_card': {
+        const desiredTitle = String(args.title || '').trim() || st(userLang, 'action.unnamed_card');
+        let finalTitle = desiredTitle;
+        const { data: nextTitle } = await supabase.rpc('next_available_card_title', {
+          target_room_id: roomId,
+          desired_title: desiredTitle,
+          exclude_card_id: null,
+        });
+        if (typeof nextTitle === 'string' && nextTitle.trim()) {
+          finalTitle = nextTitle.trim();
+        }
+
+        let stickerId: string | null = null;
+        if (args.sticker_title) {
+          const stkRes = resolveStickerReference(args.sticker_title, cardIdx, userLang);
+          if (stkRes.error) return { error: stkRes.error };
+          if (stkRes.sticker?.sticker_locked) {
+            return { error: st(userLang, 'sticker.locked_target', { title: stkRes.sticker.title }) };
+          }
+          stickerId = stkRes.sticker?.id || null;
+        }
+
+        const cardType = args.type === 'task' || args.assignee || args.due_at || args.start_at || args.status ? 'task' : 'note';
+        let assigneeId: string | null = null;
+        if (args.assignee) {
+          const aRes = resolveAssignee(args.assignee, members, userLang);
+          if (aRes.error) return { error: aRes.error };
+          assigneeId = aRes.member?.user_id || null;
+        }
+
+        const labelMatch = args.label_name ? getLabelMatch(args.label_name, labelsList) : null;
+        const startParsed = parseAgentDateInput(args.start_at);
+        const dueParsed = parseAgentDateInput(args.due_at);
+        const pos = findNextFreePosition(allRoomRows);
+
+        const { data: created, error: insErr } = await supabase
+          .from('cards')
+          .insert({
+            room_id: roomId,
+            title: finalTitle,
+            body: typeof args.body === 'string' ? args.body : '',
+            pos_x: pos.x,
+            pos_y: pos.y,
+            width: 240,
+            height: cardType === 'task' ? 110 : 80,
+            type: cardType,
+            status: cardType === 'task' ? (args.status || 'todo') : null,
+            assignee_id: cardType === 'task' ? assigneeId : null,
+            start_at: cardType === 'task' && startParsed ? startParsed.iso : null,
+            due_at: cardType === 'task' && dueParsed ? dueParsed.iso : null,
+            has_start_time: cardType === 'task' && startParsed ? startParsed.hasTime : false,
+            has_due_time: cardType === 'task' && dueParsed ? dueParsed.hasTime : false,
+            label_id: labelMatch?.id || null,
+            sticker_id: stickerId,
+            created_by: userId,
+          })
+          .select('id, room_id, title')
+          .single();
+
+        if (insErr || !created) {
+          return { error: st(userLang, 'card.create_failed', { title: desiredTitle, message: insErr?.message || '' }) };
+        }
+
+        await supabase.rpc('log_action', {
+          target_room_id: roomId,
+          p_action_type: 'create',
+          target_card_id: created.id,
+          p_before_state: null,
+          p_after_state: null,
+          p_user_id: userId,
+        });
+
+        if (args.attach_pending_file && params.attachment_url) {
+          await linkChatAttachmentToCard({
+            supabase,
+            userId,
+            roomId,
+            cardId: created.id,
+            attachmentUrl: params.attachment_url,
+            contentType: params.attachment_content_type,
+            description: params.attachment_description,
+            storagePath: params.attachment_storage_path,
+            channel,
+            lang: userLang,
+          });
+          responseFlags.cardAttached = true;
+        }
+
+        void updateCardEmbedding(created.id, { userId, roomId, channel });
+        responseFlags.cardCreated = true;
+        responseFlags.newCardId = created.id;
+        recordUsedCard(created);
+
+        const labelNote = labelMatch ? ` (${labelMatch.name})` : '';
+        if (finalTitle !== desiredTitle) {
+          return {
+            message: st(userLang, 'card.created_name_taken', { title: finalTitle, desiredTitle }),
+            card_id: created.id,
+          };
+        }
+        return {
+          message: st(userLang, 'card.created', { title: finalTitle, label: labelNote }),
+          card_id: created.id,
+        };
+      }
+
+      case 'update_card': {
+        const res = resolveCardReference(args.card_ref, cardIdx, userLang);
+        if (res.error || !res.card) return { error: res.error || st(userLang, 'card.update_not_found') };
+        const card = res.card;
+        if (isCardLockedBySticker(card, cardIdx)) {
+          const stk = card.sticker_id ? cardIdx.byId.get(card.sticker_id) : null;
+          return { error: st(userLang, 'sticker.locked_target', { title: stk?.title || '' }) };
+        }
+
+        const patch: Record<string, any> = {};
+        let renamedNotice: string | null = null;
+
+        if (typeof args.title === 'string' && args.title.trim()) {
+          const desiredTitle = args.title.trim();
+          let finalTitle = desiredTitle;
+          const { data: nextTitle } = await supabase.rpc('next_available_card_title', {
+            target_room_id: roomId,
+            desired_title: desiredTitle,
+            exclude_card_id: card.id,
+          });
+          if (typeof nextTitle === 'string' && nextTitle.trim()) {
+            finalTitle = nextTitle.trim();
+          }
+          patch.title = finalTitle;
+          if (finalTitle !== desiredTitle) {
+            renamedNotice = st(userLang, 'card.renamed_name_taken', { finalTitle, desiredTitle });
+          }
+        }
+
+        if (typeof args.body === 'string') patch.body = args.body;
+        if (args.type === 'note' || args.type === 'task') patch.type = args.type;
+        if (args.status === 'todo' || args.status === 'doing' || args.status === 'done') {
+          patch.status = args.status;
+          patch.type = 'task';
+        }
+        if (args.assignee !== undefined) {
+          const aRes = resolveAssignee(args.assignee, members, userLang);
+          if (aRes.error) return { error: aRes.error };
+          if (aRes.clear) {
+            patch.assignee_id = null;
+          } else if (aRes.member) {
+            patch.assignee_id = aRes.member.user_id;
+            patch.type = 'task';
+          }
+        }
+        if (args.start_at !== undefined) {
+          if (args.start_at === null || args.start_at === 'none' || args.start_at === '') {
+            patch.start_at = null;
+            patch.has_start_time = false;
+          } else {
+            const parsed = parseAgentDateInput(args.start_at);
+            if (parsed) {
+              patch.start_at = parsed.iso;
+              patch.has_start_time = parsed.hasTime;
+              patch.type = 'task';
+            }
+          }
+        }
+        if (args.due_at !== undefined) {
+          if (args.due_at === null || args.due_at === 'none' || args.due_at === '') {
+            patch.due_at = null;
+            patch.has_due_time = false;
+          } else {
+            const parsed = parseAgentDateInput(args.due_at);
+            if (parsed) {
+              const { data: maxRes } = await supabase.rpc('card_max_allowed_due', {
+                target_card_id: card.id,
+              });
+              const maxDueIso = typeof maxRes === 'string' ? maxRes : maxRes?.max_due || null;
+              if (maxDueIso && new Date(parsed.iso) > new Date(maxDueIso)) {
+                return {
+                  error: st(userLang, 'card.due_date_exceeded', {
+                    date: parsed.iso.slice(0, 10),
+                    maxDue: String(maxDueIso).slice(0, 10),
+                    room: '',
+                  }),
+                };
+              }
+              patch.due_at = parsed.iso;
+              patch.has_due_time = parsed.hasTime;
+              patch.type = 'task';
+            }
+          }
+        }
+        if (args.label_name !== undefined) {
+          if (args.label_name === null || args.label_name === 'none' || args.label_name === '') {
+            patch.label_id = null;
+          } else {
+            const lbl = getLabelMatch(args.label_name, labelsList);
+            if (!lbl) {
+              return {
+                error: st(userLang, 'label.not_found', {
+                  label: args.label_name,
+                  available: labelsList.map((l) => l.name).join(', ') || st(userLang, 'label.none_available'),
+                }),
+              };
+            }
+            patch.label_id = lbl.id;
+          }
+        }
+
+        if (Object.keys(patch).length === 0) {
+          return { message: st(userLang, 'action.no_changes_needed') };
+        }
+
+        const { error: updErr } = await supabase.rpc('update_cards_fields', {
+          card_ids: [card.id],
+          patch,
+          requesting_user_id: userId,
+        });
+
+        if (updErr) {
+          return { error: st(userLang, 'card.update_failed', { title: card.title, message: updErr.message }) };
+        }
+
+        void updateCardEmbedding(card.id, { userId, roomId, channel });
+        responseFlags.cardUpdated = true;
+        responseFlags.targetCardId = card.id;
+        recordUsedCard(card);
+        return { message: renamedNotice || st(userLang, 'card.updated_single', { name: `«${patch.title || card.title}»` }) };
+      }
+
+      case 'bulk_update_cards': {
+        const { cards } = resolveMultipleCardReferences(
+          args.card_refs,
+          cardIdx,
+          Array.from(selectedSet),
+          userLang
+        );
+        const editable = cards.filter((c) => !isCardLockedBySticker(c, cardIdx));
+        if (editable.length === 0) {
+          return { error: st(userLang, 'card.bulk_update_not_found') };
+        }
+
+        let assigneeEmail: string | null = null;
+        if (args.assignee) {
+          const aRes = resolveAssignee(args.assignee, members, userLang);
+          if (aRes.error) return { error: aRes.error };
+          assigneeEmail = aRes.member?.email || null;
+        }
+
+        let labelName: string | null = null;
+        if (args.label_name) {
+          const lbl = getLabelMatch(args.label_name, labelsList);
+          if (!lbl) {
+            return {
+              error: st(userLang, 'label.not_found', {
+                label: args.label_name,
+                available: labelsList.map((l) => l.name).join(', ') || st(userLang, 'label.none_available'),
+              }),
+            };
+          }
+          labelName = lbl.name;
+        }
+
+        const startParsed = parseAgentDateInput(args.start_at);
+        const dueParsed = parseAgentDateInput(args.due_at);
+        const cardIds = editable.map((c) => c.id);
+
+        if (editable.length > 3) {
+          const summary = st(userLang, 'confirm.bulk_update_cards', {
+            count: editable.length,
+            details: '',
+          });
+          pendingConfirmations.set(confKey, {
+            action: 'bulk_update_cards',
+            params: {
+              cardIds,
+              new_status: args.status ?? null,
+              new_assignee_email: assigneeEmail,
+              new_label_name: labelName,
+              clear_label: Boolean(args.clear_label),
+              new_start_at: startParsed?.iso ?? null,
+              new_due_at: dueParsed?.iso ?? null,
+              new_has_start_time: startParsed ? startParsed.hasTime : null,
+              new_has_due_time: dueParsed ? dueParsed.hasTime : null,
+              new_type: args.type ?? null,
+              details: '',
+              convertedText: '',
+            },
+            summary,
+            createdAt: Date.now(),
+          });
+          directReplyOverride = st(userLang, 'confirm.question', { summary });
+          return { needs_confirmation: true, question: directReplyOverride };
+        }
+
+        const { error } = await supabase.rpc('bulk_update_cards_logged', {
+          card_ids: cardIds,
+          requesting_user_id: userId,
+          new_status: args.status ?? null,
+          new_assignee_email: assigneeEmail,
+          new_label_name: labelName,
+          clear_label: Boolean(args.clear_label),
+          new_start_at: startParsed?.iso ?? null,
+          new_due_at: dueParsed?.iso ?? null,
+          new_has_start_time: startParsed ? startParsed.hasTime : null,
+          new_has_due_time: dueParsed ? dueParsed.hasTime : null,
+          new_type: args.type ?? null,
+        });
+        if (error) return { error: st(userLang, 'card.bulk_update_failed', { message: error.message }) };
+        responseFlags.cardUpdated = true;
+        editable.forEach((c) => {
+          recordUsedCard(c);
+          void updateCardEmbedding(c.id, { userId, roomId, channel });
+        });
+        return { message: st(userLang, 'card.bulk_update_success', { count: editable.length, details: '', converted: '' }) };
+      }
+
+      case 'delete_card': {
+        const { cards } = resolveMultipleCardReferences(
+          args.card_refs,
+          cardIdx,
+          Array.from(selectedSet),
+          userLang
+        );
+        const deletable = cards.filter((c) => !isCardLockedBySticker(c, cardIdx));
+        if (deletable.length === 0) {
+          return { error: st(userLang, 'card.delete_not_found') };
+        }
+        const names = deletable.map((c) => `«${c.title || st(userLang, 'action.unnamed_card')}»`).join(', ');
+        if (deletable.length > 1 || deletable.some((c) => c.child_room_id)) {
+          const summary = st(userLang, 'confirm.delete_cards_count', {
+            count: deletable.length,
+            names,
+          });
+          pendingConfirmations.set(confKey, {
+            action: 'delete_card',
+            params: { cardIds: deletable.map((c) => c.id), names },
+            summary,
+            createdAt: Date.now(),
+          });
+          directReplyOverride = st(userLang, 'confirm.question', { summary });
+          return { needs_confirmation: true, question: directReplyOverride };
+        }
+
+        const { error } = await supabase.rpc('delete_cards', {
+          card_ids: [deletable[0].id],
+          requesting_user_id: userId,
+        });
+        if (error) return { error: error.message };
+        responseFlags.cardDeleted = true;
+        return { message: st(userLang, 'card.deleted_single', { name: names }) };
+      }
+
+      case 'delete_all_cards_in_room': {
+        const deletable = cardIdx.cards.filter(
+          (c) => !c.child_room_id && !isCardLockedBySticker(c, cardIdx)
+        );
+        const preservedCount = cardIdx.cards.filter((c) => Boolean(c.child_room_id)).length;
+        if (deletable.length === 0) {
+          return { error: st(userLang, 'card.delete_none_in_room') };
+        }
+        const summary = st(userLang, 'confirm.delete_all', { count: deletable.length });
+        pendingConfirmations.set(confKey, {
+          action: 'delete_all_cards_in_room',
+          params: { cardIds: deletable.map((c) => c.id), preservedCount },
+          summary,
+          createdAt: Date.now(),
+        });
+        directReplyOverride = st(userLang, 'confirm.question', { summary });
+        return { needs_confirmation: true, question: directReplyOverride };
+      }
+
+      case 'duplicate_card': {
+        const { cards } = resolveMultipleCardReferences(
+          args.card_refs,
+          cardIdx,
+          Array.from(selectedSet),
+          userLang
+        );
+        if (cards.length === 0) return { error: st(userLang, 'card.duplicate_not_found') };
+        if (cards.length > 2) {
+          const summary = st(userLang, 'confirm.duplicate_cards', { count: cards.length });
+          pendingConfirmations.set(confKey, {
+            action: 'duplicate_card',
+            params: { cardIds: cards.map((c) => c.id) },
+            summary,
+            createdAt: Date.now(),
+          });
+          directReplyOverride = st(userLang, 'confirm.question', { summary });
+          return { needs_confirmation: true, question: directReplyOverride };
+        }
+        const { data, error } = await supabase.rpc('duplicate_cards', {
+          card_ids: cards.map((c) => c.id),
+          requesting_user_id: userId,
+        });
+        if (error) return { error: st(userLang, 'card.duplicate_failed', { message: error.message }) };
+        responseFlags.cardCreated = true;
+        const newIds: string[] = Array.isArray(data?.new_card_ids) ? data.new_card_ids : [];
+        if (newIds[0]) responseFlags.newCardId = newIds[0];
+        if (cards.length === 1) {
+          return { message: st(userLang, 'card.duplicate_success_single', { title: `«${cards[0].title}»` }) };
+        }
+        return { message: st(userLang, 'card.duplicate_success_multiple', { count: cards.length }) };
+      }
+
+      case 'arrange_cards': {
+        const mode: ArrangeMode = (
+          ['grid', 'align_left', 'align_top', 'distribute_h', 'distribute_v'].includes(args.mode)
+            ? args.mode
+            : 'grid'
+        ) as ArrangeMode;
+        const { cards } =
+          Array.isArray(args.card_refs) && args.card_refs.length > 0
+            ? resolveMultipleCardReferences(args.card_refs, cardIdx, [], userLang)
+            : selectedSet.size >= 2
+            ? resolveMultipleCardReferences([], cardIdx, Array.from(selectedSet), userLang)
+            : { cards: cardIdx.cards.filter((c) => !c.sticker_id) };
+
+        const movable = cards.filter((c) => !isCardLockedBySticker(c, cardIdx));
+        if (movable.length < 2) return { error: st(userLang, 'card.arrange_min_two') };
+
+        const arranged = computeArrangedPositions(
+          movable.map((c) => ({
+            id: c.id,
+            pos_x: c.pos_x,
+            pos_y: c.pos_y,
+            width: c.width,
+            height: c.height,
+          })),
+          mode
+        );
+        const moves = Array.from(arranged.entries()).map(([id, pos]) => ({
+          id,
+          pos_x: pos.pos_x,
+          pos_y: pos.pos_y,
+        }));
+        const { error } = await supabase.rpc('move_cards', {
+          moves,
+          requesting_user_id: userId,
+        });
+        if (error) return { error: error.message };
+        responseFlags.cardUpdated = true;
+        return {
+          message: st(userLang, 'card.arrange_success', {
+            count: moves.length,
+            mode: st(userLang, `card.arrange_mode_${mode}`),
+          }),
+        };
+      }
+
+      case 'set_card_label': {
+        const { cards } = resolveMultipleCardReferences(
+          args.card_refs,
+          cardIdx,
+          Array.from(selectedSet),
+          userLang
+        );
+        const editable = cards.filter((c) => !isCardLockedBySticker(c, cardIdx));
+        if (editable.length === 0) return { error: st(userLang, 'label.no_cards') };
+
+        const clearLabel = !args.label_name || /^(none|null|clear)$/i.test(String(args.label_name).trim());
+        let targetLabelName: string | null = null;
+        if (!clearLabel) {
+          const found = getLabelMatch(args.label_name, labelsList);
+          if (!found) {
+            return {
+              error: st(userLang, 'label.not_found', {
+                label: args.label_name,
+                available: labelsList.map((l) => l.name).join(', ') || st(userLang, 'label.none_available'),
+              }),
+            };
+          }
+          targetLabelName = found.name;
+        }
+
+        const { error } = await supabase.rpc('bulk_update_cards_logged', {
+          card_ids: editable.map((c) => c.id),
+          requesting_user_id: userId,
+          new_status: null,
+          new_assignee_email: null,
+          new_label_name: targetLabelName,
+          clear_label: clearLabel,
+          new_start_at: null,
+          new_due_at: null,
+          new_has_start_time: null,
+          new_has_due_time: null,
+          new_type: null,
+        });
+        if (error) {
+          return {
+            error: clearLabel
+              ? st(userLang, 'label.remove_failed', { message: error.message })
+              : st(userLang, 'label.set_failed', { message: error.message }),
+          };
+        }
+        responseFlags.cardUpdated = true;
+        if (editable.length === 1) {
+          return {
+            message: clearLabel
+              ? st(userLang, 'label.remove_single', { title: editable[0].title })
+              : st(userLang, 'label.set_single', { label: targetLabelName, title: editable[0].title }),
+          };
+        }
+        return {
+          message: clearLabel
+            ? st(userLang, 'label.remove_multiple', { count: editable.length })
+            : st(userLang, 'label.set_multiple', { label: targetLabelName, count: editable.length }),
+        };
+      }
+
+      case 'group_cards_into_room': {
+        const { cards } = resolveMultipleCardReferences(
+          args.card_refs,
+          cardIdx,
+          Array.from(selectedSet),
+          userLang
+        );
+        if (cards.length < 2) return { error: st(userLang, 'group.min_two') };
+        const { data, error } = await supabase.rpc('group_cards_into_room', {
+          card_ids: cards.map((c) => c.id),
+          requesting_user_id: userId,
+          new_card_title: args.title ? String(args.title).trim() : null,
+        });
+        if (error) return { error: st(userLang, 'group.failed', { message: error.message }) };
+        responseFlags.cardCreated = true;
+        if (data?.new_card_id) responseFlags.newCardId = data.new_card_id;
+        return {
+          message: st(userLang, 'group.success', {
+            count: cards.length,
+            title: data?.title || args.title || st(userLang, 'format.room_1'),
+          }),
+        };
+      }
+
+      case 'merge_cards': {
+        const { cards } = resolveMultipleCardReferences(
+          args.card_refs,
+          cardIdx,
+          Array.from(selectedSet),
+          userLang
+        );
+        if (cards.length < 2) return { error: st(userLang, 'merge.min_two') };
+        const { data, error } = await supabase.rpc('merge_cards_into_one', {
+          card_ids: cards.map((c) => c.id),
+          requesting_user_id: userId,
+          new_title: args.title ? String(args.title).trim() : null,
+        });
+        if (error) return { error: st(userLang, 'merge.failed', { message: error.message }) };
+        responseFlags.cardCreated = true;
+        responseFlags.cardDeleted = true;
+        if (data?.new_card_id) {
+          responseFlags.newCardId = data.new_card_id;
+          void summarizeMergedCard(data.new_card_id, userId, roomId, channel);
+        }
+        const keptInside = Number(data?.kept_inside || 0);
+        const assigneeDropped = Boolean(data?.assignee_dropped);
+        return {
+          message:
+            st(userLang, 'merge.success', { title: data?.title || args.title || st(userLang, 'format.room_1') }) +
+            (keptInside > 0 ? st(userLang, 'merge.kept_inside', { count: keptInside }) : '') +
+            (assigneeDropped ? st(userLang, 'merge.assignees_cleared') : ''),
+        };
+      }
+
+      case 'move_cards_into_card': {
+        const targetRes = resolveCardReference(args.target_card_ref, cardIdx, userLang);
+        if (targetRes.error || !targetRes.card) return { error: targetRes.error || st(userLang, 'card.target_not_found') };
+        const { cards } = resolveMultipleCardReferences(args.card_refs, cardIdx, [], userLang);
+        if (cards.length === 0) return { error: st(userLang, 'move_inside.no_cards') };
+        if (cards.some((c) => c.id === targetRes.card!.id)) {
+          return { error: st(userLang, 'move_inside.self') };
+        }
+        const { error } = await supabase.rpc('move_cards_into_card', {
+          card_ids: cards.map((c) => c.id),
+          target_card_id: targetRes.card.id,
+          requesting_user_id: userId,
+        });
+        if (error) return { error: st(userLang, 'move_inside.failed', { message: error.message }) };
+        responseFlags.cardDeleted = true;
+        return {
+          message: st(userLang, 'move_inside.success', {
+            count: cards.length,
+            title: targetRes.card.title,
+          }),
+        };
+      }
+
+      case 'move_cards_up': {
+        if (!roomRes.data?.parent_card_id) {
+          return { error: st(userLang, 'move_up.no_level_above') };
+        }
+        const { data: parentCard } = await supabase
+          .from('cards')
+          .select('room_id')
+          .eq('id', roomRes.data.parent_card_id)
+          .maybeSingle();
+        if (!parentCard?.room_id) return { error: st(userLang, 'move_up.no_level_above') };
+        const { data: canEditParent } = await supabase.rpc('user_can_edit_room', {
+          target_room_id: parentCard.room_id,
+          uid: userId,
+        });
+        if (canEditParent !== true) return { error: st(userLang, 'move_up.no_access_above') };
+
+        let targetIds: string[] = [];
+        if (args.sticker_title) {
+          const stkRes = resolveStickerReference(args.sticker_title, cardIdx, userLang);
+          if (stkRes.error || !stkRes.sticker) return { error: stkRes.error };
+          targetIds = [stkRes.sticker.id];
+        } else {
+          const { cards } = resolveMultipleCardReferences(
+            args.card_refs,
+            cardIdx,
+            Array.from(selectedSet),
+            userLang
+          );
+          targetIds = cards.map((c) => c.id);
+        }
+        if (targetIds.length === 0) return { error: st(userLang, 'move_up.no_cards') };
+
+        const { error } = await supabase.rpc('move_cards_up', {
+          card_ids: targetIds,
+          requesting_user_id: userId,
+          p_log_room: roomId,
+          p_with_members: Boolean(args.with_members ?? true),
+          p_moves: [],
+        });
+        if (error) return { error: st(userLang, 'move_up.failed', { message: error.message }) };
+        responseFlags.cardDeleted = true;
+        return {
+          message: st(userLang, 'move_up.success', {
+            count: targetIds.length,
+            roomTitle: st(userLang, 'format.parent_room'),
+          }),
+        };
+      }
+
+      case 'create_sticker': {
+        const title = String(args.title || '').trim();
+        if (!title) return { error: st(userLang, 'sticker.title_required') };
+        const { cards } = Array.isArray(args.card_refs)
+          ? resolveMultipleCardReferences(args.card_refs, cardIdx, [], userLang)
+          : { cards: [] };
+        const pos = findNextFreePosition(allRoomRows);
+        const { data, error } = await supabase.rpc('create_sticker', {
+          target_room_id: roomId,
+          requesting_user_id: userId,
+          card_ids: cards.map((c) => c.id),
+          p_x: pos.x,
+          p_y: pos.y,
+          p_width: 480,
+          p_height: 320,
+          p_title: title,
+        });
+        if (error) return { error: st(userLang, 'sticker.create_failed', { message: error.message }) };
+        const stickerId = data?.sticker_id || data?.id || null;
+        if (args.layout === 'column' && stickerId) {
+          await supabase.rpc('set_sticker_layout', {
+            p_sticker: stickerId,
+            requesting_user_id: userId,
+            p_layout: 'column',
+            p_moves: [],
+            p_log_room: roomId,
+          });
+        }
+        responseFlags.cardCreated = true;
+        if (stickerId) responseFlags.newCardId = stickerId;
+        const countStr = cards.length > 0 ? st(userLang, 'sticker.cards_count', { count: cards.length }) : '';
+        return {
+          message: st(userLang, args.layout === 'column' ? 'sticker.created_column' : 'sticker.created', {
+            title,
+            count: countStr,
+          }),
+        };
+      }
+
+      case 'update_sticker_layout': {
+        const stkRes = resolveStickerReference(args.sticker_title, cardIdx, userLang);
+        if (stkRes.error || !stkRes.sticker) return { error: stkRes.error };
+        const layout = args.layout === 'column' ? 'column' : args.layout === 'free' ? 'free' : null;
+        if (!layout) return { error: st(userLang, 'sticker.layout_invalid') };
+        const curLayout = stkRes.sticker.sticker_layout === 'column' ? 'column' : 'free';
+        if (curLayout === layout) {
+          return {
+            message: st(
+              userLang,
+              layout === 'column' ? 'sticker.layout_already_column' : 'sticker.layout_already_free',
+              { title: stkRes.sticker.title }
+            ),
+          };
+        }
+        const { error } = await supabase.rpc('set_sticker_layout', {
+          p_sticker: stkRes.sticker.id,
+          requesting_user_id: userId,
+          p_layout: layout,
+          p_moves: [],
+          p_log_room: roomId,
+        });
+        if (error) return { error: st(userLang, 'sticker.layout_failed', { message: error.message }) };
+        responseFlags.cardUpdated = true;
+        return {
+          message: st(
+            userLang,
+            layout === 'column' ? 'sticker.layout_switched_column' : 'sticker.layout_switched_free',
+            { title: stkRes.sticker.title }
+          ),
+        };
+      }
+
+      case 'move_cards_to_sticker': {
+        const { cards } = resolveMultipleCardReferences(args.card_refs, cardIdx, [], userLang);
+        if (cards.length === 0) return { error: st(userLang, 'sticker.move_no_cards') };
+
+        if (args.to_canvas) {
+          const toMove = cards.filter((c) => Boolean(c.sticker_id) && !isCardLockedBySticker(c, cardIdx));
+          if (toMove.length === 0) return { message: st(userLang, 'sticker.moved_already_canvas') };
+          const { error } = await supabase.rpc('update_cards_fields', {
+            card_ids: toMove.map((c) => c.id),
+            patch: { sticker_id: null },
+            requesting_user_id: userId,
+          });
+          if (error) return { error: st(userLang, 'sticker.move_failed', { message: error.message }) };
+          responseFlags.cardUpdated = true;
+          return { message: st(userLang, 'sticker.moved_to_canvas', { count: toMove.length }) };
+        }
+
+        const stkRes = resolveStickerReference(args.sticker_title, cardIdx, userLang);
+        if (stkRes.error || !stkRes.sticker) return { error: stkRes.error || st(userLang, 'sticker.move_target_required') };
+        if (stkRes.sticker.sticker_locked) {
+          return { error: st(userLang, 'sticker.locked_target', { title: stkRes.sticker.title }) };
+        }
+        const toMove = cards.filter((c) => c.sticker_id !== stkRes.sticker!.id && !isCardLockedBySticker(c, cardIdx));
+        if (toMove.length === 0) {
+          return { message: st(userLang, 'sticker.moved_already_there', { title: stkRes.sticker.title }) };
+        }
+        const { error } = await supabase.rpc('update_cards_fields', {
+          card_ids: toMove.map((c) => c.id),
+          patch: { sticker_id: stkRes.sticker.id },
+          requesting_user_id: userId,
+        });
+        if (error) return { error: st(userLang, 'sticker.move_failed', { message: error.message }) };
+        responseFlags.cardUpdated = true;
+        return {
+          message: st(userLang, 'sticker.moved_to_sticker', {
+            count: toMove.length,
+            title: stkRes.sticker.title,
+          }),
+        };
+      }
+
+      case 'delete_sticker': {
+        const stkRes = resolveStickerReference(args.sticker_title, cardIdx, userLang);
+        if (stkRes.error || !stkRes.sticker) return { error: stkRes.error };
+        const stk = stkRes.sticker;
+        if (stk.sticker_locked) {
+          return { error: st(userLang, 'sticker.locked_target', { title: stk.title }) };
+        }
+        if (args.delete_items) {
+          const summary = st(userLang, 'confirm.delete_cards_count', {
+            count: allRoomRows.filter((c) => c.sticker_id === stk.id).length + 1,
+            names: `«${stk.title}»`,
+          });
+          pendingConfirmations.set(confKey, {
+            action: 'delete_sticker',
+            params: { sticker_id: stk.id, sticker_title: stk.title },
+            summary,
+            createdAt: Date.now(),
+          });
+          directReplyOverride = st(userLang, 'confirm.question', { summary });
+          return { needs_confirmation: true, question: directReplyOverride };
+        }
+        const membersOfStk = allRoomRows
+          .filter((c) => c.sticker_id === stk.id && c.type !== 'sticker')
+          .map((c) => ({
+            id: c.id,
+            pos_x: c.pos_x,
+            pos_y: c.pos_y,
+            width: c.width || 240,
+            height: c.height || 80,
+          }));
+        const { error } = await supabase.rpc('delete_sticker', {
+          p_sticker: stk.id,
+          requesting_user_id: userId,
+          p_moves: membersOfStk,
+          p_log_room: roomId,
+        });
+        if (error) return { error: st(userLang, 'sticker.delete_failed', { message: error.message }) };
+        responseFlags.cardDeleted = true;
+        return { message: st(userLang, 'sticker.deleted', { title: stk.title }) };
+      }
+
+      case 'create_checklists': {
+        let card: RoomCardRow | undefined;
+        if (args.card_ref) {
+          const cRes = resolveCardReference(args.card_ref, cardIdx, userLang);
+          if (cRes.error || !cRes.card) return { error: cRes.error };
+          card = cRes.card;
+        } else if (selectedSet.size === 1) {
+          card = cardIdx.byId.get(Array.from(selectedSet)[0]);
+        }
+        if (!card) return { error: st(userLang, 'checklist.specify_card_for_create') };
+        if (!Array.isArray(args.lists) || args.lists.length === 0) {
+          return { error: st(userLang, 'checklist.no_items_specified') };
+        }
+
+        let listsCreated = 0;
+        let itemsCreated = 0;
+        for (const listSpec of args.lists) {
+          const listId = randomUUID();
+          const { error: listErr } = await supabase.rpc('add_checklist_list', {
+            p_card: card.id,
+            requesting_user_id: userId,
+            p_list_id: listId,
+            p_title: listSpec.title || null,
+            p_log_room: roomId,
+          });
+          if (listErr) {
+            return {
+              error: st(userLang, 'checklist.create_list_failed', {
+                title: listSpec.title || '',
+                message: listErr.message,
+              }),
+            };
+          }
+          listsCreated++;
+          for (const rawText of listSpec.items || []) {
+            const text = String(rawText || '').trim();
+            if (!text) continue;
+            const { error: itemErr } = await supabase.rpc('add_checklist_item', {
+              p_card: card.id,
+              requesting_user_id: userId,
+              p_list_id: listId,
+              p_text: text,
+              p_position: null,
+              p_is_task: Boolean(listSpec.is_task),
+              p_log_room: roomId,
+            });
+            if (itemErr) {
+              return { error: st(userLang, 'checklist.item_add_failed', { message: itemErr.message }) };
+            }
+            itemsCreated++;
+          }
+        }
+        responseFlags.cardUpdated = true;
+        responseFlags.targetCardId = card.id;
+        return {
+          message: st(userLang, 'checklist.bulk_create_success', {
+            itemsCount: itemsCreated,
+            listsCount: listsCreated,
+            title: card.title,
+          }),
+        };
+      }
+
+      case 'add_checklist_item': {
+        const cRes = resolveCardReference(args.card_ref, cardIdx, userLang);
+        if (cRes.error || !cRes.card) return { error: cRes.error || st(userLang, 'checklist.target_not_found') };
+        const itemText = String(args.text || '').trim();
+        if (!itemText) return { error: st(userLang, 'checklist.item_text_required') };
+
+        const details = await loadCardChecklistDetails(supabase, cRes.card, userLang);
+        let targetListId: string | null = null;
+        let targetListTitle = st(userLang, 'format.checklist_1');
+        if (details.length > 0) {
+          const gRes = findChecklistGroup(details, cRes.card.title, args.list_title, userLang);
+          if (gRes.error) return { error: gRes.error };
+          if (gRes.group) {
+            targetListId = gRes.group.id;
+            targetListTitle = gRes.group.title;
+          }
+        }
+
+        const { error } = await supabase.rpc('add_checklist_item', {
+          p_card: cRes.card.id,
+          requesting_user_id: userId,
+          p_list_id: targetListId,
+          p_text: itemText,
+          p_position: null,
+          p_is_task: Boolean(args.is_task),
+          p_log_room: roomId,
+        });
+        if (error) return { error: st(userLang, 'checklist.item_add_failed', { message: error.message }) };
+        responseFlags.cardUpdated = true;
+        responseFlags.targetCardId = cRes.card.id;
+        return {
+          message: st(userLang, 'checklist.item_added', {
+            text: itemText,
+            listTitle: args.list_title || targetListTitle,
+            cardTitle: cRes.card.title,
+          }),
+        };
+      }
+
+      case 'update_checklist_item': {
+        const cRes = resolveCardReference(args.card_ref, cardIdx, userLang);
+        if (cRes.error || !cRes.card) return { error: cRes.error || st(userLang, 'checklist.target_not_found') };
+        const details = await loadCardChecklistDetails(supabase, cRes.card, userLang);
+        const fRes = findChecklistItem(
+          details,
+          cRes.card.title,
+          { listTitle: args.list_title, itemIndex: args.item_index, itemText: args.item_text },
+          userLang
+        );
+        if (fRes.error || !fRes.resolved) return { error: fRes.error || st(userLang, 'checklist.item_generic_not_found') };
+
+        const { group, item } = fRes.resolved;
+        if (!item.card_id) return { error: st(userLang, 'checklist.item_generic_not_found') };
+
+        const patch: Record<string, any> = {};
+        const changeNotes: string[] = [];
+
+        if (typeof args.done === 'boolean') {
+          patch.status = args.done ? 'done' : 'todo';
+          changeNotes.push(st(userLang, args.done ? 'format.marked_done' : 'format.unmarked'));
+        }
+        if (args.status === 'todo' || args.status === 'doing' || args.status === 'done') {
+          patch.status = args.status;
+          patch.type = 'task';
+          changeNotes.push(st(userLang, 'format.status', { status: st(userLang, `format.${args.status}`) }));
+        }
+        if (typeof args.new_text === 'string' && args.new_text.trim()) {
+          patch.title = args.new_text.trim();
+          changeNotes.push(st(userLang, 'format.text', { text: patch.title }));
+        }
+        if (args.assignee !== undefined) {
+          const aRes = resolveAssignee(args.assignee, members, userLang);
+          if (aRes.error) return { error: aRes.error };
+          if (aRes.clear) {
+            patch.assignee_id = null;
+            changeNotes.push(st(userLang, 'format.assignee_removed'));
+          } else if (aRes.member) {
+            patch.assignee_id = aRes.member.user_id;
+            patch.type = 'task';
+            changeNotes.push(st(userLang, 'format.assignee', { email: aRes.member.email || aRes.member.nickname || '' }));
+          }
+        }
+        if (args.due_at !== undefined) {
+          const parsed = parseAgentDateInput(args.due_at);
+          if (parsed) {
+            patch.due_at = parsed.iso;
+            patch.has_due_time = parsed.hasTime;
+            patch.type = 'task';
+            changeNotes.push(st(userLang, 'format.due', { date: parsed.iso.slice(0, 10) }));
+          }
+        }
+
+        if (Object.keys(patch).length === 0) {
+          return {
+            message: st(userLang, 'checklist.item_left_unchanged', {
+              text: fRes.resolved.text,
+              listTitle: group.title,
+              cardTitle: cRes.card.title,
+            }),
+          };
+        }
+
+        const { error } = await supabase.rpc('update_cards_fields', {
+          card_ids: [item.card_id],
+          patch,
+          requesting_user_id: userId,
+        });
+        if (error) return { error: st(userLang, 'checklist.update_failed', { message: error.message }) };
+
+        responseFlags.cardUpdated = true;
+        responseFlags.targetCardId = cRes.card.id;
+        return {
+          message: st(userLang, 'checklist.updated_item', {
+            text: fRes.resolved.text,
+            listTitle: group.title,
+            cardTitle: cRes.card.title,
+            details: changeNotes.join(', '),
+          }),
+        };
+      }
+
+      case 'delete_checklist_item': {
+        const cRes = resolveCardReference(args.card_ref, cardIdx, userLang);
+        if (cRes.error || !cRes.card) return { error: cRes.error };
+        const details = await loadCardChecklistDetails(supabase, cRes.card, userLang);
+        const fRes = findChecklistItem(
+          details,
+          cRes.card.title,
+          { listTitle: args.list_title, itemIndex: args.item_index, itemText: args.item_text },
+          userLang
+        );
+        if (fRes.error || !fRes.resolved) return { error: fRes.error };
+        if (!fRes.resolved.item.card_id) return { error: st(userLang, 'checklist.item_generic_not_found') };
+
+        const { error } = await supabase.rpc('delete_cards', {
+          card_ids: [fRes.resolved.item.card_id],
+          requesting_user_id: userId,
+        });
+        if (error) return { error: st(userLang, 'checklist.delete_failed', { message: error.message }) };
+        responseFlags.cardUpdated = true;
+        responseFlags.targetCardId = cRes.card.id;
+        return {
+          message: st(userLang, 'checklist.item_deleted', {
+            text: fRes.resolved.text,
+            listTitle: fRes.resolved.group.title,
+            cardTitle: cRes.card.title,
+          }),
+        };
+      }
+
+      case 'rename_checklist': {
+        const cRes = resolveCardReference(args.card_ref, cardIdx, userLang);
+        if (cRes.error || !cRes.card) return { error: cRes.error };
+        const newTitle = String(args.new_title || '').trim();
+        if (!newTitle) return { error: st(userLang, 'checklist.rename_list_empty') };
+        const details = await loadCardChecklistDetails(supabase, cRes.card, userLang);
+        const gRes = findChecklistGroup(details, cRes.card.title, args.old_title, userLang);
+        if (gRes.error || !gRes.group) return { error: gRes.error };
+
+        let finalTitle = newTitle;
+        const { data: uniqTitle } = await supabase.rpc('next_available_checklist_title', {
+          target_card_id: cRes.card.id,
+          desired_title: newTitle,
+          exclude_list_id: gRes.group.id,
+        });
+        if (typeof uniqTitle === 'string' && uniqTitle.trim()) {
+          finalTitle = uniqTitle.trim();
+        }
+
+        if (gRes.group.sticker_id) {
+          const { error } = await supabase.rpc('update_cards_fields', {
+            card_ids: [gRes.group.sticker_id],
+            patch: { title: finalTitle },
+            requesting_user_id: userId,
+          });
+          if (error) return { error: st(userLang, 'checklist.rename_list_failed', { message: error.message }) };
+        } else {
+          const updated = normalizeChecklist(cRes.card.checklist).map((g) =>
+            g.id === gRes.group!.id ? { ...g, title: finalTitle } : g
+          );
+          const { error } = await supabase.rpc('update_cards_fields', {
+            card_ids: [cRes.card.id],
+            patch: { checklist: updated },
+            requesting_user_id: userId,
+          });
+          if (error) return { error: st(userLang, 'checklist.rename_list_failed', { message: error.message }) };
+        }
+
+        responseFlags.cardUpdated = true;
+        responseFlags.targetCardId = cRes.card.id;
+        return {
+          message: st(userLang, 'checklist.rename_list_success', {
+            oldTitle: gRes.group.title,
+            newTitle: finalTitle,
+            cardTitle: cRes.card.title,
+          }),
+        };
+      }
+
+      case 'delete_checklist': {
+        const cRes = resolveCardReference(args.card_ref, cardIdx, userLang);
+        if (cRes.error || !cRes.card) return { error: cRes.error };
+        const details = await loadCardChecklistDetails(supabase, cRes.card, userLang);
+        const gRes = findChecklistGroup(details, cRes.card.title, args.list_title, userLang);
+        if (gRes.error || !gRes.group) return { error: gRes.error };
+
+        const count = gRes.group.items.length;
+        if (count > 0) {
+          const summary = st(userLang, 'confirm.delete_checklist', {
+            title: gRes.group.title,
+            count,
+            cardTitle: cRes.card.title,
+          });
+          pendingConfirmations.set(confKey, {
+            action: 'delete_checklist',
+            params: {
+              card_id: cRes.card.id,
+              card_title: cRes.card.title,
+              list_id: gRes.group.id,
+              target_list_id: gRes.group.id,
+              list_title: gRes.group.title,
+            },
+            lastTargetCardId: cRes.card.id,
+            summary,
+            createdAt: Date.now(),
+          });
+          directReplyOverride = st(userLang, 'confirm.question', { summary });
+          return { needs_confirmation: true, question: directReplyOverride };
+        }
+
+        const { error } = await supabase.rpc('delete_checklist_list', {
+          p_card: cRes.card.id,
+          requesting_user_id: userId,
+          p_list_id: gRes.group.id,
+          p_log_room: roomId,
+        });
+        if (error) return { error: st(userLang, 'checklist.delete_list_failed', { message: error.message }) };
+        responseFlags.cardUpdated = true;
+        responseFlags.targetCardId = cRes.card.id;
+        return {
+          message: st(userLang, 'checklist.delete_list_success', {
+            title: gRes.group.title,
+            cardTitle: cRes.card.title,
+          }),
+        };
+      }
+
+      case 'cards_to_checklist_items': {
+        const targetRes = resolveCardReference(args.target_card_ref, cardIdx, userLang);
+        if (targetRes.error || !targetRes.card) return { error: targetRes.error };
+        const { cards } = resolveMultipleCardReferences(args.card_refs, cardIdx, [], userLang);
+        if (cards.length === 0) return { error: st(userLang, 'checklist.cards_to_checklist_no_cards') };
+        if (cards.some((c) => c.id === targetRes.card!.id)) {
+          return { error: st(userLang, 'checklist.cards_to_checklist_self') };
+        }
+
+        let targetListId: string | null = null;
+        if (args.list_title) {
+          const details = await loadCardChecklistDetails(supabase, targetRes.card, userLang);
+          const gRes = findChecklistGroup(details, targetRes.card.title, args.list_title, userLang);
+          if (gRes.group) targetListId = gRes.group.id;
+        }
+
+        const { error } = await supabase.rpc('cards_to_checklist_items', {
+          card_ids: cards.map((c) => c.id),
+          target_card_id: targetRes.card.id,
+          requesting_user_id: userId,
+          p_target_list_id: targetListId,
+          p_position: null,
+          p_force: false,
+          p_log_room: roomId,
+        });
+        if (error) return { error: st(userLang, 'checklist.cards_to_checklist_failed', { message: error.message }) };
+        responseFlags.cardUpdated = true;
+        responseFlags.cardDeleted = true;
+        responseFlags.targetCardId = targetRes.card.id;
+        return {
+          message: st(userLang, 'checklist.cards_to_checklist_success', {
+            count: cards.length,
+            title: targetRes.card.title,
+          }),
+        };
+      }
+
+      case 'checklist_item_to_card': {
+        const cRes = resolveCardReference(args.card_ref, cardIdx, userLang);
+        if (cRes.error || !cRes.card) return { error: cRes.error };
+        const details = await loadCardChecklistDetails(supabase, cRes.card, userLang);
+        const fRes = findChecklistItem(
+          details,
+          cRes.card.title,
+          { listTitle: args.list_title, itemIndex: args.item_index, itemText: args.item_text },
+          userLang
+        );
+        if (fRes.error || !fRes.resolved) return { error: fRes.error };
+        const mode = args.mode === 'inside' ? 'inside' : 'canvas';
+        const pos = findNextFreePosition(allRoomRows);
+        const { data, error } = await supabase.rpc('checklist_item_to_card', {
+          p_src_card: cRes.card.id,
+          p_item_id: fRes.resolved.item.id,
+          requesting_user_id: userId,
+          p_mode: mode,
+          p_x: pos.x,
+          p_y: pos.y,
+          p_sticker_id: null,
+          p_log_room: roomId,
+          p_width: null,
+          p_height: null,
+        });
+        if (error) return { error: st(userLang, 'checklist.to_card_failed', { message: error.message }) };
+        responseFlags.cardCreated = true;
+        responseFlags.cardUpdated = true;
+        if (data?.new_card_id) responseFlags.newCardId = data.new_card_id;
+        return {
+          message: st(
+            userLang,
+            mode === 'inside' ? 'checklist.to_card_inside' : 'checklist.to_card_canvas',
+            { text: fRes.resolved.text, title: cRes.card.title }
+          ),
+        };
+      }
+
+      case 'attach_file_to_card': {
+        if (!params.attachment_url) {
+          return { error: st(userLang, 'error.attachment_not_found') };
+        }
+        const cRes = resolveCardReference(args.card_ref, cardIdx, userLang);
+        if (cRes.error || !cRes.card) return { error: cRes.error };
+        await linkChatAttachmentToCard({
+          supabase,
+          userId,
+          roomId,
+          cardId: cRes.card.id,
+          attachmentUrl: params.attachment_url,
+          contentType: params.attachment_content_type,
+          description: params.attachment_description,
+          storagePath: params.attachment_storage_path,
+          channel,
+          lang: userLang,
+        });
+        responseFlags.cardAttached = true;
+        responseFlags.targetCardId = cRes.card.id;
+        return { message: st(userLang, 'attachment.attached_to_card', { title: cRes.card.title }) };
+      }
+
+      case 'delete_card_attachment': {
+        const cRes = resolveCardReference(args.card_ref, cardIdx, userLang);
+        if (cRes.error || !cRes.card) return { error: cRes.error };
+        const atts = attMap.get(cRes.card.id) || [];
+        if (atts.length === 0) {
+          return { error: st(userLang, 'attachment.card_has_none', { title: cRes.card.title }) };
+        }
+        let targetAtt = atts[0];
+        if (atts.length > 1) {
+          const i = typeof args.attachment_index === 'number' ? args.attachment_index - 1 : -1;
+          if (i < 0 || i >= atts.length) {
+            const itemsList = atts
+              .map((a, idx) => `${idx + 1}. ${a.description || a.content_type}`)
+              .join('\n');
+            return {
+              error: st(userLang, 'attachment.select_which_to_delete', {
+                title: cRes.card.title,
+                items: itemsList,
+              }),
+            };
+          }
+          targetAtt = atts[i];
+        }
+        const { error: delErr } = await supabase
+          .from('attachments')
+          .update({ deleted_at: new Date().toISOString() })
+          .eq('id', targetAtt.id);
+        if (delErr) return { error: delErr.message };
+        await supabase.rpc('log_action', {
+          target_room_id: roomId,
+          p_action_type: 'attachment_delete',
+          target_card_id: cRes.card.id,
+          p_before_state: { attachment_id: targetAtt.id },
+          p_after_state: null,
+          p_user_id: userId,
+        });
+        responseFlags.attachmentRemoved = true;
+        responseFlags.targetCardId = cRes.card.id;
+        return { message: st(userLang, 'attachment.deleted', { title: cRes.card.title }) };
+      }
+
+      case 'attach_google_link': {
+        const url = String(args.url || '').trim();
+        if (!url) return { error: st(userLang, 'table.specify_url') };
+        let cardIdForLink: string | null = null;
+        if (args.card_ref) {
+          const cRes = resolveCardReference(args.card_ref, cardIdx, userLang);
+          if (cRes.error || !cRes.card) return { error: cRes.error };
+          cardIdForLink = cRes.card.id;
+        }
+        const pos = findNextFreePosition(allRoomRows);
+        const linkRes = await attachGoogleLinkForUser({
+          userId,
+          supabase,
+          lang: userLang,
+          channel,
+          url,
+          card_id: cardIdForLink,
+          room_id: cardIdForLink ? null : roomId,
+          pos_x: pos.x,
+          pos_y: pos.y,
+        });
+        if (cardIdForLink) {
+          responseFlags.cardAttached = true;
+          responseFlags.targetCardId = cardIdForLink;
+        } else {
+          responseFlags.cardCreated = true;
+          if (linkRes.card_ids[0]) responseFlags.newCardId = linkRes.card_ids[0];
+        }
+        return {
+          message: cardIdForLink
+            ? st(userLang, 'googleLink.attached_to_card', { kind: linkRes.kind, title: linkRes.title })
+            : st(userLang, 'googleLink.created_card', { kind: linkRes.kind, title: linkRes.title }),
+          ...linkRes,
+        };
+      }
+
+      case 'read_table': {
+        const cRes = resolveCardReference(args.card_ref, cardIdx, userLang);
+        if (cRes.error || !cRes.card) return { error: cRes.error || st(userLang, 'table.specify_card') };
+        const atts = attMap.get(cRes.card.id) || [];
+        const tableAtt = atts.find((a) => a.table_snapshot && Array.isArray(a.table_snapshot.sheets));
+        if (!tableAtt) {
+          return { error: st(userLang, 'table.not_found_on_card', { title: cRes.card.title }) };
+        }
+        recordUsedCard(cRes.card);
+        const sheets = tableAtt.table_snapshot.sheets || [];
+        const sIdx = Math.min(sheets.length - 1, Math.max(0, Number(args.sheet_index || 0)));
+        const sheet = sheets[sIdx];
+        if (!sheet) return { error: st(userLang, 'table.data_unavailable', { title: cRes.card.title }) };
+
+        const offset = Math.max(0, Number(args.offset || 0));
+        const limit = Math.min(100, Math.max(1, Number(args.limit || 40)));
+        const rowsSlice = (sheet.rows || []).slice(offset, offset + limit);
+        const header = st(userLang, 'table.data_header', {
+          title: tableAtt.table_snapshot.title || cRes.card.title,
+          sheet: sheet.name || 'Sheet1',
+          start: offset + 1,
+          end: offset + rowsSlice.length,
+          total: sheet.total_rows ?? sheet.rows?.length ?? 0,
+        });
+        const formattedRows = [
+          (sheet.columns || []).join(' | '),
+          ...rowsSlice.map((r: string[]) => r.join(' | ')),
+        ].join('\n');
+        return { content: header + formattedRows };
+      }
+
+      case 'read_file': {
+        const cRes = resolveCardReference(args.card_ref, cardIdx, userLang);
+        if (cRes.error || !cRes.card) return { error: cRes.error };
+        recordUsedCard(cRes.card);
+        const { data: atts } = await supabase
+          .from('attachments')
+          .select('id, storage_path, content_type, description, url')
+          .eq('card_id', cRes.card.id)
+          .is('deleted_at', null)
+          .order('created_at', { ascending: false });
+
+        if (!atts || atts.length === 0) {
+          return { error: st(userLang, 'file.no_attachments', { title: cRes.card.title }) };
+        }
+        const att = atts[0];
+        if (!att.storage_path) {
+          return {
+            content: att.description || st(userLang, 'file.read_failed', { title: cRes.card.title }),
+          };
+        }
+
+        const { data: blob, error: dlErr } = await supabase.storage
+          .from('attachments')
+          .download(att.storage_path);
+        if (dlErr || !blob) {
+          return { error: st(userLang, 'file.read_failed', { title: cRes.card.title }) };
+        }
+
+        const buf = Buffer.from(await blob.arrayBuffer());
+        const mime = (att.content_type || '').toLowerCase();
+
+        if (mime.startsWith('text/') || mime === 'application/json') {
+          const text = buf.toString('utf-8');
+          const truncated =
+            text.length > 40000
+              ? text.slice(0, 40000) + st(userLang, 'file.truncated_note', { length: text.length })
+              : text;
+          return { content: st(userLang, 'file.read_success', { title: cRes.card.title, content: truncated }) };
+        }
+
+        if (mime === 'application/pdf' || mime.startsWith('image/')) {
+          if (buf.length > 18 * 1024 * 1024) {
+            return { error: st(userLang, 'file.read_failed', { title: cRes.card.title }) };
+          }
+          const model = 'gemini-3.5-flash-lite';
+          const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+          const geminiData = await geminiPost(
+            endpoint,
+            {
+              contents: [
+                {
+                  role: 'user',
+                  parts: [
+                    {
+                      text:
+                        mime === 'application/pdf'
+                          ? 'Extract and transcribe all readable text and structured tables from this PDF accurately.'
+                          : 'Extract and transcribe all readable text and describe key details from this image.',
+                    },
+                    {
+                      inlineData: {
+                        mimeType: mime,
+                        data: buf.toString('base64'),
+                      },
+                    },
+                  ],
+                },
+              ],
+              generationConfig: { temperature: 0.1 },
+            },
+            'readFileGemini'
+          );
+
+          logAiUsage({
+            userId,
+            roomId,
+            channel,
+            actionType: 'read_file',
+            model,
+            usageMetadata: geminiData?.usageMetadata,
+          });
+
+          const extracted = (geminiData?.candidates?.[0]?.content?.parts || [])
+            .map((p: any) => (typeof p.text === 'string' ? p.text : ''))
+            .join('')
+            .trim();
+          const truncated =
+            extracted.length > 40000
+              ? extracted.slice(0, 40000) + st(userLang, 'file.truncated_note', { length: extracted.length })
+              : extracted;
+          return {
+            content: truncated
+              ? st(userLang, 'file.read_success', { title: cRes.card.title, content: truncated })
+              : st(userLang, 'file.read_failed', { title: cRes.card.title }),
+          };
+        }
+
+        return {
+          content: att.description || st(userLang, 'file.read_failed', { title: cRes.card.title }),
+        };
+      }
+
+      case 'list_comments': {
+        let filterCardId: string | null = null;
+        let targetDesc = st(userLang, 'comments.target_room');
+        if (args.card_ref) {
+          const cRes = resolveCardReference(args.card_ref, cardIdx, userLang);
+          if (cRes.error || !cRes.card) {
+            return { error: st(userLang, 'comments.card_not_found', { ref: args.card_ref }) };
+          }
+          filterCardId = cRes.card.id;
+          recordUsedCard(cRes.card);
+          targetDesc = st(userLang, 'comments.target_card_no_label', { title: cRes.card.title });
+        }
+
+        const { data: comments, error: cErr } = await supabase.rpc('get_room_comments', {
+          p_room: roomId,
+        });
+        if (cErr) return { error: st(userLang, 'comments.fetch_failed') };
+
+        const rows = (Array.isArray(comments) ? comments : []).filter((c: any) => {
+          if (c.deleted) return false;
+          if (filterCardId && c.card_id !== filterCardId) return false;
+          if (!args.include_resolved && c.resolved_at) return false;
+          return true;
+        });
+
+        if (rows.length === 0) {
+          return {
+            message: st(userLang, filterCardId ? 'comments.none_for_card' : 'comments.none_in_room'),
+          };
+        }
+
+        const openCount = rows.filter((r: any) => !r.parent_id && !r.resolved_at).length;
+        const resolvedCount = rows.filter((r: any) => !r.parent_id && r.resolved_at).length;
+        const lines = rows.slice(0, 40).map((r: any) => {
+          const cardObj = r.card_id ? cardIdx.byId.get(r.card_id) : null;
+          const prefix = cardObj ? `[${cardIdx.refById.get(cardObj.id)} «${cardObj.title}»] ` : '';
+          const author = r.author_name || r.author_nickname || r.author_email || st(userLang, 'comments.unknown_author');
+          const resolvedTag = r.resolved_at ? ` (${st(userLang, 'comments.resolved_marker', { who: author, when: String(r.resolved_at).slice(0, 10) })})` : '';
+          return `- ${prefix}${author}: ${r.body}${resolvedTag}`;
+        });
+
+        return {
+          summary: `${st(userLang, 'comments.section_title')} (${targetDesc}) — ${st(userLang, 'comments.summary_line', { open: openCount, resolved: resolvedCount })}`,
+          comments: lines.join('\n'),
+        };
+      }
+
+      case 'select_cards': {
+        if (args.clear) {
+          clientActions.push({ type: 'select', room_id: roomId, card_ids: [], mode: 'replace' });
+          return { message: st(userLang, 'select.cleared') };
+        }
+        const { cards } = resolveMultipleCardReferences(args.card_refs, cardIdx, [], userLang);
+        if (cards.length === 0) return { error: st(userLang, 'select.none_matched') };
+        clientActions.push({
+          type: 'select',
+          room_id: roomId,
+          card_ids: cards.map((c) => c.id),
+          mode: args.mode === 'add' ? 'add' : 'replace',
+        });
+        const countStr = st(userLang, 'select.cards_count', { count: cards.length });
+        const topTitles = cards.slice(0, 3).map((c) => `«${c.title}»`).join(', ');
+        if (cards.length > 3) {
+          return {
+            message: st(userLang, 'select.selected_more', {
+              countStr,
+              titles: topTitles,
+              more: cards.length - 3,
+            }),
+          };
+        }
+        return { message: st(userLang, 'select.selected_top', { countStr, titles: topTitles }) };
+      }
+
+      case 'translate_cards': {
+        const targetLang: 'en' | 'ru' = args.target === 'en' ? 'en' : 'ru';
+        const { cards } =
+          Array.isArray(args.card_refs) && args.card_refs.length > 0
+            ? resolveMultipleCardReferences(args.card_refs, cardIdx, [], userLang)
+            : { cards: cardIdx.cards };
+        if (cards.length === 0) return { error: st(userLang, 'translate.none_matched') };
+
+        const idsToTranslate: string[] = [];
+        for (const c of cards) {
+          const atts = (attMap.get(c.id) || []).map((a) => ({
+            id: a.id,
+            description: a.description,
+            description_translations: null,
+          }));
+          const stState = inspectCardTranslationState(c as any, targetLang, atts);
+          if (stState.remaining > 0 || detectTextLang(c.title) !== targetLang) {
+            idsToTranslate.push(c.id);
+          }
+        }
+        const finalIds = idsToTranslate.length > 0 ? idsToTranslate : cards.map((c) => c.id);
+        clientActions.push({
+          type: 'translate',
+          room_id: roomId,
+          card_ids: finalIds,
+          target: targetLang,
+        });
+        return { message: st(userLang, 'translate.started', { count: finalIds.length }) };
+      }
+
+      case 'undo_action': {
+        const { data, error } = await supabase.rpc('undo_last_action', {
+          target_room_id: roomId,
+          p_user_id: userId,
+        });
+        if (error) {
+          return { error: st(userLang, 'undo.failed') };
+        }
+        if (data && data.undone === false) {
+          return { message: st(userLang, 'undo.no_actions') };
+        }
+        responseFlags.actionUndone = true;
+        const actionType = data?.action_type;
+        const key = actionType && st(userLang, `undo.${actionType}`) !== `undo.${actionType}`
+          ? `undo.${actionType}`
+          : 'undo.success';
+        return { message: st(userLang, key) };
+      }
+
+      case 'redo_action': {
+        const { data, error } = await supabase.rpc('redo_last_action', {
+          target_room_id: roomId,
+          p_user_id: userId,
+        });
+        if (error) {
+          return { error: st(userLang, 'redo.failed') };
+        }
+        if (data && data.redone === false) {
+          return { message: st(userLang, 'redo.no_actions') };
+        }
+        responseFlags.actionRedone = true;
+        const actionType = data?.action_type;
+        const key = actionType && st(userLang, `redo.${actionType}`) !== `redo.${actionType}`
+          ? `redo.${actionType}`
+          : 'redo.success';
+        return { message: st(userLang, key) };
+      }
+
+      default:
+        return { error: `Unknown tool: ${name}` };
+    }
+  };
+
+  // 5. Gemini multi-turn function-calling loop (up to 6 rounds)
+  let finalReplyText: string | null = null;
+  for (let round = 0; round < 6; round++) {
+    const modelRes = await generateAgentReply(systemInstruction, contents, AGENT_TOOLS);
+
+    logAiUsage({
+      userId,
+      roomId,
+      channel,
+      actionType: 'chat',
+      model: 'gemini-3.5-flash-lite',
+      usageMetadata: modelRes.usageMetadata,
+    });
+
+    if (modelRes.rawCandidate?.content) {
+      contents.push(modelRes.rawCandidate.content);
+    }
+
+    if (!modelRes.functionCalls || modelRes.functionCalls.length === 0) {
+      finalReplyText = modelRes.text;
+      break;
+    }
+
+    const functionResponses: any[] = [];
+    for (const fc of modelRes.functionCalls) {
+      let toolResult: Record<string, any>;
+      try {
+        toolResult = await runToolCall(fc.name, fc.args || {});
+      } catch (toolErr: any) {
+        toolResult = { error: toolErr?.message || 'Tool execution error' };
+      }
+      functionResponses.push({
+        functionResponse: {
+          name: fc.name,
+          response: toolResult,
+        },
+      });
+    }
+
+    if (directReplyOverride) {
+      finalReplyText = directReplyOverride;
+      break;
+    }
+
+    contents.push({
+      role: 'user',
+      parts: functionResponses,
+    });
+  }
+
+  return finalizeReply(finalReplyText || st(userLang, 'action.done'));
+}

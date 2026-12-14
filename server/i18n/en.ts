@@ -503,5 +503,42 @@ export const en: TranslationDict = {
   'meta.private_card_description': 'Open this link in SimpleTeam to view the card.',
   'meta.room_description_fallback': 'Room in SimpleTeam',
   'meta.card_description_fallback': 'Card in SimpleTeam',
+
+  // Telegram Bot (Stage 0, step 0.2)
+  'tg.inbox_title': 'Inbox',
+  'tg.root_title': 'My Root',
+  'tg.link_success':
+    '✅ Telegram is now connected to SimpleTeam!\n\nYour "Inbox" folder is ready.\n\nComing soon in this chat:\n• "Create a task: prepare release by Friday"\n• "What is urgent?"\n• Sending voice notes or files directly to a card\n\nWhat is your timezone? Is Moscow (GMT+3) right?',
+  'tg.link_err_invalid_code': 'Link code is invalid or not found. Please generate a new link in your Profile on SimpleTeam.',
+  'tg.link_err_already_used': 'This link code has already been used. Please generate a new one in your Profile on SimpleTeam.',
+  'tg.link_err_expired': 'This link code has expired (10 minutes). Click "Connect Telegram" in your Profile again.',
+  'tg.link_err_tg_already_linked_other': 'This Telegram account is already linked to another SimpleTeam profile. Run /unlink first.',
+  'tg.link_err_user_already_linked_other': 'This SimpleTeam profile is already linked to another Telegram account. Unlink it in your Profile first.',
+  'tg.link_err_generic': 'Failed to link Telegram. Please generate a new link in your Profile.',
+  'tg.start_unlinked':
+    'To connect this bot to SimpleTeam, open your Profile in the web app, click "Connect Telegram", and follow the generated link.',
+  'tg.start_linked':
+    'Your SimpleTeam account is already connected.\n\nAvailable commands: /help, /unlink.',
+  'tg.start_group':
+    'Linking a SimpleTeam account only works in direct messages with the bot. Open a private chat using the button below.',
+  'tg.btn_open_bot_dm': 'Open bot DM',
+  'tg.btn_open_app': 'Open SimpleTeam',
+  'tg.btn_tz_moscow': 'Moscow (GMT+3)',
+  'tg.btn_tz_other': 'Other timezone',
+  'tg.tz_pick_prompt':
+    'Choose your timezone (you can also change it later in your settings):',
+  'tg.tz_updated': 'Timezone saved: {{tz}}.',
+  'tg.tz_update_failed': 'Failed to update timezone. Please try again later.',
+  'tg.tz_link_required': 'Please link your SimpleTeam account in Profile first.',
+  'tg.unlink_success': 'Telegram has been unlinked from your SimpleTeam account. You can reconnect anytime from your Profile.',
+  'tg.unlink_not_linked': 'This Telegram account is not currently linked to any SimpleTeam account.',
+  'tg.unlink_failed': 'Failed to unlink account. Please try again later.',
+  'tg.dm_unlinked':
+    'This Telegram account is not linked to SimpleTeam yet.\n\nOpen your Profile in the web app and click "Connect Telegram" to get a link.',
+  'tg.dm_linked_stage0':
+    'Your SimpleTeam account is connected and ready. Full AI agent chat and notifications will arrive in the next stage.\n\nCommands: /help, /unlink. Use the button below to change your timezone.',
+  'tg.btn_change_tz': 'Change timezone',
+  'tg.help_stage0':
+    'Available SimpleTeam commands (Stage 0):\n\n/start — check connection or link via code\n/help — show commands\n/unlink — unlink Telegram from your SimpleTeam account\n\nAgent chat, quick task creation, and voice/file uploads are coming soon.',
 };
 

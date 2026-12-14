@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { createPortal } from 'react-dom';
-import { X, Upload, Trash2, Loader2, AlertCircle, User, AtSign, Mail } from 'lucide-react';
+import { X, Upload, Trash2, Loader2, AlertCircle, User, AtSign, Mail, Send, ExternalLink, RefreshCw, Unlink } from 'lucide-react';
 import { Profile } from '../types';
 import { getSupabase } from '../lib/supabase';
 import { translateDbError } from '../i18n/dbErrors';
@@ -63,7 +63,67 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
   const [avatarError, setAvatarError] = useState<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
 
+  // Telegram linking state
+  const [tgLoading, setTgLoading] = useState(false);
+  const [tgActionLoading, setTgActionLoading] = useState(false);
+  const [tgStatus, setTgStatus] = useState<{
+    linked: boolean;
+    username: string | null;
+    first_name: string | null;
+    blocked_at: string | null;
+    timezone: string | null;
+    botUsername: string | null;
+  } | null>(null);
+  const [tgLinkData, setTgLinkData] = useState<{
+    code: string;
+    expires_at: string;
+    deepLink: string | null;
+    botUsername: string | null;
+  } | null>(null);
+  const [tgNotice, setTgNotice] = useState<string | null>(null);
+  const [tgError, setTgError] = useState<string | null>(null);
+
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const fetchTelegramStatus = async (showCheckingNotice = false) => {
+    setTgLoading(true);
+    setTgError(null);
+    if (!showCheckingNotice) setTgNotice(null);
+    try {
+      const supabase = getSupabase();
+      const token = (await supabase?.auth.getSession())?.data.session?.access_token;
+      if (!token) return;
+
+      const res = await fetch('/api/telegram/status', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data?.error || t('profile.telegramError'));
+      }
+      setTgStatus({
+        linked: Boolean(data.linked),
+        username: data.username ?? null,
+        first_name: data.first_name ?? null,
+        blocked_at: data.blocked_at ?? null,
+        timezone: data.timezone ?? null,
+        botUsername: data.botUsername ?? null,
+      });
+      if (data.linked) {
+        setTgLinkData(null);
+        setTgNotice(null);
+        if (showCheckingNotice) {
+          onShowToast?.(t('profile.telegramLinkedToast'));
+        }
+      } else if (showCheckingNotice) {
+        setTgNotice(t('profile.telegramNotYetLinked'));
+      }
+    } catch (err: any) {
+      setTgError(err?.message || t('profile.telegramError'));
+    } finally {
+      setTgLoading(false);
+    }
+  };
 
   useEffect(() => {
     if (isOpen) {
@@ -75,6 +135,10 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
       setAvatarError(null);
       setFormError(null);
       setCropFile(null);
+      setTgLinkData(null);
+      setTgNotice(null);
+      setTgError(null);
+      void fetchTelegramStatus(false);
     }
   }, [isOpen, profile]);
 
@@ -311,7 +375,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
           }}
         >
           <div
-            className="w-full max-w-md bg-white rounded-2xl shadow-2xl border border-neutral-200 overflow-hidden animate-in zoom-in-95 duration-150"
+            className="w-full max-w-md max-h-[92vh] overflow-y-auto bg-white rounded-2xl shadow-2xl border border-neutral-200 animate-in zoom-in-95 duration-150"
             onClick={(e) => e.stopPropagation()}
           >
             {/* Header */}
@@ -506,6 +570,213 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                 <div className="w-full px-3 py-2 text-sm rounded-xl border border-neutral-200/80 bg-neutral-50 text-neutral-500 select-all truncate">
                   {effectiveEmail || '—'}
                 </div>
+              </div>
+
+              {/* Telegram Connection Block */}
+              <div className="pt-3 border-t border-neutral-100 space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-medium text-neutral-700 flex items-center gap-1.5">
+                    <Send className="w-3.5 h-3.5 text-sky-500" />
+                    <span>{t('profile.telegramLabel')}</span>
+                  </span>
+                  {tgStatus?.linked && (
+                    <span className="text-[11px] font-medium text-emerald-700 bg-emerald-50 border border-emerald-200/70 px-2 py-0.5 rounded-full">
+                      {t('profile.telegramConnected')}
+                    </span>
+                  )}
+                </div>
+
+                {tgLoading && !tgStatus ? (
+                  <div className="flex items-center gap-2 text-xs text-neutral-400 py-1">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <span>{t('profile.telegramLoading')}</span>
+                  </div>
+                ) : tgStatus?.linked ? (
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl border border-neutral-200/80 bg-neutral-50/70">
+                      <div className="min-w-0">
+                        <div className="text-xs font-medium text-neutral-900 truncate">
+                          {tgStatus.username
+                            ? `@${tgStatus.username}`
+                            : tgStatus.first_name || t('profile.telegramConnected')}
+                        </div>
+                        {tgStatus.timezone && (
+                          <div className="text-[11px] text-neutral-500 truncate">
+                            {t('profile.telegramTimezone', { tz: tgStatus.timezone })}
+                          </div>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        id="profile-telegram-unlink-btn"
+                        disabled={tgActionLoading}
+                        onClick={async () => {
+                          setTgError(null);
+                          setTgNotice(null);
+                          setTgActionLoading(true);
+                          try {
+                            const supabase = getSupabase();
+                            const token = (await supabase?.auth.getSession())?.data.session?.access_token;
+                            if (!token) throw new Error(t('errors.unauthorizedFileAction'));
+
+                            const res = await fetch('/api/telegram/unlink', {
+                              method: 'POST',
+                              headers: { Authorization: `Bearer ${token}` },
+                            });
+                            const data = await res.json().catch(() => ({}));
+                            if (!res.ok) {
+                              throw new Error(data?.error || t('profile.telegramError'));
+                            }
+                            setTgStatus((prev) =>
+                              prev
+                                ? { ...prev, linked: false, username: null, first_name: null, blocked_at: null }
+                                : null
+                            );
+                            onShowToast?.(t('profile.telegramUnlinked'));
+                          } catch (err: any) {
+                            setTgError(err?.message || t('profile.telegramError'));
+                          } finally {
+                            setTgActionLoading(false);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded-lg text-rose-600 hover:bg-rose-50 border border-rose-200/70 transition-colors cursor-pointer disabled:opacity-50 shrink-0"
+                      >
+                        {tgActionLoading ? (
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                        ) : (
+                          <Unlink className="w-3 h-3" />
+                        )}
+                        <span>
+                          {tgActionLoading ? t('profile.telegramUnlinking') : t('profile.telegramUnlink')}
+                        </span>
+                      </button>
+                    </div>
+
+                    {tgStatus.blocked_at && (
+                      <div className="px-3 py-2 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-[11px] flex items-center gap-2">
+                        <AlertCircle className="w-3.5 h-3.5 shrink-0 text-amber-600" />
+                        <span>{t('profile.telegramBlockedWarning')}</span>
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        id="profile-telegram-connect-btn"
+                        disabled={tgActionLoading}
+                        onClick={async () => {
+                          setTgError(null);
+                          setTgNotice(null);
+                          setTgActionLoading(true);
+                          try {
+                            const supabase = getSupabase();
+                            const token = (await supabase?.auth.getSession())?.data.session?.access_token;
+                            if (!token) throw new Error(t('errors.unauthorizedFileAction'));
+
+                            const res = await fetch('/api/telegram/link-code', {
+                              method: 'POST',
+                              headers: { Authorization: `Bearer ${token}` },
+                            });
+                            const data = await res.json().catch(() => ({}));
+                            if (!res.ok) {
+                              throw new Error(data?.error || t('profile.telegramError'));
+                            }
+                            const nextLink = {
+                              code: data.code as string,
+                              expires_at: data.expires_at as string,
+                              deepLink: (data.deepLink as string | null) || null,
+                              botUsername: (data.botUsername as string | null) || null,
+                            };
+                            setTgLinkData(nextLink);
+                            if (nextLink.deepLink) {
+                              const anchor = document.createElement('a');
+                              anchor.href = nextLink.deepLink;
+                              anchor.target = '_blank';
+                              anchor.rel = 'noopener noreferrer';
+                              document.body.appendChild(anchor);
+                              anchor.click();
+                              document.body.removeChild(anchor);
+                            }
+                          } catch (err: any) {
+                            setTgError(err?.message || t('profile.telegramError'));
+                          } finally {
+                            setTgActionLoading(false);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-xl border border-sky-200 bg-sky-50/70 text-sky-800 hover:bg-sky-100/80 transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        {tgActionLoading ? (
+                          <>
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            <span>{t('profile.telegramConnecting')}</span>
+                          </>
+                        ) : (
+                          <>
+                            <Send className="w-3.5 h-3.5" />
+                            <span>{t('profile.telegramConnect')}</span>
+                          </>
+                        )}
+                      </button>
+
+                      {tgLinkData && (
+                        <button
+                          type="button"
+                          id="profile-telegram-check-btn"
+                          disabled={tgLoading}
+                          onClick={() => void fetchTelegramStatus(true)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-xl border border-neutral-200 bg-white text-neutral-700 hover:bg-neutral-50 transition-colors cursor-pointer disabled:opacity-50"
+                        >
+                          <RefreshCw className={`w-3.5 h-3.5 ${tgLoading ? 'animate-spin' : ''}`} />
+                          <span>
+                            {tgLoading ? t('profile.telegramChecking') : t('profile.telegramCheckConnection')}
+                          </span>
+                        </button>
+                      )}
+                    </div>
+
+                    {tgLinkData && (
+                      <div className="p-2.5 rounded-xl bg-neutral-50 border border-neutral-200/80 space-y-1.5 text-[11px] text-neutral-600">
+                        <div className="flex items-center justify-between gap-2">
+                          <span>{t('profile.telegramCodeLabel')}</span>
+                          <code className="px-1.5 py-0.5 rounded bg-white border border-neutral-200 font-mono text-[11px] text-neutral-900 select-all">
+                            {tgLinkData.code}
+                          </code>
+                        </div>
+                        {tgLinkData.deepLink ? (
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-neutral-500">{t('profile.telegramCodeHint')}</span>
+                            <a
+                              href={tgLinkData.deepLink}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 text-sky-700 hover:text-sky-900 font-medium shrink-0 underline underline-offset-2"
+                            >
+                              <span>{t('profile.telegramOpenBotLink')}</span>
+                              <ExternalLink className="w-3 h-3" />
+                            </a>
+                          </div>
+                        ) : (
+                          <p className="text-neutral-500">
+                            {t('profile.telegramCodeNoBotHint', { code: tgLinkData.code })}
+                          </p>
+                        )}
+                      </div>
+                    )}
+
+                    {tgNotice && (
+                      <p className="text-[11px] text-neutral-500">{tgNotice}</p>
+                    )}
+                  </div>
+                )}
+
+                {tgError && (
+                  <p className="text-[11px] text-rose-600 flex items-center gap-1">
+                    <AlertCircle className="w-3 h-3 shrink-0" />
+                    <span>{tgError}</span>
+                  </p>
+                )}
               </div>
 
               {formError && (
