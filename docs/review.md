@@ -104,7 +104,7 @@
   - при ошибках кода привязки (`already_used`, `expired`, `invalid_code`) отправляет понятное сообщение и не создаёт «Входящие»;
   - `/unlink` удаляет связку и подтверждает отвязку;
   - `flushTelegramOutbox` корректно обрабатывает `200` (`sent` + `tg_message_id`), `403` (`tg_accounts.blocked_at` + `canceled`) и `429` (инкремент `attempts` и сдвиг `send_after` по `retry_after`).
-- **GitHub Actions CI (`.github/workflows/ci.yml`):** запускается на `push` в `main` и `pull_request` (Node `22`, `npm ci`, `npx tsc --noEmit`, `npm test`, `npm run build` с фиктивными `VITE_SUPABASE_URL` и `VITE_SUPABASE_ANON_KEY`).
+- **GitHub Actions CI (`.github/workflows/ci.yml`):** запускается на `push` в `main` и `pull_request` (Node `22`, `npm install` без `cache: 'npm'`, `npx tsc --noEmit`, `npm test`, `npm run build` с фиктивными `VITE_SUPABASE_URL` и `VITE_SUPABASE_ANON_KEY`).
 
 ## Сборка и проверка
 

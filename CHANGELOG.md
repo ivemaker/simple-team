@@ -8,7 +8,7 @@
 - Добавлены изолированные юнит-тесты без сетевых вызовов:
   - `server/__tests__/telegramWebhook.test.ts` — проверка секрета вебхука (`403`), дедупликации `update_id` (`23505` -> `{ ok: true, duplicate: true }`) и защиты `POST /api/telegram/flush` по `TELEGRAM_CRON_SECRET`;
   - `server/__tests__/telegramAuthAndOutbox.test.ts` — проверка `/start link_<code>` (успех и ошибки `already_used`, `expired`, `invalid_code`), `/unlink` и очереди `flushTelegramOutbox` (`200`, `403`, `429`).
-- Настроен GitHub Actions workflow `.github/workflows/ci.yml` (`npx tsc --noEmit`, `npm test`, `npm run build` на `push` в `main` и `pull_request`).
+- Настроен GitHub Actions workflow `.github/workflows/ci.yml` (`npx tsc --noEmit`, `npm test`, `npm run build` на `push` в `main` и `pull_request`); исправлена установка зависимостей в CI (убран `cache: 'npm'` из-за отсутствия `package-lock.json`, `npm ci` заменён на `npm install`).
 - Обновлена документация в `docs/review.md`.
 
 #### Для соцсетей / релиза
