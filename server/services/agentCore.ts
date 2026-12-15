@@ -10,6 +10,21 @@ import {
 } from '../gemini';
 import { ServerLang, st } from '../i18n';
 import {
+  formatDueDateForUser,
+  formatLocalNowForPrompt,
+  getLocalDayBoundsUtc,
+  normalizeTimezone,
+  parseAgentDateInput,
+} from '../timezone';
+import { translateServerDbError } from '../dbErrorTranslator';
+import {
+  formatBreadcrumbsPath,
+  matchRoomsByQuery,
+  setUserFocusRoom,
+  UserRoomInfo,
+} from '../telegram/focus';
+import { ensureUserInboxRoom } from '../telegram/inbox';
+import {
   HttpServiceError,
   attachGoogleLinkForUser,
   linkChatAttachmentToCard,
@@ -69,6 +84,39 @@ export interface ClientAction {
   sticker_id?: string;
 }
 
+export interface DmActionableTask {
+  kind: 'card' | 'subtask';
+  cardId: string;
+  itemId?: string | null;
+  itemCardId?: string | null;
+  roomId: string;
+  title: string;
+  roomPath: string;
+  status: string;
+  startAt?: string | null;
+  dueAt: string | null;
+  hasStartTime?: boolean;
+  hasDueTime: boolean;
+}
+
+export interface DmAmbiguousChoice {
+  kind: 'card' | 'room';
+  id: string;
+  roomId: string;
+  title: string;
+  subtitle: string;
+  cardRef?: string;
+}
+
+export interface DmPendingConfirmationPayload {
+  action: string;
+  params: Record<string, any>;
+  summary: string;
+  cardIds: string[];
+  roomId: string;
+  lastTargetCardId?: string | null;
+}
+
 export interface AgentTurnResult {
   payload: {
     reply: string;
@@ -86,6 +134,17 @@ export interface AgentTurnResult {
     usedCardIds?: string[];
     usedMemoryChunkLabels?: string[];
     usedCardsInfo?: Array<{ id: string; title: string; roomId: string }>;
+    pendingConfirmation?: DmPendingConfirmationPayload;
+    actionableTasks?: DmActionableTask[];
+    ambiguousChoices?: DmAmbiguousChoice[];
+    ambiguousKind?: 'card' | 'room';
+    ambiguousQuery?: string;
+    switchedRoom?: {
+      roomId: string;
+      roomTitle: string;
+      roomPath: string;
+      isInbox: boolean;
+    };
   };
   shouldCompress: boolean;
   userLang: ServerLang;
@@ -478,26 +537,42 @@ async function formatRoomLocation(
   return st(lang, 'format.room_quotes', { name: roomName });
 }
 
-function parseAgentDateInput(raw: unknown): { iso: string; hasTime: boolean } | null {
-  if (typeof raw !== 'string') return null;
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-
-  // Date only: YYYY-MM-DD
-  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
-    return {
-      iso: `${trimmed}T12:00:00.000Z`,
-      hasTime: false,
-    };
+async function callLogActionRpc(
+  supabase: SupabaseAdminClient,
+  channel: AiChannel,
+  args: Record<string, any>
+): Promise<void> {
+  if (channel === 'telegram') {
+    const { error } = await supabase.rpc('log_action', {
+      ...args,
+      p_source: 'telegram',
+    });
+    if (!error || error.code !== 'PGRST202') {
+      return;
+    }
   }
+  await supabase.rpc('log_action', args);
+}
 
-  const dt = new Date(trimmed);
-  if (Number.isNaN(dt.getTime())) return null;
-  const hasTime = /[T\s]\d{1,2}:\d{2}/.test(trimmed);
-  return {
-    iso: dt.toISOString(),
-    hasTime,
-  };
+export async function markTelegramActionLogSource(
+  supabase: SupabaseAdminClient,
+  userId: string,
+  roomId: string | null | undefined,
+  sinceIso: string
+): Promise<void> {
+  try {
+    let q = supabase
+      .from('action_log')
+      .update({ source: 'telegram' })
+      .eq('user_id', userId)
+      .gte('created_at', sinceIso);
+    if (roomId) {
+      q = q.eq('room_id', roomId);
+    }
+    await q;
+  } catch {
+    // Ignore silently if schema/mock does not expose source column
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1236,6 +1311,96 @@ const AGENT_TOOLS = [
   },
 ];
 
+const DM_EXTRA_TOOL_DECLARATIONS = [
+  {
+    name: 'get_my_tasks',
+    description:
+      'Get the current user tasks across all rooms. Filter by overdue, today, week, or all.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        filter: {
+          type: 'STRING',
+          enum: ['overdue', 'today', 'week', 'all'],
+          description: 'Filter tasks by deadline window (uses user local timezone).',
+        },
+      },
+    },
+  },
+  {
+    name: 'get_room_tasks_summary',
+    description: 'Get task list and progress summary for the current room or a named room.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        room_ref: {
+          type: 'STRING',
+          description: 'Optional room name or ID; defaults to the current room.',
+        },
+      },
+    },
+  },
+  {
+    name: 'search_all_rooms',
+    description:
+      'Search cards by meaning and title across ALL accessible rooms of the user. Set intent="modify" if the user intends to edit/move/reschedule the found card.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        query: { type: 'STRING', description: 'Search text or card title.' },
+        limit: { type: 'INTEGER', description: 'Max results (default 8).' },
+        intent: {
+          type: 'STRING',
+          enum: ['read', 'modify'],
+          description: 'Use "modify" when user wants to update/reschedule/delete without specifying an exact room or ID.',
+        },
+      },
+      required: ['query'],
+    },
+  },
+  {
+    name: 'switch_focus',
+    description:
+      'Switch the active focus room in Telegram DM to another room by name, or back to Inbox.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        room_name: { type: 'STRING', description: 'Target room name to focus on.' },
+        to_inbox: { type: 'BOOLEAN', description: 'Set true to switch back to Inbox.' },
+      },
+    },
+  },
+  {
+    name: 'reschedule_card',
+    description:
+      'Reschedule start/due dates of a task card (and adjust its subtask dates using clamp/shift/scale).',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        card_ref: { type: 'STRING', description: 'Card ref (K1), UUID, or title.' },
+        start_at: { type: 'STRING', description: 'New start date/time in user local timezone (YYYY-MM-DD or YYYY-MM-DDTHH:mm) or "none".' },
+        due_at: { type: 'STRING', description: 'New due date/time in user local timezone (YYYY-MM-DD or YYYY-MM-DDTHH:mm) or "none".' },
+        mode: {
+          type: 'STRING',
+          enum: ['clamp', 'shift', 'scale'],
+          description: 'Subtask rescheduling mode (default: shift).',
+        },
+        room_id: { type: 'STRING', description: 'Optional room UUID if card is in another room.' },
+      },
+      required: ['card_ref'],
+    },
+  },
+];
+
+const DM_PERSONAL_TOOLS = [
+  {
+    functionDeclarations: [
+      ...AGENT_TOOLS[0].functionDeclarations,
+      ...DM_EXTRA_TOOL_DECLARATIONS,
+    ],
+  },
+];
+
 // ---------------------------------------------------------------------------
 // Checklist & Sticker Item Lookup Helper
 // ---------------------------------------------------------------------------
@@ -1611,14 +1776,139 @@ async function executeConfirmedAction(params: {
         requesting_user_id: userId,
         p_log_room: roomId,
       });
-      if (error) return st(lang, 'sticker.delete_failed', { message: error.message });
+      if (error) return st(lang, 'sticker.delete_failed', { message: translateServerDbError(error, lang) });
       flags.cardDeleted = true;
       return st(lang, 'sticker.deleted_list_with_items', { title: p.sticker_title || '' });
+    }
+
+    case 'create_checklists': {
+      const targetCardId = p.card_id;
+      const targetCardTitle = p.card_title || '';
+      const lists: Array<{ title?: string; items?: string[]; is_task?: boolean }> = Array.isArray(p.lists)
+        ? p.lists
+        : [];
+      if (!targetCardId || lists.length === 0) {
+        return st(lang, 'checklist.no_items_specified');
+      }
+      let listsCreated = 0;
+      let itemsCreated = 0;
+      for (const listSpec of lists) {
+        const listId = randomUUID();
+        const { error: listErr } = await supabase.rpc('add_checklist_list', {
+          p_card: targetCardId,
+          requesting_user_id: userId,
+          p_list_id: listId,
+          p_title: listSpec.title || null,
+          p_log_room: roomId,
+        });
+        if (listErr) {
+          return st(lang, 'checklist.create_list_failed', {
+            title: listSpec.title || '',
+            message: translateServerDbError(listErr, lang),
+          });
+        }
+        listsCreated++;
+        for (const rawText of listSpec.items || []) {
+          const text = String(rawText || '').trim();
+          if (!text) continue;
+          const { error: itemErr } = await supabase.rpc('add_checklist_item', {
+            p_card: targetCardId,
+            requesting_user_id: userId,
+            p_list_id: listId,
+            p_text: text,
+            p_position: null,
+            p_is_task: Boolean(listSpec.is_task),
+            p_log_room: roomId,
+          });
+          if (itemErr) {
+            return st(lang, 'checklist.item_add_failed', {
+              message: translateServerDbError(itemErr, lang),
+            });
+          }
+          itemsCreated++;
+        }
+      }
+      flags.cardUpdated = true;
+      flags.targetCardId = targetCardId;
+      return st(lang, 'checklist.bulk_create_success', {
+        itemsCount: itemsCreated,
+        listsCount: listsCreated,
+        title: targetCardTitle,
+      });
     }
 
     default:
       return st(lang, 'confirm.completed', { summary: pending.summary });
   }
+}
+
+export async function executeConfirmedAgentAction(params: {
+  pending: DmPendingConfirmationPayload;
+  userId: string;
+  roomId: string;
+  lang: ServerLang;
+  channel?: AiChannel;
+  supabase?: SupabaseAdminClient;
+}): Promise<{
+  reply: string;
+  mutated: boolean;
+  cardCreated?: boolean;
+  cardUpdated?: boolean;
+  cardDeleted?: boolean;
+  newCardId?: string | null;
+  targetCardId?: string | null;
+}> {
+  const supabase = params.supabase || getSupabaseAdmin();
+  const channel: AiChannel = params.channel || 'telegram';
+  const targetRoomId = params.pending.roomId || params.roomId;
+  const startedIso = new Date().toISOString();
+
+  const { data: canEditData } = await supabase.rpc('user_can_edit_room', {
+    target_room_id: targetRoomId,
+    uid: params.userId,
+  });
+  if (canEditData !== true) {
+    return {
+      reply: st(params.lang, 'action.no_edit_permission'),
+      mutated: false,
+    };
+  }
+
+  const flags: {
+    cardCreated?: boolean;
+    cardUpdated?: boolean;
+    cardDeleted?: boolean;
+    newCardId?: string | null;
+    targetCardId?: string | null;
+    cardId?: string | null;
+  } = {};
+
+  const reply = await executeConfirmedAction({
+    pending: {
+      action: params.pending.action,
+      params: params.pending.params,
+      summary: params.pending.summary,
+      createdAt: Date.now(),
+      lastTargetCardId: params.pending.lastTargetCardId,
+    },
+    supabase,
+    userId: params.userId,
+    roomId: targetRoomId,
+    lang: params.lang,
+    channel,
+    flags,
+  });
+
+  const mutated = Boolean(flags.cardCreated || flags.cardUpdated || flags.cardDeleted);
+  if (mutated && channel === 'telegram') {
+    await markTelegramActionLogSource(supabase, params.userId, targetRoomId, startedIso);
+  }
+
+  return {
+    reply,
+    mutated,
+    ...flags,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -1636,12 +1926,27 @@ export async function runRoomAgentTurn(params: {
   attachment_storage_path?: string | null;
   selected_card_ids?: string[];
   channel?: AiChannel;
+  userTimezone?: string | null;
+  dmPersonalMode?: boolean;
+  accessibleRooms?: UserRoomInfo[];
+  dmHistoryOverride?: Array<{
+    role: string;
+    content: string;
+    attachment_description?: string | null;
+    created_at?: string;
+  }>;
+  skipAgentMessagesPersistence?: boolean;
+  focusedCardId?: string | null;
 }): Promise<AgentTurnResult> {
   const supabase = params.supabase || getSupabaseAdmin();
   const userId = params.user.id;
   const userLang = await getUserLang(userId);
   const channel: AiChannel = params.channel || 'web';
   const roomId = params.roomId;
+  const dmPersonalMode = Boolean(params.dmPersonalMode);
+  const skipAgentMessagesPersistence = Boolean(params.skipAgentMessagesPersistence);
+  const userTimezone = normalizeTimezone(params.userTimezone);
+  const turnStartedIso = new Date().toISOString();
 
   const userMessageText = typeof params.message === 'string' ? params.message.trim() : '';
   const hasAttachment = Boolean(params.attachment_url);
@@ -1665,22 +1970,24 @@ export async function runRoomAgentTurn(params: {
   });
   const canEditRoom = canEditData === true;
 
-  // 2. Save incoming user message to agent_messages
+  // 2. Save incoming user message to agent_messages (web chat only)
   const effectiveUserText =
     userMessageText ||
     (params.attachment_description
       ? `[Attachment]: ${params.attachment_description}`
       : st(userLang, 'action.empty_attachment'));
 
-  await supabase.from('agent_messages').insert({
-    room_id: roomId,
-    user_id: userId,
-    role: 'user',
-    content: effectiveUserText,
-    attachment_url: params.attachment_url || null,
-    attachment_content_type: params.attachment_content_type || null,
-    attachment_description: params.attachment_description || null,
-  });
+  if (!skipAgentMessagesPersistence) {
+    await supabase.from('agent_messages').insert({
+      room_id: roomId,
+      user_id: userId,
+      role: 'user',
+      content: effectiveUserText,
+      attachment_url: params.attachment_url || null,
+      attachment_content_type: params.attachment_content_type || null,
+      attachment_description: params.attachment_description || null,
+    });
+  }
 
   // Shared response state flags
   const responseFlags: {
@@ -1700,6 +2007,15 @@ export async function runRoomAgentTurn(params: {
   const usedCardsInfoMap = new Map<string, { id: string; title: string; roomId: string }>();
   const usedMemoryChunkLabelsSet = new Set<string>();
 
+  let dmPendingConfirmation: DmPendingConfirmationPayload | undefined;
+  let dmActionableTasks: DmActionableTask[] | undefined;
+  let dmAmbiguousChoices: DmAmbiguousChoice[] | undefined;
+  let dmAmbiguousKind: 'card' | 'room' | undefined;
+  let dmAmbiguousQuery: string | undefined;
+  let dmSwitchedRoom:
+    | { roomId: string; roomTitle: string; roomPath: string; isInbox: boolean }
+    | undefined;
+
   const recordUsedCard = (c: { id: string; title?: string | null; room_id?: string | null }) => {
     if (!c?.id) return;
     usedCardIdsSet.add(c.id);
@@ -1714,19 +2030,38 @@ export async function runRoomAgentTurn(params: {
   const finalizeReply = async (replyText: string): Promise<AgentTurnResult> => {
     const cleanReply = (replyText || '').trim() || st(userLang, 'action.failed_text_reply');
 
-    await supabase.from('agent_messages').insert({
-      room_id: roomId,
-      user_id: null,
-      role: 'assistant',
-      content: cleanReply,
-    });
+    let shouldCompress = false;
+    if (!skipAgentMessagesPersistence) {
+      await supabase.from('agent_messages').insert({
+        room_id: roomId,
+        user_id: null,
+        role: 'assistant',
+        content: cleanReply,
+      });
 
-    const { count: rawCount } = await supabase
-      .from('agent_messages')
-      .select('id', { count: 'exact', head: true })
-      .eq('room_id', roomId);
+      const { count: rawCount } = await supabase
+        .from('agent_messages')
+        .select('id', { count: 'exact', head: true })
+        .eq('room_id', roomId);
 
-    const shouldCompress = (rawCount ?? 0) >= 24;
+      shouldCompress = (rawCount ?? 0) >= 24;
+    }
+
+    const mutated = Boolean(
+      responseFlags.cardCreated ||
+        responseFlags.cardAttached ||
+        responseFlags.cardUpdated ||
+        responseFlags.cardDeleted ||
+        responseFlags.attachmentRemoved
+    );
+    if (mutated && channel === 'telegram') {
+      await markTelegramActionLogSource(
+        supabase,
+        userId,
+        dmSwitchedRoom?.roomId || roomId,
+        turnStartedIso
+      );
+    }
 
     return {
       payload: {
@@ -1740,42 +2075,56 @@ export async function runRoomAgentTurn(params: {
         ...(usedCardsInfoMap.size > 0
           ? { usedCardsInfo: Array.from(usedCardsInfoMap.values()) }
           : {}),
+        ...(dmPendingConfirmation ? { pendingConfirmation: dmPendingConfirmation } : {}),
+        ...(dmActionableTasks && dmActionableTasks.length > 0
+          ? { actionableTasks: dmActionableTasks }
+          : {}),
+        ...(dmAmbiguousChoices && dmAmbiguousChoices.length > 0
+          ? {
+              ambiguousChoices: dmAmbiguousChoices,
+              ambiguousKind: dmAmbiguousKind,
+              ambiguousQuery: dmAmbiguousQuery,
+            }
+          : {}),
+        ...(dmSwitchedRoom ? { switchedRoom: dmSwitchedRoom } : {}),
       },
       shouldCompress,
       userLang,
     };
   };
 
-  // 3. Check pending confirmation before invoking Gemini
+  // 3. Check pending confirmation before invoking Gemini (web text confirmation only)
   const confKey = confirmationKey(userId, roomId);
-  const existingPending = pendingConfirmations.get(confKey);
-  if (existingPending) {
-    if (Date.now() - existingPending.createdAt > CONFIRMATION_TTL_MS) {
-      pendingConfirmations.delete(confKey);
-    } else {
-      const decision = checkConfirmationResponse(userMessageText);
-      if (decision === 'no') {
+  if (!dmPersonalMode) {
+    const existingPending = pendingConfirmations.get(confKey);
+    if (existingPending) {
+      if (Date.now() - existingPending.createdAt > CONFIRMATION_TTL_MS) {
         pendingConfirmations.delete(confKey);
-        return finalizeReply(st(userLang, 'action.canceled'));
-      }
-      if (decision === 'yes') {
-        pendingConfirmations.delete(confKey);
-        if (!canEditRoom) {
-          return finalizeReply(st(userLang, 'action.no_edit_permission'));
+      } else {
+        const decision = checkConfirmationResponse(userMessageText);
+        if (decision === 'no') {
+          pendingConfirmations.delete(confKey);
+          return finalizeReply(st(userLang, 'action.canceled'));
         }
-        const execMsg = await executeConfirmedAction({
-          pending: existingPending,
-          supabase,
-          userId,
-          roomId,
-          lang: userLang,
-          channel,
-          flags: responseFlags,
-        });
-        return finalizeReply(execMsg);
+        if (decision === 'yes') {
+          pendingConfirmations.delete(confKey);
+          if (!canEditRoom) {
+            return finalizeReply(st(userLang, 'action.no_edit_permission'));
+          }
+          const execMsg = await executeConfirmedAction({
+            pending: existingPending,
+            supabase,
+            userId,
+            roomId,
+            lang: userLang,
+            channel,
+            flags: responseFlags,
+          });
+          return finalizeReply(execMsg);
+        }
+        // User changed topic -> drop stale confirmation
+        pendingConfirmations.delete(confKey);
       }
-      // User changed topic -> drop stale confirmation
-      pendingConfirmations.delete(confKey);
     }
   }
 
@@ -1799,25 +2148,29 @@ export async function runRoomAgentTurn(params: {
       .eq('room_id', roomId)
       .is('deleted_at', null)
       .order('created_at', { ascending: true }),
-    supabase.rpc('get_room_members', { target_room_id: roomId }),
+    supabase.rpc('get_room_members', { target_room_id: roomId, p_user_id: userId }),
     supabase
       .from('labels')
       .select('id, name, color, owner_id')
       .or(`owner_id.is.null,owner_id.eq.${userId}`)
       .order('sort_order', { ascending: true }),
     supabase.from('app_knowledge').select('section, content').order('sort_order', { ascending: true }),
-    supabase
-      .from('memory_chunks')
-      .select('id, level, summary, covers_from, covers_until')
-      .eq('room_id', roomId)
-      .eq('is_top', true)
-      .order('covers_from', { ascending: true }),
-    supabase
-      .from('agent_messages')
-      .select('role, content, attachment_description, created_at')
-      .eq('room_id', roomId)
-      .order('created_at', { ascending: false })
-      .limit(20),
+    skipAgentMessagesPersistence
+      ? Promise.resolve({ data: [] as any[] })
+      : supabase
+          .from('memory_chunks')
+          .select('id, level, summary, covers_from, covers_until')
+          .eq('room_id', roomId)
+          .eq('is_top', true)
+          .order('covers_from', { ascending: true }),
+    skipAgentMessagesPersistence
+      ? Promise.resolve({ data: params.dmHistoryOverride || [] })
+      : supabase
+          .from('agent_messages')
+          .select('role, content, attachment_description, created_at')
+          .eq('room_id', roomId)
+          .order('created_at', { ascending: false })
+          .limit(20),
     getVisibleRoomChain(supabase, roomId, userId),
   ]);
 
@@ -1912,14 +2265,49 @@ export async function runRoomAgentTurn(params: {
     .join(', ');
   const labelsStr = labelsList.map((l) => l.name).join(', ');
 
+  const localNow = formatLocalNowForPrompt(userTimezone);
+  const accessibleRooms: UserRoomInfo[] = Array.isArray(params.accessibleRooms)
+    ? params.accessibleRooms
+    : [];
+  const accessibleRoomMap = new Map(accessibleRooms.map((r) => [r.roomId, r]));
+
+  const accessibleRoomsBlock =
+    dmPersonalMode && accessibleRooms.length > 0
+      ? `\nACCESSIBLE WORKSPACE ROOMS (${Math.min(40, accessibleRooms.length)} of ${accessibleRooms.length}):\n` +
+        accessibleRooms
+          .slice(0, 40)
+          .map(
+            (r) =>
+              `- "${r.title}" | path: ${r.path}${r.isFavorite ? ' [FAV]' : ''}${r.isInbox ? ' [INBOX]' : ''} (id: ${r.roomId})`
+          )
+          .join('\n')
+      : '';
+
+  const focusedCardNote =
+    dmPersonalMode && params.focusedCardId && cardIdx.byId.has(params.focusedCardId)
+      ? `\nREFERENCED CARD IN CURRENT FOCUS: [${cardIdx.refById.get(params.focusedCardId)}] "${cardIdx.byId.get(params.focusedCardId)!.title}" (id: ${params.focusedCardId})`
+      : '';
+
+  const dmModeRules = dmPersonalMode
+    ? `
+6. TELEGRAM PERSONAL DM MODE:
+   - You are chatting with the user in their personal Telegram DM across all their SimpleTeam rooms.
+   - Always interpret relative dates ("сегодня", "завтра", "в пятницу", "tomorrow at 10:00") in the user's LOCAL TIMEZONE (${localNow.timeZone}, currently ${localNow.localDateTime}, ${localNow.weekday}). Pass local ISO without Z (e.g. YYYY-MM-DD or YYYY-MM-DDTHH:mm) so the server converts it accurately to UTC.
+   - For "Что горит?", "мои задачи", or deadline questions, call get_my_tasks.
+   - If the user asks about a card or wants to modify/reschedule a card that is NOT in the current room, call search_all_rooms(intent="modify" or "read"). If search_all_rooms returns ambiguous:true with multiple choices, DO NOT guess — tell the user concisely to pick from the buttons below.
+   - If the user wants to switch rooms ("перейди в Лендинг", "верни во Входящие"), call switch_focus.
+   - Keep replies crisp, structured, and Telegram-friendly.`
+    : '';
+
   const systemInstruction = `You are the built-in AI assistant inside SimpleTeam — a collaborative infinite spatial canvas workspace with rooms, note/task cards, checklists, stickers, file/media attachments, comments, and vector search.
 
 USER LANGUAGE: ${userLang === 'ru' ? 'Russian (respond in Russian unless user explicitly writes/asks in English)' : 'English (respond in English unless user explicitly writes/asks in Russian)'}.
 PERMISSIONS: ${canEditRoom ? 'User CAN edit this room.' : 'READ-ONLY access (user CANNOT modify cards/checklists/stickers; answer questions and search only).'}
-CURRENT DATE/TIME (UTC): ${new Date().toISOString()}
-CURRENT ROOM PATH: ${breadcrumbsStr} (roomId: ${roomId})
+CURRENT LOCAL DATE/TIME (${localNow.timeZone}): ${localNow.localDateTime} (${localNow.weekday})
+CURRENT DATE/TIME (UTC): ${localNow.utcIso}
+CURRENT ROOM PATH: ${breadcrumbsStr} (roomId: ${roomId})${focusedCardNote}
 ROOM MEMBERS: ${membersStr || 'none'}
-AVAILABLE LABELS: ${labelsStr || 'none'}
+AVAILABLE LABELS: ${labelsStr || 'none'}${accessibleRoomsBlock}
 
 ${knowledgeText ? `APP KNOWLEDGE:\n${knowledgeText}\n` : ''}
 STICKERS IN CURRENT ROOM (${stickerLines.length}):
@@ -1942,12 +2330,14 @@ If the user asks to save/create a card with it or attach it to a card, call crea
 OPERATING RULES:
 1. Be concise, accurate, and helpful. Format lists and summaries cleanly with Markdown.
 2. When referencing cards in tools, prefer K1, K2... refs from the context above. Never invent card facts not present in context or tool output.
-3. For questions that may span nested rooms or other rooms, call query_cards first.
-4. For destructive or wide-impact actions (delete_all_cards_in_room, deleting multiple cards, bulk operations), call the corresponding tool — it will ask the user for confirmation automatically when needed.
-5. Respect locked stickers: never claim a card inside a locked sticker was edited/deleted.`;
+3. For questions that may span nested rooms or other rooms, call ${dmPersonalMode ? 'search_all_rooms or query_cards' : 'query_cards'} first.
+4. For destructive or wide-impact actions (delete_all_cards_in_room, deleting cards, bulk operations), call the corresponding tool — it will ask the user for confirmation automatically when needed.
+5. Respect locked stickers: never claim a card inside a locked sticker was edited/deleted.${dmModeRules}`;
 
   // Build Gemini chat contents from recent history
-  const historyRows = (historyRes.data || []).slice().reverse();
+  const historyRows = skipAgentMessagesPersistence
+    ? (historyRes.data || []).slice()
+    : (historyRes.data || []).slice().reverse();
   const contents: any[] = [];
   for (const h of historyRows) {
     const role = h.role === 'assistant' ? 'model' : 'user';
@@ -1968,6 +2358,37 @@ OPERATING RULES:
 
   // Track if a confirmation question was set during tool execution
   let directReplyOverride: string | null = null;
+
+  const requestConfirmation = (opts: {
+    action: string;
+    params: Record<string, any>;
+    summary: string;
+    cardIds: string[];
+    lastTargetCardId?: string | null;
+  }): { needs_confirmation: true; question: string } => {
+    if (dmPersonalMode) {
+      dmPendingConfirmation = {
+        action: opts.action,
+        params: opts.params,
+        summary: opts.summary,
+        cardIds: opts.cardIds,
+        roomId,
+        lastTargetCardId: opts.lastTargetCardId ?? null,
+      };
+      directReplyOverride = st(userLang, 'confirm.question_buttons', { summary: opts.summary });
+      return { needs_confirmation: true, question: directReplyOverride };
+    }
+
+    pendingConfirmations.set(confKey, {
+      action: opts.action,
+      params: opts.params,
+      summary: opts.summary,
+      createdAt: Date.now(),
+      lastTargetCardId: opts.lastTargetCardId ?? null,
+    });
+    directReplyOverride = st(userLang, 'confirm.question', { summary: opts.summary });
+    return { needs_confirmation: true, question: directReplyOverride };
+  };
 
   // Execute tool call dispatcher
   const runToolCall = async (name: string, args: Record<string, any>): Promise<Record<string, any>> => {
@@ -2002,9 +2423,10 @@ OPERATING RULES:
       'translate_cards',
       'undo_action',
       'redo_action',
+      'reschedule_card',
     ]);
 
-    if (writeTools.has(name) && !canEditRoom) {
+    if (writeTools.has(name) && !canEditRoom && name !== 'reschedule_card') {
       return { error: st(userLang, 'action.no_edit_permission') };
     }
 
@@ -2179,8 +2601,8 @@ OPERATING RULES:
         }
 
         const labelMatch = args.label_name ? getLabelMatch(args.label_name, labelsList) : null;
-        const startParsed = parseAgentDateInput(args.start_at);
-        const dueParsed = parseAgentDateInput(args.due_at);
+        const startParsed = parseAgentDateInput(args.start_at, userTimezone);
+        const dueParsed = parseAgentDateInput(args.due_at, userTimezone);
         const pos = findNextFreePosition(allRoomRows);
 
         const { data: created, error: insErr } = await supabase
@@ -2208,10 +2630,15 @@ OPERATING RULES:
           .single();
 
         if (insErr || !created) {
-          return { error: st(userLang, 'card.create_failed', { title: desiredTitle, message: insErr?.message || '' }) };
+          return {
+            error: st(userLang, 'card.create_failed', {
+              title: desiredTitle,
+              message: dmPersonalMode ? translateServerDbError(insErr, userLang) : (insErr?.message || ''),
+            }),
+          };
         }
 
-        await supabase.rpc('log_action', {
+        await callLogActionRpc(supabase, channel, {
           target_room_id: roomId,
           p_action_type: 'create',
           target_card_id: created.id,
@@ -2304,7 +2731,7 @@ OPERATING RULES:
             patch.start_at = null;
             patch.has_start_time = false;
           } else {
-            const parsed = parseAgentDateInput(args.start_at);
+            const parsed = parseAgentDateInput(args.start_at, userTimezone);
             if (parsed) {
               patch.start_at = parsed.iso;
               patch.has_start_time = parsed.hasTime;
@@ -2317,7 +2744,7 @@ OPERATING RULES:
             patch.due_at = null;
             patch.has_due_time = false;
           } else {
-            const parsed = parseAgentDateInput(args.due_at);
+            const parsed = parseAgentDateInput(args.due_at, userTimezone);
             if (parsed) {
               const { data: maxRes } = await supabase.rpc('card_max_allowed_due', {
                 target_card_id: card.id,
@@ -2409,16 +2836,16 @@ OPERATING RULES:
           labelName = lbl.name;
         }
 
-        const startParsed = parseAgentDateInput(args.start_at);
-        const dueParsed = parseAgentDateInput(args.due_at);
+        const startParsed = parseAgentDateInput(args.start_at, userTimezone);
+        const dueParsed = parseAgentDateInput(args.due_at, userTimezone);
         const cardIds = editable.map((c) => c.id);
 
-        if (editable.length > 3) {
+        if (editable.length > (dmPersonalMode ? 5 : 3)) {
           const summary = st(userLang, 'confirm.bulk_update_cards', {
             count: editable.length,
             details: '',
           });
-          pendingConfirmations.set(confKey, {
+          return requestConfirmation({
             action: 'bulk_update_cards',
             params: {
               cardIds,
@@ -2435,10 +2862,8 @@ OPERATING RULES:
               convertedText: '',
             },
             summary,
-            createdAt: Date.now(),
+            cardIds,
           });
-          directReplyOverride = st(userLang, 'confirm.question', { summary });
-          return { needs_confirmation: true, question: directReplyOverride };
         }
 
         const { error } = await supabase.rpc('bulk_update_cards_logged', {
@@ -2454,7 +2879,7 @@ OPERATING RULES:
           new_has_due_time: dueParsed ? dueParsed.hasTime : null,
           new_type: args.type ?? null,
         });
-        if (error) return { error: st(userLang, 'card.bulk_update_failed', { message: error.message }) };
+        if (error) return { error: st(userLang, 'card.bulk_update_failed', { message: translateServerDbError(error, userLang) }) };
         responseFlags.cardUpdated = true;
         editable.forEach((c) => {
           recordUsedCard(c);
@@ -2475,26 +2900,24 @@ OPERATING RULES:
           return { error: st(userLang, 'card.delete_not_found') };
         }
         const names = deletable.map((c) => `«${c.title || st(userLang, 'action.unnamed_card')}»`).join(', ');
-        if (deletable.length > 1 || deletable.some((c) => c.child_room_id)) {
+        if (dmPersonalMode || deletable.length > 1 || deletable.some((c) => c.child_room_id)) {
           const summary = st(userLang, 'confirm.delete_cards_count', {
             count: deletable.length,
             names,
           });
-          pendingConfirmations.set(confKey, {
+          return requestConfirmation({
             action: 'delete_card',
             params: { cardIds: deletable.map((c) => c.id), names },
             summary,
-            createdAt: Date.now(),
+            cardIds: deletable.map((c) => c.id),
           });
-          directReplyOverride = st(userLang, 'confirm.question', { summary });
-          return { needs_confirmation: true, question: directReplyOverride };
         }
 
         const { error } = await supabase.rpc('delete_cards', {
           card_ids: [deletable[0].id],
           requesting_user_id: userId,
         });
-        if (error) return { error: error.message };
+        if (error) return { error: translateServerDbError(error, userLang) };
         responseFlags.cardDeleted = true;
         return { message: st(userLang, 'card.deleted_single', { name: names }) };
       }
@@ -2508,14 +2931,13 @@ OPERATING RULES:
           return { error: st(userLang, 'card.delete_none_in_room') };
         }
         const summary = st(userLang, 'confirm.delete_all', { count: deletable.length });
-        pendingConfirmations.set(confKey, {
+        const cardIds = deletable.map((c) => c.id);
+        return requestConfirmation({
           action: 'delete_all_cards_in_room',
-          params: { cardIds: deletable.map((c) => c.id), preservedCount },
+          params: { cardIds, preservedCount },
           summary,
-          createdAt: Date.now(),
+          cardIds,
         });
-        directReplyOverride = st(userLang, 'confirm.question', { summary });
-        return { needs_confirmation: true, question: directReplyOverride };
       }
 
       case 'duplicate_card': {
@@ -2526,22 +2948,21 @@ OPERATING RULES:
           userLang
         );
         if (cards.length === 0) return { error: st(userLang, 'card.duplicate_not_found') };
-        if (cards.length > 2) {
+        if (cards.length > (dmPersonalMode ? 5 : 2)) {
           const summary = st(userLang, 'confirm.duplicate_cards', { count: cards.length });
-          pendingConfirmations.set(confKey, {
+          const cardIds = cards.map((c) => c.id);
+          return requestConfirmation({
             action: 'duplicate_card',
-            params: { cardIds: cards.map((c) => c.id) },
+            params: { cardIds },
             summary,
-            createdAt: Date.now(),
+            cardIds,
           });
-          directReplyOverride = st(userLang, 'confirm.question', { summary });
-          return { needs_confirmation: true, question: directReplyOverride };
         }
         const { data, error } = await supabase.rpc('duplicate_cards', {
           card_ids: cards.map((c) => c.id),
           requesting_user_id: userId,
         });
-        if (error) return { error: st(userLang, 'card.duplicate_failed', { message: error.message }) };
+        if (error) return { error: st(userLang, 'card.duplicate_failed', { message: translateServerDbError(error, userLang) }) };
         responseFlags.cardCreated = true;
         const newIds: string[] = Array.isArray(data?.new_card_ids) ? data.new_card_ids : [];
         if (newIds[0]) responseFlags.newCardId = newIds[0];
@@ -2903,18 +3324,17 @@ OPERATING RULES:
           return { error: st(userLang, 'sticker.locked_target', { title: stk.title }) };
         }
         if (args.delete_items) {
+          const count = allRoomRows.filter((c) => c.sticker_id === stk.id).length + 1;
           const summary = st(userLang, 'confirm.delete_cards_count', {
-            count: allRoomRows.filter((c) => c.sticker_id === stk.id).length + 1,
+            count,
             names: `«${stk.title}»`,
           });
-          pendingConfirmations.set(confKey, {
+          return requestConfirmation({
             action: 'delete_sticker',
             params: { sticker_id: stk.id, sticker_title: stk.title },
             summary,
-            createdAt: Date.now(),
+            cardIds: [stk.id],
           });
-          directReplyOverride = st(userLang, 'confirm.question', { summary });
-          return { needs_confirmation: true, question: directReplyOverride };
         }
         const membersOfStk = allRoomRows
           .filter((c) => c.sticker_id === stk.id && c.type !== 'sticker')
@@ -2931,7 +3351,7 @@ OPERATING RULES:
           p_moves: membersOfStk,
           p_log_room: roomId,
         });
-        if (error) return { error: st(userLang, 'sticker.delete_failed', { message: error.message }) };
+        if (error) return { error: st(userLang, 'sticker.delete_failed', { message: translateServerDbError(error, userLang) }) };
         responseFlags.cardDeleted = true;
         return { message: st(userLang, 'sticker.deleted', { title: stk.title }) };
       }
@@ -2948,6 +3368,29 @@ OPERATING RULES:
         if (!card) return { error: st(userLang, 'checklist.specify_card_for_create') };
         if (!Array.isArray(args.lists) || args.lists.length === 0) {
           return { error: st(userLang, 'checklist.no_items_specified') };
+        }
+
+        const totalPlannedItems = args.lists.reduce(
+          (acc: number, l: any) => acc + (Array.isArray(l?.items) ? l.items.length : 0),
+          0
+        );
+        if (dmPersonalMode && totalPlannedItems > 50) {
+          const summary = st(userLang, 'confirm.create_checklists', {
+            itemsCount: totalPlannedItems,
+            listsCount: args.lists.length,
+            title: card.title,
+          });
+          return requestConfirmation({
+            action: 'create_checklists',
+            params: {
+              card_id: card.id,
+              card_title: card.title,
+              lists: args.lists,
+            },
+            summary,
+            cardIds: [card.id],
+            lastTargetCardId: card.id,
+          });
         }
 
         let listsCreated = 0;
@@ -3082,7 +3525,7 @@ OPERATING RULES:
           }
         }
         if (args.due_at !== undefined) {
-          const parsed = parseAgentDateInput(args.due_at);
+          const parsed = parseAgentDateInput(args.due_at, userTimezone);
           if (parsed) {
             patch.due_at = parsed.iso;
             patch.has_due_time = parsed.hasTime;
@@ -3212,7 +3655,7 @@ OPERATING RULES:
             count,
             cardTitle: cRes.card.title,
           });
-          pendingConfirmations.set(confKey, {
+          return requestConfirmation({
             action: 'delete_checklist',
             params: {
               card_id: cRes.card.id,
@@ -3223,10 +3666,8 @@ OPERATING RULES:
             },
             lastTargetCardId: cRes.card.id,
             summary,
-            createdAt: Date.now(),
+            cardIds: [cRes.card.id],
           });
-          directReplyOverride = st(userLang, 'confirm.question', { summary });
-          return { needs_confirmation: true, question: directReplyOverride };
         }
 
         const { error } = await supabase.rpc('delete_checklist_list', {
@@ -3372,7 +3813,7 @@ OPERATING RULES:
           .update({ deleted_at: new Date().toISOString() })
           .eq('id', targetAtt.id);
         if (delErr) return { error: delErr.message };
-        await supabase.rpc('log_action', {
+        await callLogActionRpc(supabase, channel, {
           target_room_id: roomId,
           p_action_type: 'attachment_delete',
           target_card_id: cRes.card.id,
@@ -3696,15 +4137,581 @@ OPERATING RULES:
         return { message: st(userLang, key) };
       }
 
+      case 'get_my_tasks': {
+        const filter = String(args.filter || 'all').toLowerCase();
+        const { data, error } = await supabase.rpc('get_my_tasks', {
+          p_user_id: userId,
+        });
+        if (error) {
+          return { error: translateServerDbError(error, userLang) };
+        }
+        const bounds = getLocalDayBoundsUtc(userTimezone);
+        const rawRows: any[] = Array.isArray(data) ? data : [];
+
+        // Resolve missing room paths in one query if needed
+        const missingRoomIds = Array.from(
+          new Set(
+            rawRows
+              .map((r) => r.room_id)
+              .filter((rid: any) => typeof rid === 'string' && rid && !accessibleRoomMap.has(rid))
+          )
+        );
+        const extraRoomTitles = new Map<string, string>();
+        if (missingRoomIds.length > 0) {
+          const { data: extraRooms } = await supabase
+            .from('rooms')
+            .select('id, title')
+            .in('id', missingRoomIds);
+          for (const er of extraRooms || []) {
+            extraRoomTitles.set(er.id, (er.title || '').trim() || st(userLang, 'format.current_room'));
+          }
+        }
+
+        const mapped = rawRows.map((row) => {
+          const rid = String(row.room_id || '');
+          const roomMeta = accessibleRoomMap.get(rid);
+          const roomPath =
+            (typeof row.room_path === 'string' && row.room_path.trim()
+              ? formatBreadcrumbsPath(row.room_path)
+              : null) ||
+            roomMeta?.path ||
+            extraRoomTitles.get(rid) ||
+            st(userLang, 'format.current_room');
+          const status = String(row.status || (row.done ? 'done' : 'todo'));
+          const done = Boolean(row.done) || status === 'done';
+          const effectiveDue: string | null = row.effective_due || row.due_at || null;
+          const dueMs = effectiveDue ? Date.parse(effectiveDue) : NaN;
+          const isOverdue = !done && Number.isFinite(dueMs) && dueMs < bounds.todayStartMs;
+          const isToday =
+            !done &&
+            Number.isFinite(dueMs) &&
+            dueMs >= bounds.todayStartMs &&
+            dueMs <= bounds.todayEndMs;
+          const isThisWeek =
+            !done && Number.isFinite(dueMs) && dueMs <= bounds.weekEndMs;
+
+          return {
+            kind: (row.kind === 'subtask' || row.item_id ? 'subtask' : 'card') as 'card' | 'subtask',
+            cardId: String(row.card_id || row.id || ''),
+            itemId: row.item_id ? String(row.item_id) : null,
+            itemCardId: row.item_card_id ? String(row.item_card_id) : null,
+            roomId: rid,
+            title: String(row.title || row.card_title || st(userLang, 'action.unnamed_card')).trim(),
+            cardTitle: row.card_title ? String(row.card_title) : null,
+            roomPath,
+            status,
+            done,
+            startAt: row.start_at || null,
+            dueAt: effectiveDue,
+            hasStartTime: Boolean(row.has_start_time),
+            hasDueTime: Boolean(row.has_due_time),
+            dueFormatted: formatDueDateForUser(
+              effectiveDue,
+              Boolean(row.has_due_time),
+              userTimezone,
+              userLang
+            ),
+            isOverdue,
+            isToday,
+            isThisWeek,
+            dueMs: Number.isFinite(dueMs) ? dueMs : Number.MAX_SAFE_INTEGER,
+          };
+        });
+
+        let filtered = mapped.filter((t) => {
+          if (filter === 'overdue') return t.isOverdue;
+          if (filter === 'today') return t.isOverdue || t.isToday;
+          if (filter === 'week') return t.isThisWeek;
+          return !t.done;
+        });
+
+        filtered.sort((a, b) => a.dueMs - b.dueMs);
+        const top = filtered.slice(0, 20);
+        dmActionableTasks = top.slice(0, 5).map((t) => ({
+          kind: t.kind,
+          cardId: t.cardId,
+          itemId: t.itemId,
+          itemCardId: t.itemCardId,
+          roomId: t.roomId,
+          title: t.title,
+          roomPath: t.roomPath,
+          status: t.status,
+          startAt: t.startAt,
+          dueAt: t.dueAt,
+          hasStartTime: t.hasStartTime,
+          hasDueTime: t.hasDueTime,
+        }));
+
+        return {
+          filter,
+          timezone: bounds.timeZone,
+          local_date: bounds.localDateStr,
+          total_matching: filtered.length,
+          overdue_count: filtered.filter((t) => t.isOverdue).length,
+          today_count: filtered.filter((t) => t.isToday).length,
+          tasks: top.map((t) => ({
+            title: t.title,
+            kind: t.kind,
+            room_path: t.roomPath,
+            status: t.status,
+            due: t.dueFormatted || null,
+            overdue: t.isOverdue,
+            today: t.isToday,
+          })),
+        };
+      }
+
+      case 'get_room_tasks_summary': {
+        let targetRoomId = roomId;
+        let targetRoomPath = breadcrumbsStr;
+        if (typeof args.room_ref === 'string' && args.room_ref.trim()) {
+          const matched = matchRoomsByQuery(args.room_ref.trim(), accessibleRooms);
+          if (matched.matches.length === 1) {
+            targetRoomId = matched.matches[0].roomId;
+            targetRoomPath = matched.matches[0].path;
+          } else if (matched.matches.length >= 2 && matched.matches.length <= 3) {
+            dmAmbiguousChoices = matched.matches.slice(0, 3).map((r) => ({
+              kind: 'room',
+              id: r.roomId,
+              roomId: r.roomId,
+              title: r.title,
+              subtitle: r.path,
+            }));
+            dmAmbiguousKind = 'room';
+            dmAmbiguousQuery = args.room_ref.trim();
+            return {
+              ambiguous: true,
+              message: st(userLang, 'tg.ambiguous_room', { query: args.room_ref.trim() }),
+            };
+          }
+        }
+
+        let rpcRes = await supabase.rpc('get_room_tasks', {
+          p_room: targetRoomId,
+          p_user_id: userId,
+        });
+        if (rpcRes.error?.code === 'PGRST202') {
+          rpcRes = await supabase.rpc('get_room_tasks', { p_room: targetRoomId });
+        }
+        if (rpcRes.error) {
+          return { error: translateServerDbError(rpcRes.error, userLang) };
+        }
+
+        const bounds = getLocalDayBoundsUtc(userTimezone);
+        const rows: any[] = Array.isArray(rpcRes.data) ? rpcRes.data : [];
+        let doneCount = 0;
+        let doingCount = 0;
+        let todoCount = 0;
+        let overdueCount = 0;
+        const active: any[] = [];
+
+        for (const r of rows) {
+          const stVal = String(r.status || (r.done ? 'done' : 'todo'));
+          const done = Boolean(r.done) || stVal === 'done';
+          if (done) {
+            doneCount++;
+            continue;
+          }
+          if (stVal === 'doing') doingCount++;
+          else todoCount++;
+
+          const dueIso = r.effective_due || r.due_at || null;
+          const dueMs = dueIso ? Date.parse(dueIso) : NaN;
+          const isOverdue = Number.isFinite(dueMs) && dueMs < bounds.todayStartMs;
+          if (isOverdue) overdueCount++;
+          active.push({
+            title: r.title || r.card_title || st(userLang, 'action.unnamed_card'),
+            status: stVal,
+            due: formatDueDateForUser(dueIso, Boolean(r.has_due_time), userTimezone, userLang) || null,
+            overdue: isOverdue,
+          });
+        }
+
+        return {
+          room: targetRoomPath,
+          total: rows.length,
+          done: doneCount,
+          doing: doingCount,
+          todo: todoCount,
+          overdue: overdueCount,
+          active_tasks: active.slice(0, 15),
+        };
+      }
+
+      case 'search_all_rooms': {
+        const query = String(args.query || '').trim();
+        const limit = Math.min(20, Math.max(1, Number(args.limit || 8)));
+        const intent = args.intent === 'modify' ? 'modify' : 'read';
+        if (!query) return { results: [] };
+
+        const roomIdsSet = new Set<string>(accessibleRooms.map((r) => r.roomId));
+        roomIdsSet.add(roomId);
+        const roomIds = Array.from(roomIdsSet);
+
+        const matchedRows: any[] = [];
+        const seenIds = new Set<string>();
+
+        // 1) Semantic search across accessible rooms
+        try {
+          const vec = await embedText(query, {
+            userId,
+            roomId,
+            channel,
+            actionType: 'agent_search',
+          });
+          if (vec.length > 0) {
+            const { data: semRows, error: semErr } = await supabase.rpc('match_cards', {
+              query_embedding: vec,
+              match_threshold: 0.45,
+              match_count: limit * 2,
+              requesting_user_id: userId,
+            });
+            if (!semErr && Array.isArray(semRows)) {
+              for (const r of semRows) {
+                const cid = r.id || r.card_id;
+                if (cid && !seenIds.has(cid) && (!r.room_id || roomIdsSet.has(r.room_id))) {
+                  seenIds.add(cid);
+                  matchedRows.push(r);
+                }
+              }
+            }
+          }
+        } catch (err) {
+          console.warn('search_all_rooms semantic search fallback:', err);
+        }
+
+        // 2) Title search via find_cards_by_title RPC across room_ids (with fallback)
+        let titleRpcMatched = false;
+        const titleVariants: Array<Record<string, any>> = [
+          { p_query: query, p_room_ids: roomIds, p_limit: limit },
+          { query, room_ids: roomIds, limit_count: limit },
+          { p_search: query, p_room_ids: roomIds },
+        ];
+        for (const tArgs of titleVariants) {
+          const { data: tData, error: tErr } = await supabase.rpc('find_cards_by_title', tArgs);
+          if (!tErr) {
+            titleRpcMatched = true;
+            if (Array.isArray(tData)) {
+              for (const r of tData) {
+                const cid = r.id || r.card_id;
+                if (cid && !seenIds.has(cid)) {
+                  seenIds.add(cid);
+                  matchedRows.unshift(r);
+                }
+              }
+            }
+            break;
+          }
+          if (tErr.code !== 'PGRST202') break;
+        }
+
+        if (!titleRpcMatched && roomIds.length > 0) {
+          const safeQuery = query.replace(/[%_,]/g, '');
+          if (safeQuery) {
+            const { data: directRows } = await supabase
+              .from('cards')
+              .select('id, room_id, title, body, type, status, due_at, has_due_time')
+              .in('room_id', roomIds)
+              .is('deleted_at', null)
+              .neq('type', 'sticker')
+              .or(`title.ilike.%${safeQuery}%,body.ilike.%${safeQuery}%`)
+              .limit(limit);
+            for (const r of directRows || []) {
+              if (!seenIds.has(r.id)) {
+                seenIds.add(r.id);
+                matchedRows.push(r);
+              }
+            }
+          }
+        }
+
+        const results: Array<{
+          id: string;
+          room_id: string;
+          room_path: string;
+          title: string;
+          body: string;
+          type: string;
+          status: string | null;
+          due: string | null;
+        }> = [];
+
+        for (const row of matchedRows.slice(0, limit)) {
+          const cid = row.id || row.card_id;
+          if (!cid) continue;
+          let fullRow = row;
+          if (!fullRow.room_id || fullRow.title === undefined) {
+            const { data: fetched } = await supabase
+              .from('cards')
+              .select('id, room_id, title, body, type, status, due_at, has_due_time')
+              .eq('id', cid)
+              .is('deleted_at', null)
+              .maybeSingle();
+            if (fetched) fullRow = fetched;
+          }
+          if (!fullRow?.id) continue;
+          const rid = String(fullRow.room_id || roomId);
+          const roomPath =
+            accessibleRoomMap.get(rid)?.path ||
+            (await formatRoomLocation(supabase, rid, roomId, userId, userLang));
+          recordUsedCard(fullRow);
+          results.push({
+            id: fullRow.id,
+            room_id: rid,
+            room_path: roomPath,
+            title: fullRow.title || st(userLang, 'action.unnamed_card'),
+            body: String(fullRow.body || '').slice(0, 300),
+            type: fullRow.type || 'note',
+            status: fullRow.status || null,
+            due: formatDueDateForUser(
+              fullRow.due_at,
+              Boolean(fullRow.has_due_time),
+              userTimezone,
+              userLang
+            ) || null,
+          });
+        }
+
+        if (intent === 'modify' && results.length >= 2 && results.length <= 3) {
+          dmAmbiguousChoices = results.slice(0, 3).map((r) => ({
+            kind: 'card',
+            id: r.id,
+            roomId: r.room_id,
+            title: r.title,
+            subtitle: r.room_path,
+          }));
+          dmAmbiguousKind = 'card';
+          dmAmbiguousQuery = query;
+          directReplyOverride = st(userLang, 'tg.ambiguous_card');
+          return {
+            ambiguous: true,
+            choices: dmAmbiguousChoices,
+            message: directReplyOverride,
+          };
+        }
+
+        return { results };
+      }
+
+      case 'switch_focus': {
+        const toInbox = Boolean(args.to_inbox);
+        const roomName = typeof args.room_name === 'string' ? args.room_name.trim() : '';
+
+        if (toInbox || /^(входящие|inbox)$/i.test(roomName)) {
+          await setUserFocusRoom(userId, null);
+          const inbox = await ensureUserInboxRoom(userId, userLang);
+          const inboxTitle = st(userLang, 'tg.inbox_title');
+          dmSwitchedRoom = {
+            roomId: inbox.roomId,
+            roomTitle: inboxTitle,
+            roomPath: inboxTitle,
+            isInbox: true,
+          };
+          return {
+            switched: true,
+            room_id: inbox.roomId,
+            room_path: inboxTitle,
+            message: st(userLang, 'tg.focus_switched', { path: inboxTitle }),
+          };
+        }
+
+        if (!roomName) {
+          return {
+            error:
+              userLang === 'ru'
+                ? 'Укажите название комнаты для переключения фокуса.'
+                : 'Please specify a room name to focus on.',
+          };
+        }
+
+        const matched = matchRoomsByQuery(roomName, accessibleRooms);
+        if (matched.matches.length === 1) {
+          const picked = matched.matches[0];
+          await setUserFocusRoom(userId, picked.isInbox ? null : picked.roomId);
+          dmSwitchedRoom = {
+            roomId: picked.roomId,
+            roomTitle: picked.title,
+            roomPath: picked.path,
+            isInbox: picked.isInbox,
+          };
+          return {
+            switched: true,
+            room_id: picked.roomId,
+            room_path: picked.path,
+            message: st(userLang, 'tg.focus_switched', { path: picked.path }),
+          };
+        }
+
+        if (matched.matches.length >= 2 && matched.matches.length <= 3) {
+          dmAmbiguousChoices = matched.matches.slice(0, 3).map((r) => ({
+            kind: 'room',
+            id: r.roomId,
+            roomId: r.roomId,
+            title: r.title,
+            subtitle: r.path,
+          }));
+          dmAmbiguousKind = 'room';
+          dmAmbiguousQuery = roomName;
+          directReplyOverride = st(userLang, 'tg.ambiguous_room', { query: roomName });
+          return {
+            ambiguous: true,
+            choices: dmAmbiguousChoices,
+            message: directReplyOverride,
+          };
+        }
+
+        const availableSample = accessibleRooms
+          .slice(0, 6)
+          .map((r) => `«${r.title}»`)
+          .join(', ');
+        return {
+          error:
+            userLang === 'ru'
+              ? `Комната «${roomName}» не найдена. Доступные: ${availableSample || 'нет'}.`
+              : `Room "${roomName}" was not found. Available: ${availableSample || 'none'}.`,
+        };
+      }
+
+      case 'reschedule_card': {
+        let targetRoomId =
+          typeof args.room_id === 'string' && args.room_id.trim() ? args.room_id.trim() : roomId;
+        let targetCardId: string | null = null;
+        let targetCardTitle = '';
+
+        const localRes = resolveCardReference(args.card_ref, cardIdx, userLang);
+        if (localRes.card) {
+          targetCardId = localRes.card.id;
+          targetCardTitle = localRes.card.title;
+          targetRoomId = localRes.card.room_id || roomId;
+          recordUsedCard(localRes.card);
+        } else if (typeof args.card_ref === 'string' && args.card_ref.trim()) {
+          const refStr = args.card_ref.trim();
+          const accessibleIds = accessibleRooms.map((r) => r.roomId);
+          if (/^[0-9a-f-]{36}$/i.test(refStr)) {
+            const { data: byIdCard } = await supabase
+              .from('cards')
+              .select('id, room_id, title')
+              .eq('id', refStr)
+              .is('deleted_at', null)
+              .maybeSingle();
+            if (byIdCard) {
+              targetCardId = byIdCard.id;
+              targetCardTitle = byIdCard.title || '';
+              targetRoomId = byIdCard.room_id || targetRoomId;
+            }
+          } else if (accessibleIds.length > 0) {
+            const safeNeedle = refStr.replace(/[%_,]/g, '');
+            const { data: crossCards } = await supabase
+              .from('cards')
+              .select('id, room_id, title')
+              .in('room_id', accessibleIds)
+              .is('deleted_at', null)
+              .neq('type', 'sticker')
+              .ilike('title', `%${safeNeedle}%`)
+              .limit(4);
+            if (crossCards && crossCards.length === 1) {
+              targetCardId = crossCards[0].id;
+              targetCardTitle = crossCards[0].title || '';
+              targetRoomId = crossCards[0].room_id || targetRoomId;
+            } else if (crossCards && crossCards.length >= 2 && crossCards.length <= 3) {
+              dmAmbiguousChoices = crossCards.map((c: any) => ({
+                kind: 'card',
+                id: c.id,
+                roomId: c.room_id,
+                title: c.title || st(userLang, 'action.unnamed_card'),
+                subtitle: accessibleRoomMap.get(c.room_id)?.path || st(userLang, 'format.current_room'),
+              }));
+              dmAmbiguousKind = 'card';
+              dmAmbiguousQuery = refStr;
+              directReplyOverride = st(userLang, 'tg.ambiguous_card');
+              return { ambiguous: true, message: directReplyOverride };
+            }
+          }
+        }
+
+        if (!targetCardId) {
+          return { error: localRes.error || st(userLang, 'card.update_not_found') };
+        }
+
+        const { data: canEditTarget } = await supabase.rpc('user_can_edit_room', {
+          target_room_id: targetRoomId,
+          uid: userId,
+        });
+        if (canEditTarget !== true) {
+          return { error: st(userLang, 'action.no_edit_permission') };
+        }
+
+        let existingStartAt: string | null = null;
+        let existingDueAt: string | null = null;
+        let existingHasStart = false;
+        let existingHasDue = false;
+        if (args.start_at === undefined || args.due_at === undefined) {
+          const { data: existingDates } = await supabase
+            .from('cards')
+            .select('start_at, due_at, has_start_time, has_due_time')
+            .eq('id', targetCardId)
+            .maybeSingle();
+          if (existingDates) {
+            existingStartAt = existingDates.start_at ?? null;
+            existingDueAt = existingDates.due_at ?? null;
+            existingHasStart = Boolean(existingDates.has_start_time);
+            existingHasDue = Boolean(existingDates.has_due_time);
+          }
+        }
+
+        const startParsed =
+          args.start_at === undefined
+            ? { iso: existingStartAt, hasTime: existingHasStart }
+            : args.start_at === null || args.start_at === 'none' || args.start_at === ''
+            ? { iso: null, hasTime: false }
+            : parseAgentDateInput(args.start_at, userTimezone);
+        const dueParsed =
+          args.due_at === undefined
+            ? { iso: existingDueAt, hasTime: existingHasDue }
+            : args.due_at === null || args.due_at === 'none' || args.due_at === ''
+            ? { iso: null, hasTime: false }
+            : parseAgentDateInput(args.due_at, userTimezone);
+
+        const mode =
+          args.mode === 'clamp' || args.mode === 'scale' || args.mode === 'shift'
+            ? args.mode
+            : 'shift';
+
+        const { error: reschedErr } = await supabase.rpc('reschedule_card_dates', {
+          p_card: targetCardId,
+          requesting_user_id: userId,
+          p_start_at: startParsed ? startParsed.iso : existingStartAt,
+          p_due_at: dueParsed ? dueParsed.iso : existingDueAt,
+          p_has_start_time: startParsed ? startParsed.hasTime : existingHasStart,
+          p_has_due_time: dueParsed ? dueParsed.hasTime : existingHasDue,
+          p_mode: mode,
+          p_log_room: targetRoomId,
+        });
+
+        if (reschedErr) {
+          return { error: translateServerDbError(reschedErr, userLang) };
+        }
+
+        void updateCardEmbedding(targetCardId, { userId, roomId: targetRoomId, channel });
+        responseFlags.cardUpdated = true;
+        responseFlags.targetCardId = targetCardId;
+        return {
+          message: st(userLang, 'tg.reschedule_success', {
+            title: targetCardTitle || st(userLang, 'action.unnamed_card'),
+          }),
+        };
+      }
+
       default:
         return { error: `Unknown tool: ${name}` };
     }
   };
 
   // 5. Gemini multi-turn function-calling loop (up to 6 rounds)
+  const activeTools = dmPersonalMode ? DM_PERSONAL_TOOLS : AGENT_TOOLS;
   let finalReplyText: string | null = null;
   for (let round = 0; round < 6; round++) {
-    const modelRes = await generateAgentReply(systemInstruction, contents, AGENT_TOOLS);
+    const modelRes = await generateAgentReply(systemInstruction, contents, activeTools);
 
     logAiUsage({
       userId,

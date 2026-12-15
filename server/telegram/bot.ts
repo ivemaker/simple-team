@@ -1,8 +1,33 @@
 import { Bot, Context, InlineKeyboard, Transformer } from 'grammy';
 import { ServerLang, st } from '../i18n';
+import { DmActionableTask, DmAmbiguousChoice, DmPendingConfirmationPayload } from '../services/agentCore';
 import { getSupabaseAdmin, getUserLang } from '../supabase';
+import {
+  executeTelegramConfirmedAction,
+  getTasksForCommand,
+  markTaskDoneFromTelegram,
+  performTelegramRedo,
+  performTelegramUndo,
+  runTelegramDmTurn,
+  shiftTaskPlusOneDayFromTelegram,
+  TelegramDmTurnResult,
+} from './dmAgent';
+import {
+  buildSimpleTeamWebLink,
+  formatRoomContextLine,
+  getUserRooms,
+  matchRoomsByQuery,
+  setUserFocusRoom,
+  TgAccountRow,
+  UserRoomInfo,
+} from './focus';
 import { ensureUserInboxRoom } from './inbox';
-import { getBotInfoCached } from './rawApi';
+import {
+  escapeTelegramHtml,
+  getBotInfoCached,
+  markdownToTelegramHtml,
+  sendMessageDraftSafe,
+} from './rawApi';
 
 interface TimezoneOption {
   iana: string;
@@ -40,6 +65,9 @@ const KNOWN_LINK_ERRORS = [
 ] as const;
 
 type LinkErrorCode = (typeof KNOWN_LINK_ERRORS)[number];
+
+const CONFIRM_TTL_MS = 10 * 60 * 1000;
+const TASK_BUTTONS_TTL_MS = 24 * 60 * 60 * 1000;
 
 let botInstance: Bot | null = null;
 let botTokenConfigured: string | null = null;
@@ -160,16 +188,456 @@ async function callLinkAccountRpc(params: {
   return lastRes;
 }
 
-async function resolveTelegramAccount(tgUserId: number): Promise<{ user_id: string; blocked_at?: string | null } | null> {
+async function resolveTelegramAccount(tgUserId: number): Promise<TgAccountRow | null> {
   const supabase = getSupabaseAdmin();
-  const { data } = await supabase
+  let res = await supabase
     .from('tg_accounts')
-    .select('user_id, blocked_at')
+    .select('user_id, tg_user_id, blocked_at, inbox_card_id, focus_room_id, focus_set_at')
     .eq('tg_user_id', tgUserId)
     .maybeSingle();
 
-  if (!data?.user_id) return null;
-  return data as { user_id: string; blocked_at?: string | null };
+  if (res.error && (res.error.code === 'PGRST204' || res.error.code === '42703')) {
+    res = await supabase
+      .from('tg_accounts')
+      .select('user_id, blocked_at')
+      .eq('tg_user_id', tgUserId)
+      .maybeSingle();
+  }
+
+  if (!res.data?.user_id) return null;
+  return {
+    user_id: String(res.data.user_id),
+    tg_user_id: typeof res.data.tg_user_id === 'number' ? res.data.tg_user_id : tgUserId,
+    blocked_at: res.data.blocked_at ?? null,
+    inbox_card_id: res.data.inbox_card_id ?? null,
+    focus_room_id: res.data.focus_room_id ?? null,
+    focus_set_at: res.data.focus_set_at ?? null,
+  };
+}
+
+async function clearBlockedFlagIfNeeded(acc: TgAccountRow): Promise<void> {
+  if (!acc.blocked_at) return;
+  try {
+    const supabase = getSupabaseAdmin();
+    await supabase
+      .from('tg_accounts')
+      .update({ blocked_at: null })
+      .eq('user_id', acc.user_id);
+  } catch {
+    // Non-critical
+  }
+}
+
+async function saveTelegramMessageMap(entry: {
+  chatId: number;
+  messageId: number;
+  userId: string;
+  entityType: string;
+  entityId?: string | null;
+  roomId?: string | null;
+  payload?: Record<string, any> | null;
+  expiresAt?: string | null;
+}): Promise<void> {
+  if (!entry.chatId || !entry.messageId) return;
+  try {
+    const supabase = getSupabaseAdmin();
+    const row: Record<string, any> = {
+      chat_id: entry.chatId,
+      message_id: entry.messageId,
+      user_id: entry.userId,
+      entity_type: entry.entityType,
+    };
+    if (entry.entityId !== undefined) row.entity_id = entry.entityId;
+    if (entry.roomId !== undefined) row.room_id = entry.roomId;
+    if (entry.payload !== undefined) row.payload = entry.payload;
+    if (entry.expiresAt !== undefined) row.expires_at = entry.expiresAt;
+
+    const table: any = supabase.from('tg_message_map');
+    if (typeof table.upsert === 'function') {
+      const { error } = await table.upsert(row, { onConflict: 'chat_id,message_id' });
+      if (!error) return;
+    }
+    if (typeof table.insert === 'function') {
+      await table.insert(row);
+    }
+  } catch (err: any) {
+    console.warn('saveTelegramMessageMap warning:', err?.message || err);
+  }
+}
+
+async function loadTelegramMessageMap(
+  chatId: number,
+  messageId: number
+): Promise<Record<string, any> | null> {
+  try {
+    const supabase = getSupabaseAdmin();
+    const { data, error } = await supabase
+      .from('tg_message_map')
+      .select('*')
+      .eq('chat_id', chatId)
+      .eq('message_id', messageId)
+      .maybeSingle();
+    if (error || !data) return null;
+    return data as Record<string, any>;
+  } catch {
+    return null;
+  }
+}
+
+async function deleteTelegramMessageMap(chatId: number, messageId: number): Promise<void> {
+  try {
+    const supabase = getSupabaseAdmin();
+    const q: any = supabase.from('tg_message_map').delete().eq('chat_id', chatId);
+    if (q && typeof q.eq === 'function') {
+      await q.eq('message_id', messageId);
+    }
+  } catch {
+    // Non-critical
+  }
+}
+
+function isMapExpired(row: Record<string, any>): boolean {
+  if (!row.expires_at) return false;
+  const ms = Date.parse(String(row.expires_at));
+  return Number.isFinite(ms) && ms < Date.now();
+}
+
+function truncateLabel(text: string, maxLen = 28): string {
+  const cleaned = (text || '').replace(/\s+/g, ' ').trim();
+  if (cleaned.length <= maxLen) return cleaned;
+  return `${cleaned.slice(0, maxLen - 1)}…`;
+}
+
+function buildTaskActionsKeyboard(
+  tasks: DmActionableTask[],
+  lang: ServerLang,
+  kb = new InlineKeyboard()
+): InlineKeyboard {
+  tasks.slice(0, 5).forEach((task, idx) => {
+    const shortTitle = truncateLabel(task.title, 22);
+    kb.text(st(lang, 'tg.btn_task_done', { title: shortTitle }), `tdone:${idx}`);
+    if (task.kind === 'card' || task.itemCardId) {
+      kb.text(st(lang, 'tg.btn_task_plus1'), `tplus1:${idx}`);
+    }
+    kb.row();
+  });
+  return kb;
+}
+
+function buildStandardFooterKeyboard(params: {
+  roomId?: string | null;
+  cardId?: string | null;
+  mutated?: boolean;
+  tasks?: DmActionableTask[];
+  lang: ServerLang;
+}): InlineKeyboard | undefined {
+  const { roomId, cardId, mutated, tasks, lang } = params;
+  const kb = new InlineKeyboard();
+  let hasButtons = false;
+
+  if (tasks && tasks.length > 0) {
+    buildTaskActionsKeyboard(tasks, lang, kb);
+    hasButtons = true;
+  }
+
+  const webLink = roomId ? buildSimpleTeamWebLink(roomId, cardId) : null;
+  const validUrl = Boolean(webLink && /^https?:\/\//i.test(webLink));
+
+  if (validUrl && webLink) {
+    kb.url(st(lang, 'tg.btn_open_simpleteam'), webLink);
+    hasButtons = true;
+  }
+  if (mutated) {
+    kb.text(st(lang, 'tg.btn_undo'), 'undo:last');
+    hasButtons = true;
+  }
+
+  return hasButtons ? kb : undefined;
+}
+
+function buildChoiceKeyboard(
+  choices: DmAmbiguousChoice[],
+  lang: ServerLang
+): InlineKeyboard {
+  const kb = new InlineKeyboard();
+  choices.slice(0, 3).forEach((choice, idx) => {
+    const label =
+      choice.subtitle && choice.subtitle !== choice.title
+        ? truncateLabel(`${choice.title} (${choice.subtitle})`, 46)
+        : truncateLabel(choice.title, 46);
+    kb.text(label, `choice:${idx}`).row();
+  });
+  kb.text(st(lang, 'tg.btn_choice_none'), 'choice:none');
+  return kb;
+}
+
+function buildRoomPickerKeyboard(params: {
+  rooms: UserRoomInfo[];
+  tab: 'fav' | 'recent' | 'inbox';
+  lang: ServerLang;
+}): { keyboard: InlineKeyboard; hasItems: boolean } {
+  const { rooms, tab, lang } = params;
+  const kb = new InlineKeyboard();
+
+  kb.text(
+    tab === 'fav' ? `• ${st(lang, 'tg.btn_tab_favorites')}` : st(lang, 'tg.btn_tab_favorites'),
+    'room_tab:fav'
+  )
+    .text(
+      tab === 'recent' ? `• ${st(lang, 'tg.btn_tab_recent')}` : st(lang, 'tg.btn_tab_recent'),
+      'room_tab:recent'
+    )
+    .text(
+      tab === 'inbox' ? `• ${st(lang, 'tg.btn_tab_inbox')}` : st(lang, 'tg.btn_tab_inbox'),
+      'room_tab:inbox'
+    )
+    .row();
+
+  let list: UserRoomInfo[] = [];
+  if (tab === 'fav') {
+    list = rooms.filter((r) => r.isFavorite && !r.isInbox);
+  } else if (tab === 'inbox') {
+    list = rooms.filter((r) => r.isInbox);
+  } else {
+    list = rooms
+      .filter((r) => !r.isInbox)
+      .slice()
+      .sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''));
+  }
+
+  for (const room of list.slice(0, 10)) {
+    const label = truncateLabel(room.isInbox ? st(lang, 'tg.inbox_title') : room.path, 48);
+    const cbData = room.isInbox ? 'room_focus:inbox' : `room_focus:${room.roomId}`;
+    kb.text(label, cbData).row();
+  }
+
+  if (tab === 'inbox' && list.length === 0) {
+    kb.text(st(lang, 'tg.inbox_title'), 'room_focus:inbox').row();
+  }
+
+  return { keyboard: kb, hasItems: list.length > 0 || tab === 'inbox' };
+}
+
+async function sendFormattedHtmlOrPlain(params: {
+  ctx: Context;
+  markdownText: string;
+  footerPlainText?: string | null;
+  replyMarkup?: InlineKeyboard;
+}): Promise<{ message_id: number } | null> {
+  const { ctx, markdownText, footerPlainText, replyMarkup } = params;
+  const htmlBody = markdownToTelegramHtml(markdownText);
+  const htmlFooter = footerPlainText
+    ? `\n\n<i>${escapeTelegramHtml(footerPlainText)}</i>`
+    : '';
+  const fullHtml = `${htmlBody}${htmlFooter}`.slice(0, 4096);
+  const fullPlain = footerPlainText
+    ? `${markdownText}\n\n${footerPlainText}`.slice(0, 4096)
+    : markdownText.slice(0, 4096);
+
+  try {
+    return await ctx.reply(fullHtml, {
+      parse_mode: 'HTML',
+      reply_markup: replyMarkup,
+    });
+  } catch (err: any) {
+    // Fallback to plain text if Telegram rejects HTML markup
+    return await ctx.reply(fullPlain, {
+      reply_markup: replyMarkup,
+    });
+  }
+}
+
+async function deliverDmTurnResult(params: {
+  ctx: Context;
+  userId: string;
+  chatId: number;
+  userLang: ServerLang;
+  originalText: string;
+  userMessageId?: number | null;
+  result: TelegramDmTurnResult;
+  enableDraftStream?: boolean;
+}): Promise<void> {
+  const {
+    ctx,
+    userId,
+    chatId,
+    userLang,
+    originalText,
+    userMessageId,
+    result,
+    enableDraftStream = true,
+  } = params;
+
+  if (result.kind === 'rate_limited') {
+    await ctx.reply(result.reply);
+    return;
+  }
+
+  if (result.kind === 'ambiguous' && result.ambiguousChoices?.length) {
+    const kb = buildChoiceKeyboard(result.ambiguousChoices, userLang);
+    const sent = await ctx.reply(result.reply, { reply_markup: kb });
+    await saveTelegramMessageMap({
+      chatId,
+      messageId: sent.message_id,
+      userId,
+      entityType: 'choice',
+      expiresAt: new Date(Date.now() + CONFIRM_TTL_MS).toISOString(),
+      payload: {
+        kind: result.ambiguousKind || 'room',
+        query: result.ambiguousQuery || '',
+        choices: result.ambiguousChoices,
+        originalText,
+        userMessageId: userMessageId ?? null,
+      },
+    });
+    return;
+  }
+
+  const footerLine = result.effectiveRoomId
+    ? formatRoomContextLine(result.effectiveRoomPath, userLang, result.isInbox)
+    : null;
+
+  // Confirmation card via inline Yes / No buttons stored in tg_message_map
+  if (result.pendingConfirmation) {
+    const pending = result.pendingConfirmation;
+    const questionText =
+      pending.question || st(userLang, 'confirm.question_buttons', { summary: pending.summary });
+    const kb = new InlineKeyboard()
+      .text(st(userLang, 'tg.btn_confirm_yes'), 'confirm:yes')
+      .text(st(userLang, 'tg.btn_confirm_no'), 'confirm:no');
+
+    const sent = await sendFormattedHtmlOrPlain({
+      ctx,
+      markdownText: questionText,
+      footerPlainText: footerLine,
+      replyMarkup: kb,
+    });
+    if (sent) {
+      await saveTelegramMessageMap({
+        chatId,
+        messageId: sent.message_id,
+        userId,
+        entityType: 'confirm',
+        roomId: pending.roomId,
+        expiresAt: new Date(Date.now() + CONFIRM_TTL_MS).toISOString(),
+        payload: pending,
+      });
+    }
+    return;
+  }
+
+  // Disambiguation returned by a tool (e.g. search_all_rooms or switch_focus)
+  if (result.ambiguousChoices && result.ambiguousChoices.length > 0) {
+    const kb = buildChoiceKeyboard(result.ambiguousChoices, userLang);
+    const sent = await sendFormattedHtmlOrPlain({
+      ctx,
+      markdownText: result.reply,
+      footerPlainText: footerLine,
+      replyMarkup: kb,
+    });
+    if (sent) {
+      await saveTelegramMessageMap({
+        chatId,
+        messageId: sent.message_id,
+        userId,
+        entityType: 'choice',
+        roomId: result.effectiveRoomId,
+        expiresAt: new Date(Date.now() + CONFIRM_TTL_MS).toISOString(),
+        payload: {
+          kind: result.ambiguousKind || 'card',
+          query: result.ambiguousQuery || '',
+          choices: result.ambiguousChoices,
+          originalText,
+          userMessageId: userMessageId ?? null,
+        },
+      });
+    }
+    return;
+  }
+
+  // Stream long replies safely using Bot API 9.3+ sendMessageDraft (no-op on older clients)
+  if (enableDraftStream && result.reply.length > 220) {
+    const draftId = Math.max(1, (userMessageId ?? Math.floor(Date.now() / 1000)) & 0x7fffffff);
+    const previewSlice = result.reply.slice(0, Math.min(result.reply.length, 600));
+    await sendMessageDraftSafe({
+      chatId,
+      draftId,
+      text: markdownToTelegramHtml(previewSlice),
+      parseMode: 'HTML',
+    });
+  }
+
+  const replyPrefix = result.focusReset ? `${st(userLang, 'tg.focus_expired_note')}\n\n` : '';
+  const bodyMarkdown = `${replyPrefix}${result.reply}`;
+
+  const replyMarkup = buildStandardFooterKeyboard({
+    roomId: result.effectiveRoomId,
+    cardId: result.effectiveCardId,
+    mutated: result.mutated,
+    tasks: result.actionableTasks,
+    lang: userLang,
+  });
+
+  const sent = await sendFormattedHtmlOrPlain({
+    ctx,
+    markdownText: bodyMarkdown,
+    footerPlainText: footerLine,
+    replyMarkup,
+  });
+
+  if (sent) {
+    if (result.actionableTasks && result.actionableTasks.length > 0) {
+      await saveTelegramMessageMap({
+        chatId,
+        messageId: sent.message_id,
+        userId,
+        entityType: 'task_actions',
+        roomId: result.effectiveRoomId,
+        expiresAt: new Date(Date.now() + TASK_BUTTONS_TTL_MS).toISOString(),
+        payload: { tasks: result.actionableTasks },
+      });
+    } else if (result.mutated) {
+      await saveTelegramMessageMap({
+        chatId,
+        messageId: sent.message_id,
+        userId,
+        entityType: 'action',
+        entityId: result.effectiveCardId,
+        roomId: result.effectiveRoomId,
+        payload: {
+          userId,
+          roomId: result.effectiveRoomId,
+          cardId: result.effectiveCardId,
+        },
+      });
+    } else if (result.effectiveRoomId) {
+      await saveTelegramMessageMap({
+        chatId,
+        messageId: sent.message_id,
+        userId,
+        entityType: result.effectiveCardId ? 'card' : 'room',
+        entityId: result.effectiveCardId || result.effectiveRoomId,
+        roomId: result.effectiveRoomId,
+      });
+    }
+  }
+
+  if (typeof userMessageId === 'number' && userMessageId > 0) {
+    await saveTelegramMessageMap({
+      chatId,
+      messageId: userMessageId,
+      userId,
+      entityType: 'user_msg',
+      entityId: result.effectiveCardId,
+      roomId: result.effectiveRoomId,
+      payload: {
+        mutated: result.mutated,
+        originalText,
+        roomId: result.effectiveRoomId,
+        cardId: result.effectiveCardId,
+      },
+    });
+  }
 }
 
 function registerHandlers(bot: Bot): void {
@@ -268,13 +736,7 @@ function registerHandlers(bot: Bot): void {
     // /start without link_<code>
     const existing = await resolveTelegramAccount(tgUserId);
     if (existing) {
-      if (existing.blocked_at) {
-        const supabase = getSupabaseAdmin();
-        await supabase
-          .from('tg_accounts')
-          .update({ blocked_at: null })
-          .eq('user_id', existing.user_id);
-      }
+      await clearBlockedFlagIfNeeded(existing);
       const userLang = await getUserLang(existing.user_id);
       await ctx.reply(st(userLang, 'tg.start_linked'));
       return;
@@ -297,6 +759,7 @@ function registerHandlers(bot: Bot): void {
     if (tgUserId) {
       const acc = await resolveTelegramAccount(tgUserId);
       if (acc) {
+        await clearBlockedFlagIfNeeded(acc);
         lang = await getUserLang(acc.user_id);
       }
     }
@@ -333,6 +796,175 @@ function registerHandlers(bot: Bot): void {
       console.error('/unlink error:', err?.message || err);
       await ctx.reply(st(userLang, 'tg.unlink_failed'));
     }
+  });
+
+  // /inbox command: reset focus to Inbox
+  bot.command('inbox', async (ctx) => {
+    if (ctx.chat?.type !== 'private') return;
+    const tgUserId = ctx.from?.id;
+    const guessLang = guessTelegramLang(ctx);
+    if (!tgUserId) return;
+
+    const acc = await resolveTelegramAccount(tgUserId);
+    if (!acc) {
+      await ctx.reply(st(guessLang, 'tg.dm_unlinked'));
+      return;
+    }
+    await clearBlockedFlagIfNeeded(acc);
+    const userLang = await getUserLang(acc.user_id);
+
+    await setUserFocusRoom(acc.user_id, null);
+    await ensureUserInboxRoom(acc.user_id, userLang);
+    await ctx.reply(st(userLang, 'tg.focus_switched', { path: st(userLang, 'tg.inbox_title') }));
+  });
+
+  // /room command: pick workspace room for 2h focus
+  bot.command('room', async (ctx) => {
+    if (ctx.chat?.type !== 'private') return;
+    const tgUserId = ctx.from?.id;
+    const guessLang = guessTelegramLang(ctx);
+    if (!tgUserId) return;
+
+    const acc = await resolveTelegramAccount(tgUserId);
+    if (!acc) {
+      await ctx.reply(st(guessLang, 'tg.dm_unlinked'));
+      return;
+    }
+    await clearBlockedFlagIfNeeded(acc);
+    const userLang = await getUserLang(acc.user_id);
+    const rooms = await getUserRooms(acc.user_id);
+
+    // Optional `/room <query>` shortcut
+    const arg = typeof ctx.match === 'string' ? ctx.match.trim() : '';
+    if (arg) {
+      const matched = matchRoomsByQuery(arg, rooms);
+      if (matched.matches.length === 1) {
+        const picked = matched.matches[0];
+        await setUserFocusRoom(acc.user_id, picked.isInbox ? null : picked.roomId);
+        await ctx.reply(st(userLang, 'tg.focus_switched', { path: picked.path }));
+        return;
+      }
+      if (matched.matches.length >= 2 && matched.matches.length <= 3) {
+        const choices: DmAmbiguousChoice[] = matched.matches.slice(0, 3).map((r) => ({
+          kind: 'room',
+          id: r.roomId,
+          roomId: r.roomId,
+          title: r.title,
+          subtitle: r.path,
+        }));
+        const sent = await ctx.reply(st(userLang, 'tg.ambiguous_room', { query: arg }), {
+          reply_markup: buildChoiceKeyboard(choices, userLang),
+        });
+        await saveTelegramMessageMap({
+          chatId: ctx.chat.id,
+          messageId: sent.message_id,
+          userId: acc.user_id,
+          entityType: 'choice',
+          expiresAt: new Date(Date.now() + CONFIRM_TTL_MS).toISOString(),
+          payload: {
+            kind: 'room',
+            query: arg,
+            choices,
+            originalText: '',
+          },
+        });
+        return;
+      }
+    }
+
+    const currentRoom = acc.focus_room_id
+      ? rooms.find((r) => r.roomId === acc.focus_room_id)?.path || st(userLang, 'tg.inbox_title')
+      : st(userLang, 'tg.inbox_title');
+
+    const hasFavs = rooms.some((r) => r.isFavorite && !r.isInbox);
+    const defaultTab: 'fav' | 'recent' = hasFavs ? 'fav' : 'recent';
+    const { keyboard } = buildRoomPickerKeyboard({ rooms, tab: defaultTab, lang: userLang });
+
+    await ctx.reply(st(userLang, 'tg.room_picker_title', { current: currentRoom }), {
+      reply_markup: keyboard,
+    });
+  });
+
+  // /tasks & /today commands
+  const handleTasksCommand = async (ctx: Context, filter: 'all' | 'today') => {
+    if (ctx.chat?.type !== 'private') return;
+    const tgUserId = ctx.from?.id;
+    const chatId = ctx.chat?.id;
+    const guessLang = guessTelegramLang(ctx);
+    if (!tgUserId || !chatId) return;
+
+    const acc = await resolveTelegramAccount(tgUserId);
+    if (!acc) {
+      await ctx.reply(st(guessLang, 'tg.dm_unlinked'));
+      return;
+    }
+    await clearBlockedFlagIfNeeded(acc);
+    const userLang = await getUserLang(acc.user_id);
+
+    await ctx.replyWithChatAction('typing').catch(() => {});
+    const res = await getTasksForCommand({ userId: acc.user_id, filter, lang: userLang });
+
+    const kb = buildStandardFooterKeyboard({
+      tasks: res.tasks,
+      roomId: res.tasks[0]?.roomId || acc.focus_room_id || null,
+      lang: userLang,
+    });
+
+    const sent = await ctx.reply(res.text, { reply_markup: kb });
+    if (res.tasks.length > 0) {
+      await saveTelegramMessageMap({
+        chatId,
+        messageId: sent.message_id,
+        userId: acc.user_id,
+        entityType: 'task_actions',
+        expiresAt: new Date(Date.now() + TASK_BUTTONS_TTL_MS).toISOString(),
+        payload: { tasks: res.tasks },
+      });
+    }
+  };
+
+  bot.command('tasks', (ctx) => handleTasksCommand(ctx, 'all'));
+  bot.command('today', (ctx) => handleTasksCommand(ctx, 'today'));
+
+  // /undo & /redo commands
+  bot.command('undo', async (ctx) => {
+    if (ctx.chat?.type !== 'private') return;
+    const tgUserId = ctx.from?.id;
+    const guessLang = guessTelegramLang(ctx);
+    if (!tgUserId) return;
+    const acc = await resolveTelegramAccount(tgUserId);
+    if (!acc) {
+      await ctx.reply(st(guessLang, 'tg.dm_unlinked'));
+      return;
+    }
+    await clearBlockedFlagIfNeeded(acc);
+    const userLang = await getUserLang(acc.user_id);
+    const res = await performTelegramUndo({
+      userId: acc.user_id,
+      roomId: acc.focus_room_id || null,
+      lang: userLang,
+    });
+    await ctx.reply(res.message);
+  });
+
+  bot.command('redo', async (ctx) => {
+    if (ctx.chat?.type !== 'private') return;
+    const tgUserId = ctx.from?.id;
+    const guessLang = guessTelegramLang(ctx);
+    if (!tgUserId) return;
+    const acc = await resolveTelegramAccount(tgUserId);
+    if (!acc) {
+      await ctx.reply(st(guessLang, 'tg.dm_unlinked'));
+      return;
+    }
+    await clearBlockedFlagIfNeeded(acc);
+    const userLang = await getUserLang(acc.user_id);
+    const res = await performTelegramRedo({
+      userId: acc.user_id,
+      roomId: acc.focus_room_id || null,
+      lang: userLang,
+    });
+    await ctx.reply(res.message);
   });
 
   // Timezone selection callbacks: tz:Europe/Moscow, tz:pick, tz:set:<IANA>
@@ -407,7 +1039,536 @@ function registerHandlers(bot: Bot): void {
     }
   });
 
-  // Any other message in DM (Stage 0)
+  // Room picker tab switching
+  bot.callbackQuery(/^room_tab:(fav|recent|inbox)$/, async (ctx) => {
+    const tgUserId = ctx.from?.id;
+    const guessLang = guessTelegramLang(ctx);
+    if (!tgUserId) {
+      await ctx.answerCallbackQuery();
+      return;
+    }
+    const acc = await resolveTelegramAccount(tgUserId);
+    if (!acc) {
+      await ctx.answerCallbackQuery({ text: st(guessLang, 'tg.dm_unlinked'), show_alert: true });
+      return;
+    }
+    const userLang = await getUserLang(acc.user_id);
+    const tab = ctx.match[1] as 'fav' | 'recent' | 'inbox';
+    const rooms = await getUserRooms(acc.user_id);
+    const currentRoom = acc.focus_room_id
+      ? rooms.find((r) => r.roomId === acc.focus_room_id)?.path || st(userLang, 'tg.inbox_title')
+      : st(userLang, 'tg.inbox_title');
+
+    const { keyboard, hasItems } = buildRoomPickerKeyboard({ rooms, tab, lang: userLang });
+    const titleLine = st(userLang, 'tg.room_picker_title', { current: currentRoom });
+    const text = hasItems ? titleLine : `${titleLine}\n\n${st(userLang, 'tg.room_picker_empty')}`;
+
+    await ctx.answerCallbackQuery();
+    try {
+      await ctx.editMessageText(text, { reply_markup: keyboard });
+    } catch {
+      // Message unchanged or cannot edit
+    }
+  });
+
+  // Room picker selection
+  bot.callbackQuery(/^room_focus:(.+)$/, async (ctx) => {
+    const tgUserId = ctx.from?.id;
+    const guessLang = guessTelegramLang(ctx);
+    if (!tgUserId) {
+      await ctx.answerCallbackQuery();
+      return;
+    }
+    const acc = await resolveTelegramAccount(tgUserId);
+    if (!acc) {
+      await ctx.answerCallbackQuery({ text: st(guessLang, 'tg.dm_unlinked'), show_alert: true });
+      return;
+    }
+    const userLang = await getUserLang(acc.user_id);
+    const target = ctx.match[1];
+
+    if (target === 'inbox') {
+      await setUserFocusRoom(acc.user_id, null);
+      await ensureUserInboxRoom(acc.user_id, userLang);
+      await ctx.answerCallbackQuery();
+      try {
+        await ctx.editMessageReplyMarkup({ reply_markup: undefined });
+      } catch {}
+      await ctx.reply(st(userLang, 'tg.focus_switched', { path: st(userLang, 'tg.inbox_title') }));
+      return;
+    }
+
+    const rooms = await getUserRooms(acc.user_id);
+    const matched = rooms.find((r) => r.roomId === target);
+    const path = matched?.path || st(userLang, 'format.current_room');
+    await setUserFocusRoom(acc.user_id, matched?.isInbox ? null : target);
+    await ctx.answerCallbackQuery();
+    try {
+      await ctx.editMessageReplyMarkup({ reply_markup: undefined });
+    } catch {}
+    await ctx.reply(st(userLang, 'tg.focus_switched', { path }));
+  });
+
+  // Confirmation Yes / No callback (stored in tg_message_map)
+  bot.callbackQuery(/^confirm:(yes|no)$/, async (ctx) => {
+    const tgUserId = ctx.from?.id;
+    const chatId = ctx.chat?.id;
+    const msgId = ctx.callbackQuery?.message?.message_id;
+    const guessLang = guessTelegramLang(ctx);
+    if (!tgUserId || !chatId || !msgId) {
+      await ctx.answerCallbackQuery();
+      return;
+    }
+
+    const acc = await resolveTelegramAccount(tgUserId);
+    if (!acc) {
+      await ctx.answerCallbackQuery({ text: st(guessLang, 'tg.dm_unlinked'), show_alert: true });
+      return;
+    }
+    const userLang = await getUserLang(acc.user_id);
+    const mapRow = await loadTelegramMessageMap(chatId, msgId);
+
+    if (!mapRow || mapRow.entity_type !== 'confirm' || isMapExpired(mapRow)) {
+      await ctx.answerCallbackQuery({ text: st(userLang, 'tg.confirm_expired'), show_alert: true });
+      try {
+        await ctx.editMessageReplyMarkup({ reply_markup: undefined });
+      } catch {}
+      return;
+    }
+
+    const decision = ctx.match[1];
+    await deleteTelegramMessageMap(chatId, msgId);
+    try {
+      await ctx.editMessageReplyMarkup({ reply_markup: undefined });
+    } catch {}
+
+    if (decision === 'no') {
+      await ctx.answerCallbackQuery();
+      await ctx.reply(st(userLang, 'tg.confirm_canceled'));
+      return;
+    }
+
+    await ctx.answerCallbackQuery();
+    const pending = mapRow.payload as DmPendingConfirmationPayload & { roomPath?: string };
+    const execRes = await executeTelegramConfirmedAction({
+      userId: acc.user_id,
+      pending,
+      lang: userLang,
+    });
+
+    const footerLine = pending.roomPath
+      ? formatRoomContextLine(pending.roomPath, userLang, false)
+      : null;
+    const kb = buildStandardFooterKeyboard({
+      roomId: execRes.roomId,
+      cardId: execRes.targetCardId || null,
+      mutated: execRes.mutated,
+      lang: userLang,
+    });
+
+    const sent = await sendFormattedHtmlOrPlain({
+      ctx,
+      markdownText: execRes.message,
+      footerPlainText: footerLine,
+      replyMarkup: kb,
+    });
+    if (sent && execRes.mutated) {
+      await saveTelegramMessageMap({
+        chatId,
+        messageId: sent.message_id,
+        userId: acc.user_id,
+        entityType: 'action',
+        entityId: execRes.targetCardId || null,
+        roomId: execRes.roomId,
+        payload: {
+          userId: acc.user_id,
+          roomId: execRes.roomId,
+          cardId: execRes.targetCardId || null,
+        },
+      });
+    }
+  });
+
+  // Ambiguity disambiguation choice callback
+  bot.callbackQuery(/^choice:(0|1|2|none)$/, async (ctx) => {
+    const tgUserId = ctx.from?.id;
+    const chatId = ctx.chat?.id;
+    const msgId = ctx.callbackQuery?.message?.message_id;
+    const guessLang = guessTelegramLang(ctx);
+    if (!tgUserId || !chatId || !msgId) {
+      await ctx.answerCallbackQuery();
+      return;
+    }
+
+    const acc = await resolveTelegramAccount(tgUserId);
+    if (!acc) {
+      await ctx.answerCallbackQuery({ text: st(guessLang, 'tg.dm_unlinked'), show_alert: true });
+      return;
+    }
+    const userLang = await getUserLang(acc.user_id);
+    const mapRow = await loadTelegramMessageMap(chatId, msgId);
+
+    if (!mapRow || mapRow.entity_type !== 'choice' || isMapExpired(mapRow)) {
+      await ctx.answerCallbackQuery({ text: st(userLang, 'tg.choice_expired'), show_alert: true });
+      try {
+        await ctx.editMessageReplyMarkup({ reply_markup: undefined });
+      } catch {}
+      return;
+    }
+
+    await deleteTelegramMessageMap(chatId, msgId);
+    try {
+      await ctx.editMessageReplyMarkup({ reply_markup: undefined });
+    } catch {}
+
+    const pick = ctx.match[1];
+    if (pick === 'none') {
+      await ctx.answerCallbackQuery();
+      await ctx.reply(st(userLang, 'tg.choice_canceled'));
+      return;
+    }
+
+    const choices: DmAmbiguousChoice[] = Array.isArray(mapRow.payload?.choices)
+      ? mapRow.payload.choices
+      : [];
+    const chosen = choices[Number(pick)];
+    if (!chosen) {
+      await ctx.answerCallbackQuery({ text: st(userLang, 'tg.choice_expired'), show_alert: true });
+      return;
+    }
+
+    await ctx.answerCallbackQuery();
+    const originalText = String(mapRow.payload?.originalText || '').trim();
+    const userMessageId =
+      typeof mapRow.payload?.userMessageId === 'number' ? mapRow.payload.userMessageId : null;
+
+    if (chosen.kind === 'room' && !originalText) {
+      await setUserFocusRoom(acc.user_id, chosen.roomId);
+      await ctx.reply(st(userLang, 'tg.focus_switched', { path: chosen.subtitle || chosen.title }));
+      return;
+    }
+
+    if (chosen.kind === 'room') {
+      await setUserFocusRoom(acc.user_id, chosen.roomId);
+    }
+
+    const turnResult = await runTelegramDmTurn({
+      tgAccount: acc,
+      userId: acc.user_id,
+      chatId,
+      messageText: originalText || chosen.title,
+      userMessageId,
+      forcedRoomId: chosen.roomId,
+      forcedCardId: chosen.kind === 'card' ? chosen.id : null,
+      skipUserMessagePersist: true,
+      lang: userLang,
+    });
+
+    await deliverDmTurnResult({
+      ctx,
+      userId: acc.user_id,
+      chatId,
+      userLang,
+      originalText: originalText || chosen.title,
+      userMessageId,
+      result: turnResult,
+      enableDraftStream: false,
+    });
+  });
+
+  // Inline Undo button callback
+  bot.callbackQuery(/^undo:last$/, async (ctx) => {
+    const tgUserId = ctx.from?.id;
+    const chatId = ctx.chat?.id;
+    const msgId = ctx.callbackQuery?.message?.message_id;
+    const guessLang = guessTelegramLang(ctx);
+    if (!tgUserId || !chatId || !msgId) {
+      await ctx.answerCallbackQuery();
+      return;
+    }
+
+    const acc = await resolveTelegramAccount(tgUserId);
+    if (!acc) {
+      await ctx.answerCallbackQuery({ text: st(guessLang, 'tg.dm_unlinked'), show_alert: true });
+      return;
+    }
+    const userLang = await getUserLang(acc.user_id);
+    const mapRow = await loadTelegramMessageMap(chatId, msgId);
+    const roomId = (mapRow?.room_id as string | undefined) || acc.focus_room_id || null;
+
+    const undoRes = await performTelegramUndo({
+      userId: acc.user_id,
+      roomId,
+      lang: userLang,
+    });
+
+    await ctx.answerCallbackQuery({ text: undoRes.message });
+    if (undoRes.undone) {
+      try {
+        const kb = roomId
+          ? new InlineKeyboard().url(
+              st(userLang, 'tg.btn_open_simpleteam'),
+              buildSimpleTeamWebLink(roomId, mapRow?.entity_id || null)
+            )
+          : undefined;
+        await ctx.editMessageReplyMarkup({ reply_markup: kb });
+      } catch {}
+    }
+  });
+
+  // Inline task buttons: Done / +1 day
+  bot.callbackQuery(/^(tdone|tplus1):(\d+)$/, async (ctx) => {
+    const tgUserId = ctx.from?.id;
+    const chatId = ctx.chat?.id;
+    const msgId = ctx.callbackQuery?.message?.message_id;
+    const guessLang = guessTelegramLang(ctx);
+    if (!tgUserId || !chatId || !msgId) {
+      await ctx.answerCallbackQuery();
+      return;
+    }
+
+    const acc = await resolveTelegramAccount(tgUserId);
+    if (!acc) {
+      await ctx.answerCallbackQuery({ text: st(guessLang, 'tg.dm_unlinked'), show_alert: true });
+      return;
+    }
+    const userLang = await getUserLang(acc.user_id);
+    const mapRow = await loadTelegramMessageMap(chatId, msgId);
+
+    if (!mapRow || mapRow.entity_type !== 'task_actions' || isMapExpired(mapRow)) {
+      await ctx.answerCallbackQuery({
+        text: st(userLang, 'tg.task_action_expired'),
+        show_alert: true,
+      });
+      return;
+    }
+
+    const tasks: DmActionableTask[] = Array.isArray(mapRow.payload?.tasks)
+      ? mapRow.payload.tasks
+      : [];
+    const idx = Number(ctx.match[2]);
+    const task = tasks[idx];
+    if (!task) {
+      await ctx.answerCallbackQuery({
+        text: st(userLang, 'tg.task_action_expired'),
+        show_alert: true,
+      });
+      return;
+    }
+
+    const actionType = ctx.match[1];
+    if (actionType === 'tdone') {
+      const res = await markTaskDoneFromTelegram({
+        userId: acc.user_id,
+        task,
+        lang: userLang,
+      });
+      await ctx.answerCallbackQuery({ text: res.message, show_alert: !res.ok });
+      if (res.ok) {
+        const remaining = tasks.filter((_, i) => i !== idx);
+        await saveTelegramMessageMap({
+          chatId,
+          messageId: msgId,
+          userId: acc.user_id,
+          entityType: 'task_actions',
+          expiresAt: mapRow.expires_at || new Date(Date.now() + TASK_BUTTONS_TTL_MS).toISOString(),
+          payload: { tasks: remaining },
+        });
+        try {
+          const nextKb = buildStandardFooterKeyboard({
+            tasks: remaining,
+            roomId: task.roomId,
+            lang: userLang,
+          });
+          await ctx.editMessageReplyMarkup({ reply_markup: nextKb });
+        } catch {}
+        await ctx.reply(res.message);
+      }
+      return;
+    }
+
+    const shiftRes = await shiftTaskPlusOneDayFromTelegram({
+      userId: acc.user_id,
+      task,
+      lang: userLang,
+    });
+    await ctx.answerCallbackQuery({ text: shiftRes.message, show_alert: !shiftRes.ok });
+    if (shiftRes.ok) {
+      if (shiftRes.nextDueAt) {
+        tasks[idx] = { ...task, dueAt: shiftRes.nextDueAt };
+        await saveTelegramMessageMap({
+          chatId,
+          messageId: msgId,
+          userId: acc.user_id,
+          entityType: 'task_actions',
+          expiresAt: mapRow.expires_at || new Date(Date.now() + TASK_BUTTONS_TTL_MS).toISOString(),
+          payload: { tasks },
+        });
+      }
+      await ctx.reply(shiftRes.message);
+    }
+  });
+
+  // Edited message explicit re-run button callback
+  bot.callbackQuery(/^reedit:run$/, async (ctx) => {
+    const tgUserId = ctx.from?.id;
+    const chatId = ctx.chat?.id;
+    const msgId = ctx.callbackQuery?.message?.message_id;
+    const guessLang = guessTelegramLang(ctx);
+    if (!tgUserId || !chatId || !msgId) {
+      await ctx.answerCallbackQuery();
+      return;
+    }
+
+    const acc = await resolveTelegramAccount(tgUserId);
+    if (!acc) {
+      await ctx.answerCallbackQuery({ text: st(guessLang, 'tg.dm_unlinked'), show_alert: true });
+      return;
+    }
+    const userLang = await getUserLang(acc.user_id);
+    const mapRow = await loadTelegramMessageMap(chatId, msgId);
+    if (!mapRow || mapRow.entity_type !== 'reedit' || isMapExpired(mapRow)) {
+      await ctx.answerCallbackQuery({ text: st(userLang, 'tg.confirm_expired'), show_alert: true });
+      try {
+        await ctx.editMessageReplyMarkup({ reply_markup: undefined });
+      } catch {}
+      return;
+    }
+
+    await deleteTelegramMessageMap(chatId, msgId);
+    try {
+      await ctx.editMessageReplyMarkup({ reply_markup: undefined });
+    } catch {}
+    await ctx.answerCallbackQuery();
+
+    const roomId = (mapRow.payload?.roomId as string | null) || acc.focus_room_id || null;
+    const cardId = (mapRow.payload?.cardId as string | null) || null;
+    const newText = String(mapRow.payload?.newText || '').trim();
+    if (!newText) return;
+
+    await performTelegramUndo({
+      userId: acc.user_id,
+      roomId,
+      lang: userLang,
+    });
+
+    const turnResult = await runTelegramDmTurn({
+      tgAccount: acc,
+      userId: acc.user_id,
+      chatId,
+      messageText: newText,
+      forcedRoomId: roomId,
+      forcedCardId: cardId,
+      lang: userLang,
+    });
+
+    await deliverDmTurnResult({
+      ctx,
+      userId: acc.user_id,
+      chatId,
+      userLang,
+      originalText: newText,
+      result: turnResult,
+      enableDraftStream: false,
+    });
+  });
+
+  // Never auto-re-run edited DM messages
+  bot.on('edited_message', async (ctx) => {
+    if (ctx.chat?.type !== 'private') return;
+    const tgUserId = ctx.from?.id;
+    const chatId = ctx.chat?.id;
+    const editedMsgId = ctx.editedMessage?.message_id;
+    const guessLang = guessTelegramLang(ctx);
+    if (!tgUserId || !chatId || !editedMsgId) return;
+
+    const acc = await resolveTelegramAccount(tgUserId);
+    if (!acc) return;
+    const userLang = await getUserLang(acc.user_id);
+
+    const mapRow = await loadTelegramMessageMap(chatId, editedMsgId);
+    const originallyMutated = Boolean(mapRow?.payload?.mutated);
+    const editedText = (ctx.editedMessage?.text || '').trim();
+
+    if (originallyMutated && editedText) {
+      const kb = new InlineKeyboard().text(st(userLang, 'tg.btn_reedit'), 'reedit:run');
+      const sent = await ctx.reply(st(userLang, 'tg.edited_offer_rerun'), {
+        reply_markup: kb,
+      });
+      await saveTelegramMessageMap({
+        chatId,
+        messageId: sent.message_id,
+        userId: acc.user_id,
+        entityType: 'reedit',
+        roomId: mapRow?.room_id || null,
+        entityId: mapRow?.entity_id || null,
+        expiresAt: new Date(Date.now() + CONFIRM_TTL_MS).toISOString(),
+        payload: {
+          newText: editedText,
+          roomId: mapRow?.room_id || null,
+          cardId: mapRow?.entity_id || null,
+        },
+      });
+      return;
+    }
+
+    await ctx.reply(st(userLang, 'tg.edited_no_rerun'));
+  });
+
+  // DM text messages -> Personal AI Agent
+  bot.on('message:text', async (ctx) => {
+    if (ctx.chat?.type !== 'private') return;
+    const tgUserId = ctx.from?.id;
+    const chatId = ctx.chat?.id;
+    const text = (ctx.message?.text || '').trim();
+    const guessLang = guessTelegramLang(ctx);
+    if (!tgUserId || !chatId || !text) return;
+
+    const acc = await resolveTelegramAccount(tgUserId);
+    if (!acc) {
+      const appUrl = getSafeWebAppUrl();
+      const replyMarkup = appUrl
+        ? new InlineKeyboard().url(st(guessLang, 'tg.btn_open_app'), appUrl)
+        : undefined;
+      await ctx.reply(st(guessLang, 'tg.dm_unlinked'), {
+        reply_markup: replyMarkup,
+      });
+      return;
+    }
+
+    await clearBlockedFlagIfNeeded(acc);
+    const userLang = await getUserLang(acc.user_id);
+
+    await ctx.replyWithChatAction('typing').catch(() => {});
+
+    try {
+      const turnResult = await runTelegramDmTurn({
+        tgAccount: acc,
+        userId: acc.user_id,
+        chatId,
+        messageText: text,
+        userMessageId: ctx.message.message_id,
+        replyToMessageId: ctx.message.reply_to_message?.message_id ?? null,
+        lang: userLang,
+      });
+
+      await deliverDmTurnResult({
+        ctx,
+        userId: acc.user_id,
+        chatId,
+        userLang,
+        originalText: text,
+        userMessageId: ctx.message.message_id,
+        result: turnResult,
+        enableDraftStream: true,
+      });
+    } catch (err: any) {
+      console.error('Telegram DM agent error:', err?.message || err);
+      await ctx.reply(st(userLang, 'tg.dm_error_generic'));
+    }
+  });
+
+  // Non-text messages in DM (voice/files arrive in Step 1.2)
   bot.on('message', async (ctx) => {
     if (ctx.chat?.type !== 'private') return;
     const tgUserId = ctx.from?.id;
@@ -426,14 +1587,7 @@ function registerHandlers(bot: Bot): void {
       return;
     }
 
-    if (acc.blocked_at) {
-      const supabase = getSupabaseAdmin();
-      await supabase
-        .from('tg_accounts')
-        .update({ blocked_at: null })
-        .eq('user_id', acc.user_id);
-    }
-
+    await clearBlockedFlagIfNeeded(acc);
     const userLang = await getUserLang(acc.user_id);
     const kb = new InlineKeyboard().text(st(userLang, 'tg.btn_change_tz'), 'tz:pick');
     await ctx.reply(st(userLang, 'tg.dm_linked_stage0'), {

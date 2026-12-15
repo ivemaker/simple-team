@@ -1,6 +1,21 @@
 # Changelog
 
-## [Unreleased] — Основа Telegram-бота, серверное ядро и CI (Этап 0, шаги 0.1–0.3)
+## [Unreleased] — Личный чат с ИИ-агентом в Telegram и основа бота (Этап 0–1.1)
+
+### Шаг 1.1 — Личный чат с ИИ-агентом в Telegram
+- Добавлен учёт пользовательских часовых поясов (`server/timezone.ts`, `profiles.timezone`) при разборе дат («завтра в 10:00»), расчёте «сегодня/просрочено» и формировании контекста агента, а также серверный переводчик ошибок БД (`server/dbErrorTranslator.ts`).
+- Реализована система фокуса комнат и распознавания ссылок SimpleTeam (`server/telegram/focus.ts`): приоритет `ссылка/упоминание комнаты -> reply через tg_message_map -> focus_room_id (с авто-сбросом через 2 часа) -> Входящие`.
+- Добавлен персональный DM-режим агента (`server/telegram/dmAgent.ts` и `dmPersonalMode` в `server/services/agentCore.ts`):
+  - личная история хранится только в `tg_dm_messages` (последние 16 сообщений, без записи в `agent_messages`), включён rate-limit 20 сообщений/мин;
+  - инструменты cross-room поиска (`search_all_rooms`), задач (`get_my_tasks`, `get_room_tasks_summary`), фокуса (`switch_focus`) и переноса сроков (`reschedule_card`);
+  - подтверждения опасных операций через `tg_message_map` и inline-кнопки «Да / Нет».
+- Расширен бот (`server/telegram/bot.ts`, `server/telegram/rawApi.ts`):
+  - команды `/room` (Избранное / Последние / Входящие), `/inbox`, `/tasks`, `/today`, `/undo`, `/redo`;
+  - кнопки «Открыть в SimpleTeam», «Отменить», «✅ Готово», «📅 +1 день», уточнение неоднозначности, потоковый черновик `sendMessageDraft` с fallback и защита от авто-перезапуска `edited_message`.
+- Добавлены юнит-тесты `server/__tests__/telegramDmAgent.test.ts` и обновлена документация `docs/review.md`.
+
+#### Для соцсетей / релиза
+- В Telegram-боте SimpleTeam заработал полноценный личный ИИ-ассистент: ставьте и переносите задачи, ищите информацию по всем комнатам, переключайте фокус одной командой, подтверждайте важные действия кнопками и получайте ответы с учётом вашего часового пояса.
 
 ### Шаг 0.3 — Автотесты и CI
 - Установлены dev-зависимости `vitest`, `supertest`, `@types/supertest`, добавлен скрипт `"test": "vitest run"` в `package.json` и конфигурация `vitest.config.ts`.

@@ -1,0 +1,452 @@
+import { ServerLang, st } from '../i18n';
+import { buildServerRoomLink, getPublicAppUrl, isValidUuid } from '../metaTags';
+import { getSupabaseAdmin } from '../supabase';
+import { ensureUserInboxRoom } from './inbox';
+
+export const FOCUS_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours
+
+export interface TgAccountRow {
+  user_id: string;
+  tg_user_id: number;
+  blocked_at?: string | null;
+  inbox_card_id?: string | null;
+  focus_room_id?: string | null;
+  focus_set_at?: string | null;
+}
+
+export interface UserRoomInfo {
+  roomId: string;
+  title: string;
+  path: string;
+  isFavorite: boolean;
+  isInbox: boolean;
+  updatedAt: string | null;
+  parentCardId: string | null;
+  canEdit: boolean;
+}
+
+export interface ExtractedSimpleTeamLink {
+  roomId: string;
+  cardId: string | null;
+  rawUrl: string;
+}
+
+export type DmTargetResolution =
+  | {
+      kind: 'resolved';
+      roomId: string;
+      cardId: string | null;
+      roomTitle: string;
+      roomPath: string;
+      isInbox: boolean;
+      source: 'link' | 'mention' | 'reply' | 'focus' | 'inbox';
+      focusReset: boolean;
+      rooms: UserRoomInfo[];
+    }
+  | {
+      kind: 'ambiguous';
+      query: string;
+      options: UserRoomInfo[];
+      rooms: UserRoomInfo[];
+    };
+
+function normalizeRoomText(value: string): string {
+  return (value || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[«»"'`]/g, '')
+    .replace(/\s+/g, ' ');
+}
+
+export function formatBreadcrumbsPath(rawPath: string | null | undefined, fallbackTitle?: string): string {
+  const cleaned = (rawPath || '').trim();
+  if (!cleaned) {
+    return (fallbackTitle || '').trim();
+  }
+  return cleaned
+    .split(/\s*(?:\/|>|›)\s*/g)
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .join(' › ');
+}
+
+export function formatRoomContextLine(
+  roomPath: string | null | undefined,
+  lang: ServerLang,
+  isInbox = false
+): string {
+  const label = lang === 'ru' ? 'Комната' : 'Room';
+  if (isInbox) {
+    return `${label}: ${st(lang, 'tg.inbox_title')}`;
+  }
+  const formatted = formatBreadcrumbsPath(roomPath) || st(lang, 'format.current_room');
+  return `${label}: ${formatted}`;
+}
+
+export function getTelegramWebBaseUrl(): string {
+  const appUrl = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
+  if (appUrl && appUrl !== 'MY_APP_URL' && /^https?:\/\//i.test(appUrl)) {
+    return appUrl;
+  }
+  return getPublicAppUrl();
+}
+
+export function buildSimpleTeamWebLink(roomId: string, cardId?: string | null): string {
+  const baseUrl = getTelegramWebBaseUrl();
+  return buildServerRoomLink(baseUrl, roomId, cardId);
+}
+
+/**
+ * Extracts a SimpleTeam room/card link from arbitrary user message text,
+ * matching `/?room=<uuid>(&card=<uuid>)` identically to the web client.
+ */
+export function extractSimpleTeamLinkFromText(text?: string | null): ExtractedSimpleTeamLink | null {
+  if (!text || typeof text !== 'string') return null;
+
+  const urlRegex = /(?:https?:\/\/[^\s<>"')]+|\/\?room=[^\s<>"')]+)/gi;
+  const matches = text.match(urlRegex) || [];
+  for (const raw of matches) {
+    try {
+      const normalized = raw.startsWith('/') ? `https://simpleteam.local${raw}` : raw;
+      const parsed = new URL(normalized);
+      let roomId = parsed.searchParams.get('room')?.trim() || '';
+      const cardIdRaw = parsed.searchParams.get('card')?.trim() || '';
+
+      if (!roomId && parsed.hash) {
+        const hm = parsed.hash.match(/room=([0-9a-f-]{36})/i);
+        if (hm) roomId = hm[1];
+      }
+
+      if (roomId && isValidUuid(roomId)) {
+        const cardId = cardIdRaw && isValidUuid(cardIdRaw) ? cardIdRaw : null;
+        return {
+          roomId,
+          cardId,
+          rawUrl: raw,
+        };
+      }
+    } catch {
+      // Continue scanning other URLs in text
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Fetches all rooms accessible to a user via `tg_list_user_rooms({ p_user_id })`.
+ */
+export async function getUserRooms(userId: string): Promise<UserRoomInfo[]> {
+  const supabase = getSupabaseAdmin();
+  const { data, error } = await supabase.rpc('tg_list_user_rooms', {
+    p_user_id: userId,
+  });
+
+  if (error) {
+    console.warn('tg_list_user_rooms RPC error:', error.message);
+    return [];
+  }
+
+  if (!Array.isArray(data)) return [];
+
+  const seen = new Set<string>();
+  const rooms: UserRoomInfo[] = [];
+
+  for (const row of data) {
+    const roomId = String(row?.room_id || row?.id || '').trim();
+    if (!roomId || seen.has(roomId)) continue;
+    seen.add(roomId);
+
+    const title = String(row?.title || row?.room_title || row?.name || '').trim() || 'Room';
+    const rawPath = String(row?.room_path || row?.path || row?.full_path || title).trim();
+    const path = formatBreadcrumbsPath(rawPath, title) || title;
+    const normTitle = normalizeRoomText(title);
+    const isInbox =
+      Boolean(row?.is_inbox) || normTitle === 'входящие' || normTitle === 'inbox';
+
+    rooms.push({
+      roomId,
+      title,
+      path,
+      isFavorite: Boolean(row?.is_favorite ?? row?.favorite),
+      isInbox,
+      updatedAt:
+        typeof row?.updated_at === 'string'
+          ? row.updated_at
+          : typeof row?.last_visited_at === 'string'
+          ? row.last_visited_at
+          : typeof row?.created_at === 'string'
+          ? row.created_at
+          : null,
+      parentCardId: row?.parent_card_id ? String(row.parent_card_id) : null,
+      canEdit: row?.can_edit === undefined ? true : Boolean(row.can_edit),
+    });
+  }
+
+  return rooms;
+}
+
+export async function setUserFocusRoom(userId: string, roomId: string | null): Promise<void> {
+  const supabase = getSupabaseAdmin();
+  const { error } = await supabase
+    .from('tg_accounts')
+    .update({
+      focus_room_id: roomId,
+      focus_set_at: roomId ? new Date().toISOString() : null,
+    })
+    .eq('user_id', userId);
+
+  if (error) {
+    console.warn('setUserFocusRoom warning:', error.message);
+  }
+}
+
+export function matchRoomsByQuery(
+  query: string,
+  rooms: UserRoomInfo[]
+): { matches: UserRoomInfo[]; matchType: 'exact' | 'partial' | 'none' } {
+  const needle = normalizeRoomText(query);
+  if (!needle) return { matches: [], matchType: 'none' };
+
+  if (needle === 'входящие' || needle === 'входящих' || needle === 'inbox') {
+    const inboxRooms = rooms.filter((r) => r.isInbox);
+    if (inboxRooms.length > 0) {
+      return { matches: inboxRooms, matchType: 'exact' };
+    }
+  }
+
+  const exact = rooms.filter((r) => {
+    const normTitle = normalizeRoomText(r.title);
+    const normPath = normalizeRoomText(r.path);
+    return normTitle === needle || normPath === needle;
+  });
+  if (exact.length > 0) {
+    return { matches: exact, matchType: 'exact' };
+  }
+
+  if (needle.length < 3) {
+    return { matches: [], matchType: 'none' };
+  }
+
+  const partial = rooms.filter((r) => {
+    const normTitle = normalizeRoomText(r.title);
+    const normPath = normalizeRoomText(r.path);
+    return normTitle.includes(needle) || normPath.includes(needle);
+  });
+  if (partial.length > 0) {
+    return { matches: partial, matchType: 'partial' };
+  }
+
+  return { matches: [], matchType: 'none' };
+}
+
+function extractRoomMentionCandidates(text: string): string[] {
+  const candidates: string[] = [];
+  const seen = new Set<string>();
+
+  const pushCandidate = (raw: string) => {
+    const cleaned = raw
+      .trim()
+      .replace(/^(?:комнат[ауеы]?|папк[ауеи]?|раздел|проект|room|folder)\s+/i, '')
+      .replace(/[«»"'`.,!?;:]+$/g, '')
+      .replace(/^[«»"'`]+/g, '')
+      .trim();
+    const norm = normalizeRoomText(cleaned);
+    if (!norm || norm.length < 2 || seen.has(norm)) return;
+    seen.add(norm);
+    candidates.push(cleaned);
+  };
+
+  // Quoted room mentions: в «Маркетинг», в комнату "Лендинг"
+  const quotedRe = /(?:^|[\s,(])(?:в\s+(?:комнату|папку|раздел)?|комната|room|in|to)\s*[«"']([^«»"'\n]{2,60})[»"']/gi;
+  let m: RegExpExecArray | null;
+  while ((m = quotedRe.exec(text)) !== null) {
+    pushCandidate(m[1]);
+  }
+
+  // Explicit room keywords: в комнату X, комната X, room X
+  const explicitRe = /(?:^|[\s,(])(?:в\s+комнату|в\s+папку|в\s+раздел|комната|in\s+room|to\s+room)\s+([a-zA-Zа-яА-ЯёЁ0-9_-]+(?:\s+[a-zA-Zа-яА-ЯёЁ0-9_-]+){0,2})/gi;
+  while ((m = explicitRe.exec(text)) !== null) {
+    pushCandidate(m[1]);
+  }
+
+  // Natural "в <RoomName>" / "in <RoomName>" (1-2 capitalized or regular words before punctuation/end)
+  const prepRe = /(?:^|[\s,(])(?:в|во|in|to)\s+([a-zA-Zа-яА-ЯёЁ0-9_-]+(?:\s+[a-zA-Zа-яА-ЯёЁ0-9_-]+)?)(?=$|[\s,.!?;:)\n])/gi;
+  while ((m = prepRe.exec(text)) !== null) {
+    pushCandidate(m[1]);
+  }
+
+  return candidates;
+}
+
+/**
+ * Resolves which room/card a DM message targets using strict priority:
+ * 1) Explicit SimpleTeam link or explicit room mention in messageText
+ * 2) Reply (`reply_to_message`) mapped via `tg_message_map`
+ * 3) Active `tg_accounts.focus_room_id` (if < 2 hours old and still accessible)
+ * 4) User's "Входящие" / "Inbox" room
+ */
+export async function resolveEffectiveDmTarget(params: {
+  tgAccount: TgAccountRow;
+  userId: string;
+  messageText?: string | null;
+  replyToMessageId?: number | null;
+  chatId: number;
+  lang: ServerLang;
+}): Promise<DmTargetResolution> {
+  const { tgAccount, userId, messageText, replyToMessageId, chatId, lang } = params;
+  const supabase = getSupabaseAdmin();
+  const rooms = await getUserRooms(userId);
+  const roomById = new Map(rooms.map((r) => [r.roomId, r]));
+
+  const hasRoomAccess = async (roomId: string): Promise<boolean> => {
+    if (roomById.has(roomId)) return true;
+    try {
+      const { data } = await supabase.rpc('user_has_room_access', {
+        target_room_id: roomId,
+        uid: userId,
+      });
+      return data === true;
+    } catch {
+      return false;
+    }
+  };
+
+  const resolveRoomMeta = async (roomId: string): Promise<{ title: string; path: string; isInbox: boolean }> => {
+    const known = roomById.get(roomId);
+    if (known) {
+      return { title: known.title, path: known.path, isInbox: known.isInbox };
+    }
+    const { data: rRow } = await supabase
+      .from('rooms')
+      .select('id, title')
+      .eq('id', roomId)
+      .maybeSingle();
+    const title = String(rRow?.title || '').trim() || st(lang, 'format.current_room');
+    const norm = normalizeRoomText(title);
+    const isInbox = norm === 'входящие' || norm === 'inbox';
+    return { title, path: title, isInbox };
+  };
+
+  // 1a. Explicit SimpleTeam URL in text
+  const extractedLink = extractSimpleTeamLinkFromText(messageText);
+  if (extractedLink && (await hasRoomAccess(extractedLink.roomId))) {
+    const meta = await resolveRoomMeta(extractedLink.roomId);
+    return {
+      kind: 'resolved',
+      roomId: extractedLink.roomId,
+      cardId: extractedLink.cardId,
+      roomTitle: meta.title,
+      roomPath: meta.path,
+      isInbox: meta.isInbox,
+      source: 'link',
+      focusReset: false,
+      rooms,
+    };
+  }
+
+  // 1b. Explicit room mention in text ("в Маркетинг", "в комнату Лендинг", "входящие")
+  if (messageText && messageText.trim() && rooms.length > 0) {
+    const candidates = extractRoomMentionCandidates(messageText);
+    for (const candidate of candidates) {
+      const { matches } = matchRoomsByQuery(candidate, rooms);
+      if (matches.length === 1) {
+        const picked = matches[0];
+        return {
+          kind: 'resolved',
+          roomId: picked.roomId,
+          cardId: null,
+          roomTitle: picked.title,
+          roomPath: picked.path,
+          isInbox: picked.isInbox,
+          source: 'mention',
+          focusReset: false,
+          rooms,
+        };
+      }
+      if (matches.length >= 2 && matches.length <= 3) {
+        return {
+          kind: 'ambiguous',
+          query: candidate,
+          options: matches.slice(0, 3),
+          rooms,
+        };
+      }
+    }
+  }
+
+  // 2. Reply to bot message via tg_message_map
+  if (typeof replyToMessageId === 'number' && Number.isFinite(replyToMessageId)) {
+    const { data: mapRow } = await supabase
+      .from('tg_message_map')
+      .select('*')
+      .eq('chat_id', chatId)
+      .eq('message_id', replyToMessageId)
+      .maybeSingle();
+
+    const mappedRoomId =
+      typeof mapRow?.room_id === 'string' && isValidUuid(mapRow.room_id) ? mapRow.room_id : null;
+    if (mappedRoomId && (await hasRoomAccess(mappedRoomId))) {
+      const meta = await resolveRoomMeta(mappedRoomId);
+      const mappedCardId =
+        (mapRow?.entity_type === 'card' || mapRow?.entity_type === 'action') &&
+        typeof mapRow?.entity_id === 'string' &&
+        isValidUuid(mapRow.entity_id)
+          ? mapRow.entity_id
+          : null;
+      return {
+        kind: 'resolved',
+        roomId: mappedRoomId,
+        cardId: mappedCardId,
+        roomTitle: meta.title,
+        roomPath: meta.path,
+        isInbox: meta.isInbox,
+        source: 'reply',
+        focusReset: false,
+        rooms,
+      };
+    }
+  }
+
+  // 3. Active focus_room_id (check 2h TTL + access)
+  let focusReset = false;
+  if (tgAccount.focus_room_id) {
+    const setAtMs = tgAccount.focus_set_at ? Date.parse(tgAccount.focus_set_at) : NaN;
+    const isExpired = !Number.isFinite(setAtMs) || Date.now() - setAtMs > FOCUS_TTL_MS;
+    const accessible = !isExpired && (await hasRoomAccess(tgAccount.focus_room_id));
+
+    if (accessible) {
+      const meta = await resolveRoomMeta(tgAccount.focus_room_id);
+      return {
+        kind: 'resolved',
+        roomId: tgAccount.focus_room_id,
+        cardId: null,
+        roomTitle: meta.title,
+        roomPath: meta.path,
+        isInbox: meta.isInbox,
+        source: 'focus',
+        focusReset: false,
+        rooms,
+      };
+    }
+
+    // Expired or lost access -> reset focus to null and fall back to Inbox
+    await setUserFocusRoom(userId, null);
+    focusReset = true;
+  }
+
+  // 4. Fallback to user's Inbox room
+  const inbox = await ensureUserInboxRoom(userId, lang);
+  const inboxTitle = st(lang, 'tg.inbox_title');
+  return {
+    kind: 'resolved',
+    roomId: inbox.roomId,
+    cardId: null,
+    roomTitle: inboxTitle,
+    roomPath: inboxTitle,
+    isInbox: true,
+    source: 'inbox',
+    focusReset,
+    rooms,
+  };
+}

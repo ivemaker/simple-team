@@ -106,8 +106,27 @@
   - `flushTelegramOutbox` корректно обрабатывает `200` (`sent` + `tg_message_id`), `403` (`tg_accounts.blocked_at` + `canceled`) и `429` (инкремент `attempts` и сдвиг `send_after` по `retry_after`).
 - **GitHub Actions CI (`.github/workflows/ci.yml`):** запускается на `push` в `main` и `pull_request` (Node `22`, `npm install` без `cache: 'npm'`, `npx tsc --noEmit`, `npm test`, `npm run build` с фиктивными `VITE_SUPABASE_URL` и `VITE_SUPABASE_ANON_KEY`).
 
+## Личный чат с ИИ-агентом в Telegram (Этап 1, шаг 1.1)
+
+- **`server/timezone.ts`:** чистая работа с IANA-часовыми поясами (`profiles.timezone`, по умолчанию `'Europe/Moscow'`) через `Intl.DateTimeFormat`: локальное время в промпте агента, конвертация дат («завтра в 10:00») в UTC ISO, границы дня/недели и форматирование сроков.
+- **`server/dbErrorTranslator.ts`:** серверный переводчик ошибок PostgreSQL/RLS и ограничений (`DUE_DATE_LIMIT`, `P0001` и др.) без клиентских зависимостей.
+- **`server/telegram/focus.ts`:** определение целевой комнаты и карточки по приоритету (1. прямая ссылка SimpleTeam `/?room=...&card=...` или упоминание комнаты с выбором при 2–3 совпадениях; 2. `reply_to_message` через `tg_message_map`; 3. `tg_accounts.focus_room_id` с авто-сбросом при `focus_set_at` > 2 часов или потере доступа; 4. «Входящие»), формирование ссылок и хлебных крошек.
+- **`server/telegram/dmAgent.ts` и режим `dmPersonalMode` в `server/services/agentCore.ts`:**
+  - история диалога хранится исключительно в `tg_dm_messages` (последние 16 сообщений, без записи в `agent_messages`);
+  - rate-limit в ЛС — не более 20 сообщений пользователя в минуту;
+  - логирование токенов `ai_usage_log` с `channel: 'telegram'` и действий `action_log` с `source: 'telegram'`;
+  - инструменты личного режима: `get_my_tasks` (`get_my_tasks`), `get_room_tasks_summary` (`get_room_tasks`), `search_all_rooms` (`match_cards` + `find_cards_by_title`), `switch_focus`, `reschedule_card` (`reschedule_card_dates`);
+  - подтверждения опасных/массовых операций возвращаются в `pendingConfirmation` и сохраняются в `tg_message_map` (`entity_type: 'confirm'`, TTL 10 минут) под кнопки «Да» / «Нет».
+- **`server/telegram/rawApi.ts` и `server/telegram/bot.ts`:**
+  - потоковый предпросмотр длинных ответов через `sendMessageDraftSafe` (Bot API 9.3+, с безопасным fallback), HTML-форматирование (`markdownToTelegramHtml`), индикатор `typing`;
+  - команды `/room` (вкладки «Избранное / Последние / Входящие»), `/inbox`, `/tasks`, `/today`, `/undo`, `/redo`, `/help`;
+  - inline-кнопки: «Открыть в SimpleTeam», «Отменить», быстрые кнопки задач («✅ Готово», «📅 +1 день» до 5 штук), уточнение выбора («Ничего из этого»);
+  - защита `edited_message`: команда не перезапускается автоматически, при изменении мутирующего сообщения предлагается кнопка «Отменить прошлое и выполнить заново?».
+- **`server/__tests__/telegramDmAgent.test.ts`:** тесты авто-сброса фокуса через 2 часа, парсинга ссылок SimpleTeam, часовых поясов (`Asia/Tashkent` vs `Europe/Moscow`), изоляции `tg_dm_messages` от `agent_messages`, подтверждений через `tg_message_map` и защиты `edited_message`.
+
 ## Сборка и проверка
 
 - Проверка типов: `npx tsc --noEmit`
 - Автотесты: `npm test` (`vitest run`)
 - Production-сборка (клиент + серверный CJS-бандл `dist/server.cjs`): `npm run build`
+

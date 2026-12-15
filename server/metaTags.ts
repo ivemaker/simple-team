@@ -25,15 +25,17 @@ export function isValidUuid(value: unknown): value is string {
 }
 
 export function getPublicAppUrl(): string {
-  const raw = (
-    process.env.PUBLIC_APP_URL ||
-    process.env.VITE_PUBLIC_APP_URL ||
-    process.env.APP_URL ||
-    'https://simpleteam.ai.studio'
-  ).trim();
-  const cleaned = raw.replace(/\/+$/, '');
-  if (/^https?:\/\//i.test(cleaned)) {
-    return cleaned;
+  const candidates = [
+    process.env.PUBLIC_APP_URL,
+    process.env.VITE_PUBLIC_APP_URL,
+    process.env.APP_URL,
+  ];
+  for (const raw of candidates) {
+    const cleaned = (raw || '').trim().replace(/\/+$/, '');
+    if (!cleaned || cleaned === 'MY_APP_URL') continue;
+    if (/^https?:\/\//i.test(cleaned)) {
+      return cleaned;
+    }
   }
   return 'https://simpleteam.ai.studio';
 }

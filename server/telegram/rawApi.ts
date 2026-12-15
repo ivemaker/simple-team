@@ -142,3 +142,96 @@ export async function getBotInfoCached(): Promise<TelegramBotInfo | null> {
     return null;
   }
 }
+
+/**
+ * Safely sends a streaming draft via Bot API 9.3+ `sendMessageDraft`.
+ * Never throws; returns `false` if unavailable or failed so the caller falls back seamlessly.
+ */
+export async function sendMessageDraftSafe(params: {
+  chatId: number;
+  draftId: number;
+  text: string;
+  parseMode?: 'HTML';
+  messageThreadId?: number;
+}): Promise<boolean> {
+  const cleanedText = (params.text || '').trim();
+  if (!cleanedText) return false;
+  try {
+    await callTelegramApi(
+      'sendMessageDraft',
+      {
+        chat_id: params.chatId,
+        draft_id: params.draftId,
+        text: cleanedText.slice(0, 4096),
+        ...(params.parseMode ? { parse_mode: params.parseMode } : {}),
+        ...(typeof params.messageThreadId === 'number'
+          ? { message_thread_id: params.messageThreadId }
+          : {}),
+      },
+      { timeoutMs: 4000 }
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function escapeTelegramHtml(text: string): string {
+  return (text || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+/**
+ * Converts common Markdown from Gemini replies into safe Telegram HTML.
+ */
+export function markdownToTelegramHtml(markdown: string): string {
+  const input = (markdown || '').replace(/\r\n/g, '\n');
+  const codePlaceholders: string[] = [];
+
+  // 1. Protect fenced code blocks
+  let working = input.replace(/```(?:[^\n]*)\n([\s\S]*?)```/g, (_m, code) => {
+    const idx = codePlaceholders.length;
+    codePlaceholders.push(`<pre><code>${escapeTelegramHtml(String(code).replace(/\n+$/, ''))}</code></pre>`);
+    return `\u0000CODEBLOCK_${idx}\u0000`;
+  });
+
+  // 2. Protect inline code
+  working = working.replace(/`([^`\n]+)`/g, (_m, code) => {
+    const idx = codePlaceholders.length;
+    codePlaceholders.push(`<code>${escapeTelegramHtml(String(code))}</code>`);
+    return `\u0000CODEBLOCK_${idx}\u0000`;
+  });
+
+  // 3. Escape remaining HTML characters
+  working = escapeTelegramHtml(working);
+
+  // 4. Markdown links [text](https://...)
+  working = working.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_m, label, url) => {
+    const safeUrl = String(url).replace(/"/g, '%22');
+    return `<a href="${safeUrl}">${label}</a>`;
+  });
+
+  // 5. Headings (# Title) -> Bold line
+  working = working.replace(/^#{1,4}\s+(.+)$/gm, '<b>$1</b>');
+
+  // 6. Bold **text** and __text__
+  working = working.replace(/\*\*([^\n*]+?)\*\*/g, '<b>$1</b>');
+  working = working.replace(/__([^\n_]+?)__/g, '<b>$1</b>');
+
+  // 7. Italic *text* (only inline, avoiding bullet markers)
+  working = working.replace(/(^|[\s(>])\*([^*\n]+?)\*(?=$|[\s.,!?;:)<])/gm, '$1<i>$2</i>');
+
+  // 8. Bullet markers at start of line
+  working = working.replace(/^\s*[-*]\s+/gm, '• ');
+
+  // 9. Restore code blocks
+  working = working.replace(/\u0000CODEBLOCK_(\d+)\u0000/g, (_m, idxStr) => {
+    const idx = Number(idxStr);
+    return codePlaceholders[idx] ?? '';
+  });
+
+  return working.trim();
+}
+
