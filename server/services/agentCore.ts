@@ -1390,6 +1390,32 @@ const DM_EXTRA_TOOL_DECLARATIONS = [
       required: ['card_ref'],
     },
   },
+  {
+    name: 'get_my_notifications',
+    description:
+      'Get the current user notifications list (unread and recent mentions, replies, assignments, pings, overdue alerts).',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        limit: { type: 'INTEGER', description: 'Max notifications to fetch (default 15, max 40).' },
+        unread_only: { type: 'BOOLEAN', description: 'Set true to filter only unread notifications.' },
+      },
+    },
+  },
+  {
+    name: 'mark_notifications_read',
+    description: 'Mark user notifications as read (either specific IDs or all unread notifications).',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        ids: {
+          type: 'ARRAY',
+          items: { type: 'STRING' },
+          description: 'Optional array of notification UUIDs. Leave omitted/empty to mark ALL as read.',
+        },
+      },
+    },
+  },
 ];
 
 const DM_PERSONAL_TOOLS = [
@@ -2312,6 +2338,7 @@ export async function runRoomAgentTurn(params: {
    - You are chatting with the user in their personal Telegram DM across all their SimpleTeam rooms.
    - Always interpret relative dates ("сегодня", "завтра", "в пятницу", "tomorrow at 10:00") in the user's LOCAL TIMEZONE (${localNow.timeZone}, currently ${localNow.localDateTime}, ${localNow.weekday}). Pass local ISO without Z (e.g. YYYY-MM-DD or YYYY-MM-DDTHH:mm) so the server converts it accurately to UTC.
    - For "Что горит?", "мои задачи", or deadline questions, call get_my_tasks.
+   - For "что нового в уведомлениях?", "непрочитанные", or "отметь всё прочитанным", call get_my_notifications or mark_notifications_read.
    - If the user asks about a card or wants to modify/reschedule a card that is NOT in the current room, call search_all_rooms(intent="modify" or "read"). If search_all_rooms returns ambiguous:true with multiple choices, DO NOT guess — tell the user concisely to pick from the buttons below.
    - If the user wants to switch rooms ("перейди в Лендинг", "верни во Входящие"), call switch_focus.
    - Keep replies crisp, structured, and Telegram-friendly.${voiceRule}${forwardedRule}`
@@ -4736,6 +4763,86 @@ OPERATING RULES:
           message: st(userLang, 'tg.reschedule_success', {
             title: targetCardTitle || st(userLang, 'action.unnamed_card'),
           }),
+        };
+      }
+
+      case 'get_my_notifications': {
+        const limit =
+          typeof args.limit === 'number' && args.limit > 0 ? Math.min(40, Math.floor(args.limit)) : 15;
+        const unreadOnly = Boolean(args.unread_only);
+        let rows: any[] | null = null;
+
+        let rpcRes = await supabase.rpc('get_my_notifications', {
+          p_limit: limit,
+          p_user_id: userId,
+        });
+        if (rpcRes.error?.code === 'PGRST202') {
+          rpcRes = await supabase.rpc('get_my_notifications', { p_limit: limit });
+        }
+        if (!rpcRes.error && Array.isArray(rpcRes.data)) {
+          rows = rpcRes.data;
+        } else {
+          const { data: fallbackRows } = await supabase
+            .from('notifications')
+            .select('id, kind, actor_id, room_id, card_id, comment_id, payload, created_at, read_at')
+            .eq('user_id', userId)
+            .order('created_at', { ascending: false })
+            .limit(limit);
+          rows = Array.isArray(fallbackRows) ? fallbackRows : [];
+        }
+
+        const filtered = unreadOnly ? rows.filter((n) => !n.read_at) : rows;
+        const unreadCount = rows.filter((n) => !n.read_at).length;
+        return {
+          unread_count: unreadCount,
+          count: filtered.length,
+          notifications: filtered.map((n: any) => ({
+            id: n.id,
+            kind: n.kind,
+            actor: n.actor_name || n.actor_nickname || n.actor_email || null,
+            room_title: n.room_title || n.payload?.room_title || null,
+            card_title: n.card_title || n.payload?.title || null,
+            snippet: n.payload?.snippet || null,
+            created_at: n.created_at,
+            unread: !n.read_at,
+          })),
+        };
+      }
+
+      case 'mark_notifications_read': {
+        const rawIds = Array.isArray(args.ids)
+          ? args.ids.map((id: any) => String(id || '').trim()).filter(Boolean)
+          : [];
+        const pIds = rawIds.length > 0 ? rawIds : null;
+
+        let rpcRes = await supabase.rpc('mark_notifications_read', {
+          p_ids: pIds,
+          p_user_id: userId,
+        });
+        if (rpcRes.error?.code === 'PGRST202') {
+          rpcRes = await supabase.rpc('mark_notifications_read', { p_ids: pIds });
+        }
+        if (rpcRes.error) {
+          let q = supabase
+            .from('notifications')
+            .update({ read_at: new Date().toISOString() })
+            .eq('user_id', userId)
+            .is('read_at', null);
+          if (pIds) {
+            q = q.in('id', pIds);
+          }
+          await q;
+        }
+
+        return {
+          message:
+            userLang === 'ru'
+              ? pIds
+                ? `Отметил прочитанными уведомлений: ${pIds.length}.`
+                : 'Отметил все уведомления прочитанными.'
+              : pIds
+              ? `Marked ${pIds.length} notifications as read.`
+              : 'Marked all notifications as read.',
         };
       }
 

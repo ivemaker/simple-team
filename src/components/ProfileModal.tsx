@@ -24,6 +24,38 @@ const MAX_AVATAR_FILE_BYTES = 10 * 1024 * 1024;
 const MAX_GIF_AVATAR_BYTES = 3 * 1024 * 1024;
 const ALLOWED_AVATAR_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
 
+const TELEGRAM_TIMEZONES = [
+  'Europe/Kaliningrad',
+  'Europe/Moscow',
+  'Europe/Samara',
+  'Europe/Yekaterinburg',
+  'Asia/Omsk',
+  'Asia/Krasnoyarsk',
+  'Asia/Irkutsk',
+  'Asia/Yakutsk',
+  'Asia/Vladivostok',
+  'Europe/London',
+  'Europe/Berlin',
+  'Asia/Dubai',
+  'Asia/Tashkent',
+  'Asia/Almaty',
+  'America/New_York',
+  'UTC',
+];
+
+const TELEGRAM_NOTIFY_KIND_ITEMS = [
+  { key: 'mention', labelKey: 'profile.telegramKindMention' },
+  { key: 'reply', labelKey: 'profile.telegramKindReply' },
+  { key: 'card_comment', labelKey: 'profile.telegramKindCardComment' },
+  { key: 'assigned', labelKey: 'profile.telegramKindAssigned' },
+  { key: 'ping', labelKey: 'profile.telegramKindPing' },
+  { key: 'due_soon', labelKey: 'profile.telegramKindDueSoon' },
+  { key: 'overdue', labelKey: 'profile.telegramKindOverdue' },
+  { key: 'access_request', labelKey: 'profile.telegramKindAccessRequest' },
+  { key: 'access_granted', labelKey: 'profile.telegramKindAccessGranted' },
+  { key: 'digest', labelKey: 'profile.telegramKindDigest' },
+] as const;
+
 function fileOrBlobToDataUrl(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -66,12 +98,17 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
   // Telegram linking state
   const [tgLoading, setTgLoading] = useState(false);
   const [tgActionLoading, setTgActionLoading] = useState(false);
+  const [tgSettingsSaving, setTgSettingsSaving] = useState(false);
   const [tgStatus, setTgStatus] = useState<{
     linked: boolean;
     username: string | null;
     first_name: string | null;
     blocked_at: string | null;
     timezone: string | null;
+    language?: 'ru' | 'en';
+    digest_time?: string;
+    quiet_hours?: string | null;
+    notify_settings?: Record<string, boolean>;
     botUsername: string | null;
   } | null>(null);
   const [tgLinkData, setTgLinkData] = useState<{
@@ -107,6 +144,10 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
         first_name: data.first_name ?? null,
         blocked_at: data.blocked_at ?? null,
         timezone: data.timezone ?? null,
+        language: data.language === 'ru' ? 'ru' : 'en',
+        digest_time: typeof data.digest_time === 'string' ? data.digest_time : '09:00',
+        quiet_hours: data.quiet_hours === null ? null : typeof data.quiet_hours === 'string' ? data.quiet_hours : '23:00-08:00',
+        notify_settings: data.notify_settings && typeof data.notify_settings === 'object' ? data.notify_settings : undefined,
         botUsername: data.botUsername ?? null,
       });
       if (data.linked) {
@@ -122,6 +163,52 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
       setTgError(err?.message || t('profile.telegramError'));
     } finally {
       setTgLoading(false);
+    }
+  };
+
+  const updateTelegramSettings = async (patch: {
+    timezone?: string;
+    language?: 'ru' | 'en';
+    digest_time?: string;
+    quiet_hours?: string | null;
+    notify_settings?: Record<string, boolean>;
+  }) => {
+    setTgError(null);
+    setTgSettingsSaving(true);
+    try {
+      const supabase = getSupabase();
+      const token = (await supabase?.auth.getSession())?.data.session?.access_token;
+      if (!token) throw new Error(t('errors.unauthorizedFileAction'));
+
+      const res = await fetch('/api/telegram/settings', {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(patch),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data?.error || t('profile.telegramError'));
+      }
+      setTgStatus((prev) =>
+        prev
+          ? {
+              ...prev,
+              timezone: data.timezone ?? prev.timezone,
+              language: data.language ?? prev.language,
+              digest_time: data.digest_time ?? prev.digest_time,
+              quiet_hours: data.quiet_hours !== undefined ? data.quiet_hours : prev.quiet_hours,
+              notify_settings: data.notify_settings ?? prev.notify_settings,
+            }
+          : prev
+      );
+      onShowToast?.(t('profile.telegramSettingsSaved'));
+    } catch (err: any) {
+      setTgError(err?.message || t('profile.telegramError'));
+    } finally {
+      setTgSettingsSaving(false);
     }
   };
 
@@ -658,6 +745,117 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                         <span>{t('profile.telegramBlockedWarning')}</span>
                       </div>
                     )}
+
+                    <div className="rounded-xl border border-neutral-200/80 bg-neutral-50/50 p-3 space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-medium text-neutral-700">
+                          {t('profile.telegramSettingsTitle')}
+                        </span>
+                        {tgSettingsSaving && (
+                          <span className="inline-flex items-center gap-1 text-[11px] text-neutral-400">
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                            <span>{t('profile.telegramSettingsSaving')}</span>
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                        <label className="block space-y-1">
+                          <span className="block text-[10px] font-medium text-neutral-500">
+                            {t('profile.telegramSettingsTimezone')}
+                          </span>
+                          <select
+                            id="profile-telegram-timezone"
+                            value={tgStatus.timezone || 'Europe/Moscow'}
+                            disabled={tgSettingsSaving}
+                            onChange={(e) => void updateTelegramSettings({ timezone: e.target.value })}
+                            className="w-full px-2 py-1.5 text-[11px] rounded-lg border border-neutral-200 bg-white text-neutral-800 focus:outline-none focus:ring-2 focus:ring-neutral-900/10 disabled:opacity-60"
+                          >
+                            {(tgStatus.timezone && !TELEGRAM_TIMEZONES.includes(tgStatus.timezone)
+                              ? [tgStatus.timezone, ...TELEGRAM_TIMEZONES]
+                              : TELEGRAM_TIMEZONES
+                            ).map((tz) => (
+                              <option key={tz} value={tz}>
+                                {tz}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+
+                        <label className="block space-y-1">
+                          <span className="block text-[10px] font-medium text-neutral-500">
+                            {t('profile.telegramSettingsDigest')}
+                          </span>
+                          <select
+                            id="profile-telegram-digest"
+                            value={tgStatus.digest_time || '09:00'}
+                            disabled={tgSettingsSaving}
+                            onChange={(e) => void updateTelegramSettings({ digest_time: e.target.value })}
+                            className="w-full px-2 py-1.5 text-[11px] rounded-lg border border-neutral-200 bg-white text-neutral-800 focus:outline-none focus:ring-2 focus:ring-neutral-900/10 disabled:opacity-60"
+                          >
+                            <option value="08:00">08:00</option>
+                            <option value="09:00">09:00</option>
+                            <option value="10:00">10:00</option>
+                            <option value="11:00">11:00</option>
+                            <option value="off">{t('profile.telegramSettingsDigestOff')}</option>
+                          </select>
+                        </label>
+
+                        <label className="block space-y-1">
+                          <span className="block text-[10px] font-medium text-neutral-500">
+                            {t('profile.telegramSettingsQuiet')}
+                          </span>
+                          <select
+                            id="profile-telegram-quiet"
+                            value={tgStatus.quiet_hours === null ? 'off' : tgStatus.quiet_hours || '23:00-08:00'}
+                            disabled={tgSettingsSaving}
+                            onChange={(e) =>
+                              void updateTelegramSettings({
+                                quiet_hours: e.target.value === 'off' ? null : e.target.value,
+                              })
+                            }
+                            className="w-full px-2 py-1.5 text-[11px] rounded-lg border border-neutral-200 bg-white text-neutral-800 focus:outline-none focus:ring-2 focus:ring-neutral-900/10 disabled:opacity-60"
+                          >
+                            <option value="23:00-08:00">23:00–08:00</option>
+                            <option value="00:00-09:00">00:00–09:00</option>
+                            <option value="off">{t('profile.telegramSettingsQuietOff')}</option>
+                          </select>
+                        </label>
+                      </div>
+
+                      <div className="space-y-1.5 pt-1 border-t border-neutral-200/70">
+                        <span className="block text-[10px] font-medium text-neutral-500">
+                          {t('profile.telegramNotifyTypesLabel')}
+                        </span>
+                        <div className="grid grid-cols-2 gap-x-3 gap-y-1">
+                          {TELEGRAM_NOTIFY_KIND_ITEMS.map((item) => {
+                            const checked = tgStatus.notify_settings?.[item.key] !== false;
+                            return (
+                              <label
+                                key={item.key}
+                                className="flex items-center gap-1.5 text-[11px] text-neutral-700 cursor-pointer select-none"
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  disabled={tgSettingsSaving}
+                                  onChange={(e) => {
+                                    const nextVal = e.target.checked;
+                                    const nextMap = {
+                                      ...(tgStatus.notify_settings || {}),
+                                      [item.key]: nextVal,
+                                    };
+                                    void updateTelegramSettings({ notify_settings: nextMap });
+                                  }}
+                                  className="w-3.5 h-3.5 rounded border-neutral-300 text-neutral-900 focus:ring-neutral-900/20 cursor-pointer"
+                                />
+                                <span className="truncate">{t(item.labelKey)}</span>
+                              </label>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    </div>
                   </div>
                 ) : (
                   <div className="space-y-2">

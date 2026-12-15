@@ -3,7 +3,17 @@ import express, { Router } from 'express';
 import { getSupabaseAdmin, requireOwnerAdmin, requireUser } from '../supabase';
 import { sleep } from '../gemini';
 import { processTelegramBufferedBatch, processTelegramUpdate } from './bot';
+import { maybeRunDueAndDigestTick } from './digest';
 import { isForwardedMessage } from './media';
+import {
+  DEFAULT_QUIET_HOURS,
+  normalizeDigestTime,
+  normalizeNotifySettings,
+  normalizeQuietHours,
+  saveUserLanguage,
+  saveUserTgSettings,
+  saveUserTimezone,
+} from './notifications';
 import { callTelegramApi, getBotInfoCached } from './rawApi';
 import { cleanupOldUpdates, flushTelegramOutbox } from './outbox';
 
@@ -264,6 +274,10 @@ export function createTelegramRouter(): Router {
           ? Math.floor(req.body.limit)
           : 50;
 
+      await maybeRunDueAndDigestTick({
+        skip: req.query?.skip_digest === '1' || req.body?.skip_digest === true,
+      });
+
       const stats = await flushTelegramOutbox(limit);
       const cleanedUpdates = await cleanupOldUpdates();
 
@@ -286,7 +300,7 @@ export function createTelegramRouter(): Router {
       const { user, supabase } = auth;
       const [{ data: tgAcc }, { data: profile }, botInfo] = await Promise.all([
         supabase.from('tg_accounts').select('*').eq('user_id', user.id).maybeSingle(),
-        supabase.from('profiles').select('timezone').eq('id', user.id).maybeSingle(),
+        supabase.from('profiles').select('timezone, language').eq('id', user.id).maybeSingle(),
         getBotInfoCached(),
       ]);
 
@@ -298,12 +312,60 @@ export function createTelegramRouter(): Router {
         blocked_at: tgAcc?.blocked_at ?? null,
         inbox_card_id: tgAcc?.inbox_card_id ?? null,
         linked_at: tgAcc?.linked_at ?? tgAcc?.created_at ?? null,
-        timezone: profile?.timezone ?? null,
+        timezone: profile?.timezone ?? 'Europe/Moscow',
+        language: profile?.language === 'ru' ? 'ru' : 'en',
+        digest_time: normalizeDigestTime(tgAcc?.digest_time),
+        quiet_hours:
+          tgAcc?.quiet_hours === null
+            ? null
+            : normalizeQuietHours(tgAcc?.quiet_hours === undefined ? DEFAULT_QUIET_HOURS : tgAcc.quiet_hours),
+        notify_settings: normalizeNotifySettings(tgAcc?.notify_settings),
         botUsername: botInfo?.username ?? null,
       });
     } catch (err: any) {
       console.error('GET /api/telegram/status error:', err);
       return res.status(500).json({ error: 'Failed to load Telegram status' });
+    }
+  });
+
+  router.patch('/api/telegram/settings', async (req, res) => {
+    try {
+      const auth = await requireUser(req, res);
+      if (!auth) return;
+
+      const { user } = auth;
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, any>;
+
+      if (typeof body.timezone === 'string' && body.timezone.trim()) {
+        const savedTz = await saveUserTimezone(user.id, body.timezone.trim());
+        if (!savedTz) {
+          return res.status(400).json({ error: 'Invalid timezone' });
+        }
+      }
+
+      if (body.language === 'ru' || body.language === 'en') {
+        await saveUserLanguage(user.id, body.language);
+      }
+
+      const updated = await saveUserTgSettings(user.id, {
+        digest_time: typeof body.digest_time === 'string' ? body.digest_time : undefined,
+        quiet_hours:
+          body.quiet_hours === null || typeof body.quiet_hours === 'string'
+            ? body.quiet_hours
+            : undefined,
+        notify_settings:
+          body.notify_settings && typeof body.notify_settings === 'object'
+            ? body.notify_settings
+            : undefined,
+      });
+
+      return res.json({
+        ok: true,
+        ...updated,
+      });
+    } catch (err: any) {
+      console.error('PATCH /api/telegram/settings error:', err);
+      return res.status(500).json({ error: 'Failed to update Telegram settings' });
     }
   });
 

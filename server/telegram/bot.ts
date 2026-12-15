@@ -52,6 +52,26 @@ import {
   markdownToTelegramHtml,
   sendMessageDraftSafe,
 } from './rawApi';
+import {
+  DIGEST_TIME_OPTIONS,
+  handleNotifAccessRequestCallback,
+  handleNotifDoneCallback,
+  handleNotifFocusCallback,
+  handleNotificationReply,
+  handleNotifMarkReadCallback,
+  handleNotifPingGoCallback,
+  handleNotifPlus1DayCallback,
+  handleNotifResolveCallback,
+  handleNotifTakeCallback,
+  loadUserTgSettings,
+  QUIET_HOURS_OPTIONS,
+  saveUserLanguage,
+  saveUserTgSettings,
+  saveUserTimezone,
+  TG_NOTIFY_KIND_KEYS,
+  TgNotifyKindKey,
+  UserTelegramSettingsState,
+} from './notifications';
 
 interface TimezoneOption {
   iana: string;
@@ -138,6 +158,87 @@ function buildTimezonePickKeyboard(lang: ServerLang): InlineKeyboard {
       kb.row();
     }
   });
+  return kb;
+}
+
+function buildLangPickKeyboard(lang: ServerLang, includeBack = false): InlineKeyboard {
+  const kb = new InlineKeyboard()
+    .text(lang === 'ru' ? `• ${st(lang, 'tg.lang_ru')}` : st(lang, 'tg.lang_ru'), 'lang:set:ru')
+    .text(lang === 'en' ? `• ${st(lang, 'tg.lang_en')}` : st(lang, 'tg.lang_en'), 'lang:set:en');
+  if (includeBack) {
+    kb.row().text(st(lang, 'tg.btn_back'), 'settings:main');
+  }
+  return kb;
+}
+
+function buildSettingsMainView(
+  settings: UserTelegramSettingsState,
+  lang: ServerLang
+): { text: string; keyboard: InlineKeyboard } {
+  const langLabel = settings.language === 'ru' ? 'Русский' : 'English';
+  const digestLabel =
+    settings.digest_time === 'off' ? st(lang, 'tg.settings_off') : settings.digest_time;
+  const quietLabel = settings.quiet_hours ? settings.quiet_hours : st(lang, 'tg.settings_off');
+
+  const text = st(lang, 'tg.settings_title', {
+    lang: escapeTelegramHtml(langLabel),
+    tz: escapeTelegramHtml(settings.timezone),
+    digest: escapeTelegramHtml(digestLabel),
+    quiet: escapeTelegramHtml(quietLabel),
+  });
+
+  const keyboard = new InlineKeyboard()
+    .text(st(lang, 'tg.settings_btn_lang'), 'settings:lang')
+    .text(st(lang, 'tg.settings_btn_tz'), 'settings:tz')
+    .row()
+    .text(st(lang, 'tg.settings_btn_digest'), 'settings:digest')
+    .text(st(lang, 'tg.settings_btn_quiet'), 'settings:quiet')
+    .row()
+    .text(st(lang, 'tg.settings_btn_types'), 'settings:types');
+
+  return { text, keyboard };
+}
+
+function buildSettingsDigestKeyboard(
+  current: string,
+  lang: ServerLang
+): InlineKeyboard {
+  const kb = new InlineKeyboard();
+  DIGEST_TIME_OPTIONS.forEach((opt, idx) => {
+    const label = opt === 'off' ? st(lang, 'tg.settings_off') : opt;
+    const marked = current === opt ? `✓ ${label}` : label;
+    kb.text(marked, `settings:digest_set:${opt}`);
+    if (idx === 2) kb.row();
+  });
+  kb.row().text(st(lang, 'tg.btn_back'), 'settings:main');
+  return kb;
+}
+
+function buildSettingsQuietKeyboard(
+  current: string | null,
+  lang: ServerLang
+): InlineKeyboard {
+  const kb = new InlineKeyboard();
+  QUIET_HOURS_OPTIONS.forEach((opt) => {
+    const label = opt === 'off' ? st(lang, 'tg.settings_off') : opt.replace('-', '–');
+    const isSelected = opt === 'off' ? current === null : current === opt;
+    kb.text(isSelected ? `✓ ${label}` : label, `settings:quiet_set:${opt}`).row();
+  });
+  kb.text(st(lang, 'tg.btn_back'), 'settings:main');
+  return kb;
+}
+
+function buildSettingsTypesKeyboard(
+  notifySettings: Record<TgNotifyKindKey, boolean>,
+  lang: ServerLang
+): InlineKeyboard {
+  const kb = new InlineKeyboard();
+  TG_NOTIFY_KIND_KEYS.forEach((kind) => {
+    const enabled = notifySettings[kind] !== false;
+    const icon = enabled ? '🔔' : '🔕';
+    kb.text(`${icon} ${st(lang, `tg.kind_${kind}`)}`, `settings:toggle:${kind}`).row();
+  });
+  kb.text(st(lang, 'tg.btn_back'), 'settings:main');
   return kb;
 }
 
@@ -1233,6 +1334,209 @@ function registerHandlers(bot: Bot): void {
     await ctx.reply(res.message);
   });
 
+  // /lang command
+  bot.command('lang', async (ctx) => {
+    if (ctx.chat?.type !== 'private') return;
+    const tgUserId = ctx.from?.id;
+    const guessLang = guessTelegramLang(ctx);
+    if (!tgUserId) return;
+    const acc = await resolveTelegramAccount(tgUserId);
+    if (!acc) {
+      await ctx.reply(st(guessLang, 'tg.dm_unlinked'));
+      return;
+    }
+    await clearBlockedFlagIfNeeded(acc);
+    const userLang = await getUserLang(acc.user_id);
+    await ctx.reply(st(userLang, 'tg.lang_prompt'), {
+      reply_markup: buildLangPickKeyboard(userLang, false),
+    });
+  });
+
+  // /settings command
+  bot.command('settings', async (ctx) => {
+    if (ctx.chat?.type !== 'private') return;
+    const tgUserId = ctx.from?.id;
+    const guessLang = guessTelegramLang(ctx);
+    if (!tgUserId) return;
+    const acc = await resolveTelegramAccount(tgUserId);
+    if (!acc) {
+      await ctx.reply(st(guessLang, 'tg.dm_unlinked'));
+      return;
+    }
+    await clearBlockedFlagIfNeeded(acc);
+    const userLang = await getUserLang(acc.user_id);
+    const settings = await loadUserTgSettings(acc.user_id);
+    const view = buildSettingsMainView(settings, userLang);
+    await ctx.reply(view.text, {
+      parse_mode: 'HTML',
+      reply_markup: view.keyboard,
+    });
+  });
+
+  // Language selection callback
+  bot.callbackQuery(/^lang:set:(ru|en)$/, async (ctx) => {
+    const tgUserId = ctx.from?.id;
+    const guessLang = guessTelegramLang(ctx);
+    if (!tgUserId) {
+      await ctx.answerCallbackQuery();
+      return;
+    }
+    const acc = await resolveTelegramAccount(tgUserId);
+    if (!acc) {
+      await ctx.answerCallbackQuery({ text: st(guessLang, 'tg.dm_unlinked'), show_alert: true });
+      return;
+    }
+    const nextLang = ctx.match[1] as ServerLang;
+    const saved = await saveUserLanguage(acc.user_id, nextLang);
+    if (!saved) {
+      await ctx.answerCallbackQuery({ text: st(guessLang, 'tg.notif_action_failed'), show_alert: true });
+      return;
+    }
+    await ctx.answerCallbackQuery({ text: st(nextLang, 'tg.lang_updated') });
+    try {
+      await ctx.editMessageText(st(nextLang, 'tg.lang_updated'), {
+        reply_markup: undefined,
+      });
+    } catch {
+      await ctx.reply(st(nextLang, 'tg.lang_updated'));
+    }
+  });
+
+  // /settings interactive callbacks
+  bot.callbackQuery(/^settings:(.+)$/, async (ctx) => {
+    const tgUserId = ctx.from?.id;
+    const guessLang = guessTelegramLang(ctx);
+    if (!tgUserId) {
+      await ctx.answerCallbackQuery();
+      return;
+    }
+    const acc = await resolveTelegramAccount(tgUserId);
+    if (!acc) {
+      await ctx.answerCallbackQuery({ text: st(guessLang, 'tg.dm_unlinked'), show_alert: true });
+      return;
+    }
+    const userLang = await getUserLang(acc.user_id);
+    const action = ctx.match[1];
+
+    if (action === 'main') {
+      const settings = await loadUserTgSettings(acc.user_id);
+      const view = buildSettingsMainView(settings, userLang);
+      await ctx.answerCallbackQuery();
+      try {
+        await ctx.editMessageText(view.text, {
+          parse_mode: 'HTML',
+          reply_markup: view.keyboard,
+        });
+      } catch {}
+      return;
+    }
+
+    if (action === 'lang') {
+      await ctx.answerCallbackQuery();
+      try {
+        await ctx.editMessageText(st(userLang, 'tg.lang_prompt'), {
+          reply_markup: buildLangPickKeyboard(userLang, true),
+        });
+      } catch {}
+      return;
+    }
+
+    if (action === 'tz') {
+      await ctx.answerCallbackQuery();
+      const kb = buildTimezonePickKeyboard(userLang).row().text(st(userLang, 'tg.btn_back'), 'settings:main');
+      try {
+        await ctx.editMessageText(st(userLang, 'tg.tz_pick_prompt'), {
+          reply_markup: kb,
+        });
+      } catch {}
+      return;
+    }
+
+    if (action === 'digest') {
+      const settings = await loadUserTgSettings(acc.user_id);
+      await ctx.answerCallbackQuery();
+      try {
+        await ctx.editMessageText(
+          st(userLang, 'tg.settings_digest_prompt', { tz: settings.timezone }),
+          {
+            reply_markup: buildSettingsDigestKeyboard(settings.digest_time, userLang),
+          }
+        );
+      } catch {}
+      return;
+    }
+
+    if (action.startsWith('digest_set:')) {
+      const val = action.slice('digest_set:'.length);
+      const updated = await saveUserTgSettings(acc.user_id, { digest_time: val });
+      await ctx.answerCallbackQuery({ text: st(userLang, 'tg.settings_updated') });
+      try {
+        await ctx.editMessageReplyMarkup({
+          reply_markup: buildSettingsDigestKeyboard(updated.digest_time, userLang),
+        });
+      } catch {}
+      return;
+    }
+
+    if (action === 'quiet') {
+      const settings = await loadUserTgSettings(acc.user_id);
+      await ctx.answerCallbackQuery();
+      try {
+        await ctx.editMessageText(st(userLang, 'tg.settings_quiet_prompt'), {
+          reply_markup: buildSettingsQuietKeyboard(settings.quiet_hours, userLang),
+        });
+      } catch {}
+      return;
+    }
+
+    if (action.startsWith('quiet_set:')) {
+      const val = action.slice('quiet_set:'.length);
+      const updated = await saveUserTgSettings(acc.user_id, {
+        quiet_hours: val === 'off' ? null : val,
+      });
+      await ctx.answerCallbackQuery({ text: st(userLang, 'tg.settings_updated') });
+      try {
+        await ctx.editMessageReplyMarkup({
+          reply_markup: buildSettingsQuietKeyboard(updated.quiet_hours, userLang),
+        });
+      } catch {}
+      return;
+    }
+
+    if (action === 'types') {
+      const settings = await loadUserTgSettings(acc.user_id);
+      await ctx.answerCallbackQuery();
+      try {
+        await ctx.editMessageText(st(userLang, 'tg.settings_types_prompt'), {
+          reply_markup: buildSettingsTypesKeyboard(settings.notify_settings, userLang),
+        });
+      } catch {}
+      return;
+    }
+
+    if (action.startsWith('toggle:')) {
+      const kind = action.slice('toggle:'.length) as TgNotifyKindKey;
+      if (!TG_NOTIFY_KIND_KEYS.includes(kind)) {
+        await ctx.answerCallbackQuery();
+        return;
+      }
+      const current = await loadUserTgSettings(acc.user_id);
+      const nextVal = current.notify_settings[kind] === false;
+      const updated = await saveUserTgSettings(acc.user_id, {
+        notify_settings: { [kind]: nextVal },
+      });
+      await ctx.answerCallbackQuery({ text: st(userLang, 'tg.settings_updated') });
+      try {
+        await ctx.editMessageReplyMarkup({
+          reply_markup: buildSettingsTypesKeyboard(updated.notify_settings, userLang),
+        });
+      } catch {}
+      return;
+    }
+
+    await ctx.answerCallbackQuery();
+  });
+
   // Timezone selection callbacks: tz:Europe/Moscow, tz:pick, tz:set:<IANA>
   bot.callbackQuery(/^tz:(.+)$/, async (ctx) => {
     const tgUserId = ctx.from?.id;
@@ -1279,14 +1583,8 @@ function registerHandlers(bot: Bot): void {
       return;
     }
 
-    const supabase = getSupabaseAdmin();
-    const { error: updErr } = await supabase
-      .from('profiles')
-      .update({ timezone: tzEntry.iana })
-      .eq('id', acc.user_id);
-
-    if (updErr) {
-      console.error('Update profile timezone error:', updErr.message);
+    const savedTz = await saveUserTimezone(acc.user_id, tzEntry.iana);
+    if (!savedTz) {
       await ctx.answerCallbackQuery({
         text: st(userLang, 'tg.tz_update_failed'),
         show_alert: true,
@@ -1996,7 +2294,228 @@ function registerHandlers(bot: Bot): void {
     });
   });
 
-  // DM text messages -> Links / Single Forward / Personal AI Agent
+  // Notification action inline callbacks
+  bot.callbackQuery(/^notif_read_all$/, async (ctx) => {
+    const tgUserId = ctx.from?.id;
+    const chatId = ctx.chat?.id;
+    const msgId = ctx.callbackQuery?.message?.message_id;
+    const guessLang = guessTelegramLang(ctx);
+    if (!tgUserId || !chatId || !msgId) {
+      await ctx.answerCallbackQuery();
+      return;
+    }
+    const acc = await resolveTelegramAccount(tgUserId);
+    if (!acc) {
+      await ctx.answerCallbackQuery({ text: st(guessLang, 'tg.dm_unlinked'), show_alert: true });
+      return;
+    }
+    const userLang = await getUserLang(acc.user_id);
+    const mapRow = await loadTelegramMessageMap(chatId, msgId);
+    await handleNotifMarkReadCallback({ ctx, userId: acc.user_id, userLang, mapRow });
+  });
+
+  bot.callbackQuery(/^notif_read:(.+)$/, async (ctx) => {
+    const tgUserId = ctx.from?.id;
+    const chatId = ctx.chat?.id;
+    const msgId = ctx.callbackQuery?.message?.message_id;
+    const guessLang = guessTelegramLang(ctx);
+    if (!tgUserId || !chatId || !msgId) {
+      await ctx.answerCallbackQuery();
+      return;
+    }
+    const acc = await resolveTelegramAccount(tgUserId);
+    if (!acc) {
+      await ctx.answerCallbackQuery({ text: st(guessLang, 'tg.dm_unlinked'), show_alert: true });
+      return;
+    }
+    const userLang = await getUserLang(acc.user_id);
+    const mapRow = await loadTelegramMessageMap(chatId, msgId);
+    await handleNotifMarkReadCallback({
+      ctx,
+      userId: acc.user_id,
+      userLang,
+      mapRow,
+      notifId: ctx.match[1],
+    });
+  });
+
+  bot.callbackQuery(/^notif_resolve:(.+)$/, async (ctx) => {
+    const tgUserId = ctx.from?.id;
+    const chatId = ctx.chat?.id;
+    const msgId = ctx.callbackQuery?.message?.message_id;
+    const guessLang = guessTelegramLang(ctx);
+    if (!tgUserId || !chatId || !msgId) {
+      await ctx.answerCallbackQuery();
+      return;
+    }
+    const acc = await resolveTelegramAccount(tgUserId);
+    if (!acc) {
+      await ctx.answerCallbackQuery({ text: st(guessLang, 'tg.dm_unlinked'), show_alert: true });
+      return;
+    }
+    const userLang = await getUserLang(acc.user_id);
+    const mapRow = await loadTelegramMessageMap(chatId, msgId);
+    await handleNotifResolveCallback({
+      ctx,
+      userId: acc.user_id,
+      userLang,
+      mapRow,
+      commentId: ctx.match[1],
+    });
+  });
+
+  bot.callbackQuery(/^notif_take:(.+)$/, async (ctx) => {
+    const tgUserId = ctx.from?.id;
+    const chatId = ctx.chat?.id;
+    const msgId = ctx.callbackQuery?.message?.message_id;
+    const guessLang = guessTelegramLang(ctx);
+    if (!tgUserId || !chatId || !msgId) {
+      await ctx.answerCallbackQuery();
+      return;
+    }
+    const acc = await resolveTelegramAccount(tgUserId);
+    if (!acc) {
+      await ctx.answerCallbackQuery({ text: st(guessLang, 'tg.dm_unlinked'), show_alert: true });
+      return;
+    }
+    const userLang = await getUserLang(acc.user_id);
+    const mapRow = await loadTelegramMessageMap(chatId, msgId);
+    await handleNotifTakeCallback({
+      ctx,
+      userId: acc.user_id,
+      userLang,
+      mapRow,
+      targetCardId: ctx.match[1],
+    });
+  });
+
+  bot.callbackQuery(/^notif_done:(.+)$/, async (ctx) => {
+    const tgUserId = ctx.from?.id;
+    const chatId = ctx.chat?.id;
+    const msgId = ctx.callbackQuery?.message?.message_id;
+    const guessLang = guessTelegramLang(ctx);
+    if (!tgUserId || !chatId || !msgId) {
+      await ctx.answerCallbackQuery();
+      return;
+    }
+    const acc = await resolveTelegramAccount(tgUserId);
+    if (!acc) {
+      await ctx.answerCallbackQuery({ text: st(guessLang, 'tg.dm_unlinked'), show_alert: true });
+      return;
+    }
+    const userLang = await getUserLang(acc.user_id);
+    const mapRow = await loadTelegramMessageMap(chatId, msgId);
+    await handleNotifDoneCallback({
+      ctx,
+      userId: acc.user_id,
+      userLang,
+      mapRow,
+      targetCardId: ctx.match[1],
+    });
+  });
+
+  bot.callbackQuery(/^notif_plus1d:(.+)$/, async (ctx) => {
+    const tgUserId = ctx.from?.id;
+    const chatId = ctx.chat?.id;
+    const msgId = ctx.callbackQuery?.message?.message_id;
+    const guessLang = guessTelegramLang(ctx);
+    if (!tgUserId || !chatId || !msgId) {
+      await ctx.answerCallbackQuery();
+      return;
+    }
+    const acc = await resolveTelegramAccount(tgUserId);
+    if (!acc) {
+      await ctx.answerCallbackQuery({ text: st(guessLang, 'tg.dm_unlinked'), show_alert: true });
+      return;
+    }
+    const userLang = await getUserLang(acc.user_id);
+    const mapRow = await loadTelegramMessageMap(chatId, msgId);
+    await handleNotifPlus1DayCallback({
+      ctx,
+      userId: acc.user_id,
+      userLang,
+      mapRow,
+      targetCardId: ctx.match[1],
+    });
+  });
+
+  bot.callbackQuery(/^notif_focus:(.+)$/, async (ctx) => {
+    const tgUserId = ctx.from?.id;
+    const chatId = ctx.chat?.id;
+    const msgId = ctx.callbackQuery?.message?.message_id;
+    const guessLang = guessTelegramLang(ctx);
+    if (!tgUserId || !chatId || !msgId) {
+      await ctx.answerCallbackQuery();
+      return;
+    }
+    const acc = await resolveTelegramAccount(tgUserId);
+    if (!acc) {
+      await ctx.answerCallbackQuery({ text: st(guessLang, 'tg.dm_unlinked'), show_alert: true });
+      return;
+    }
+    const userLang = await getUserLang(acc.user_id);
+    const mapRow = await loadTelegramMessageMap(chatId, msgId);
+    await handleNotifFocusCallback({
+      ctx,
+      userId: acc.user_id,
+      userLang,
+      mapRow,
+      roomId: ctx.match[1],
+    });
+  });
+
+  bot.callbackQuery(/^notif_ping_go:(.+)$/, async (ctx) => {
+    const tgUserId = ctx.from?.id;
+    const chatId = ctx.chat?.id;
+    const msgId = ctx.callbackQuery?.message?.message_id;
+    const guessLang = guessTelegramLang(ctx);
+    if (!tgUserId || !chatId || !msgId) {
+      await ctx.answerCallbackQuery();
+      return;
+    }
+    const acc = await resolveTelegramAccount(tgUserId);
+    if (!acc) {
+      await ctx.answerCallbackQuery({ text: st(guessLang, 'tg.dm_unlinked'), show_alert: true });
+      return;
+    }
+    const userLang = await getUserLang(acc.user_id);
+    const mapRow = await loadTelegramMessageMap(chatId, msgId);
+    await handleNotifPingGoCallback({
+      ctx,
+      userId: acc.user_id,
+      userLang,
+      mapRow,
+      notifId: ctx.match[1],
+    });
+  });
+
+  bot.callbackQuery(/^notif_acc:([^:]+):(viewer|editor|deny)$/, async (ctx) => {
+    const tgUserId = ctx.from?.id;
+    const chatId = ctx.chat?.id;
+    const msgId = ctx.callbackQuery?.message?.message_id;
+    const guessLang = guessTelegramLang(ctx);
+    if (!tgUserId || !chatId || !msgId) {
+      await ctx.answerCallbackQuery();
+      return;
+    }
+    const acc = await resolveTelegramAccount(tgUserId);
+    if (!acc) {
+      await ctx.answerCallbackQuery({ text: st(guessLang, 'tg.dm_unlinked'), show_alert: true });
+      return;
+    }
+    const userLang = await getUserLang(acc.user_id);
+    const mapRow = await loadTelegramMessageMap(chatId, msgId);
+    await handleNotifAccessRequestCallback({
+      ctx,
+      userId: acc.user_id,
+      userLang,
+      mapRow,
+      reqRef: ctx.match[1],
+      decision: ctx.match[2] as 'viewer' | 'editor' | 'deny',
+    });
+  });
+
+  // DM text messages -> Notification Reply / Links / Single Forward / Personal AI Agent
   bot.on('message:text', async (ctx) => {
     if (ctx.chat?.type !== 'private') return;
     const tgUserId = ctx.from?.id;
@@ -2021,6 +2540,21 @@ function registerHandlers(bot: Bot): void {
     const userLang = await getUserLang(acc.user_id);
 
     try {
+      const replyToMsgId = ctx.message?.reply_to_message?.message_id;
+      if (typeof replyToMsgId === 'number' && Number.isFinite(replyToMsgId) && !isForwardedMessage(ctx.message)) {
+        const mapRow = await loadTelegramMessageMap(chatId, replyToMsgId);
+        if (mapRow && mapRow.entity_type === 'notification') {
+          const handled = await handleNotificationReply({
+            ctx,
+            userId: acc.user_id,
+            userLang,
+            text,
+            mapRow,
+          });
+          if (handled) return;
+        }
+      }
+
       if (isForwardedMessage(ctx.message)) {
         await handleSingleForwardedMessage({
           ctx,

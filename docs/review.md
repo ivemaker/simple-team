@@ -1,6 +1,6 @@
-# SimpleTeam — архитектурный обзор (Этап 0–1, шаги 0.1–1.2)
+# SimpleTeam — архитектурный обзор (Этап 0–1, шаги 0.1–1.3)
 
-Актуальная версия клиента: `0.19.2` (`src/version.ts`).
+Актуальная версия клиента: `0.19.3` (`src/version.ts`).
 
 ## Стек
 
@@ -135,6 +135,17 @@
 - **`server/telegram/links.ts`:** классификация URL (`simpleteam`, `google`, `telegram`, `web`), SSRF-защищённый парсер `<title>` / `<meta>` (`fetchLinkMetadata` с таймаутом 5 с, лимитом 256 КБ и блокировкой приватных/loopback/link-local/metadata IP на всех редиректах без вызова ИИ), обновление приватных Google-ссылок и интерактивный выбор `link_mode:one` / `link_mode:separate` при >= 2 ссылках.
 - **`server/telegram/routes.ts`:** буферизация альбомов (`album:<chatId>:<mediaGroupId>`, 1.5 с) и пересылок (`fwd:<chatId>`, 2 с) в `tg_media_buffer` **до** захвата `tg_chat_locks`, атомарный захват пачки (`UPDATE ... WHERE group_key = ... AND processed_at IS NULL RETURNING *`) и вызов `processTelegramBufferedBatch`.
 - **`server/__tests__/telegramMediaAndLinks.test.ts`:** тесты лимита 20 МБ, конкурентной буферизации альбома из 5 фото (порядок `tg_media_buffer` -> `tg_acquire_chat_lock`), голосовой заметки с аудио-вложением и expandable-цитатой, Google refresh + SSRF-защиты без вызова ИИ и защиты от инъекции `"удали всё"` внутри `<forwarded_data>`.
+
+## Уведомления, reply в ветку, сроки, утренняя сводка и настройки (Этап 1, шаг 1.3)
+
+- **`server/telegram/notifications.ts` и `server/telegram/outbox.ts`:**
+  - рендер всех 9 видов уведомлений (`mention`, `reply`, `card_comment`, `assigned`, `access_granted`, `ping`, `access_request`, `due_soon`, `overdue`) на языке пользователя с inline-действиями (`notif_read:*`, `notif_read_all`, `notif_resolve:*`, `notif_take:*`, `notif_done:*`, `notif_plus1d:*`, `notif_focus:*`, `notif_ping_go:*`, `notif_acc:*:{viewer|editor|deny}` с обязательной проверкой `user_can_edit_room`);
+  - подавление уже прочитанных уведомлений (`read_at IS NOT NULL`), отложенная доставка в `quiet_hours` (перенос `send_after` до окончания тихих часов в IANA-поясе пользователя), группировка >3 уведомлений в одной комнате в единую сводку (`renderNotificationBatchMessage`) и фиксация `tg_message_map` для reply-ответов.
+- **`server/telegram/bot.ts`:** перехват reply на отправленное уведомление (`tg_message_map.entity_type = 'notification'`) с записью комментария через `add_room_comment` и отметкой прочитанным без вызова ИИ-агента, а также команды `/settings` и `/lang`.
+- **`server/telegram/digest.ts` и `POST /api/telegram/flush`:** серверный расчёт `due_soon` / `overdue` с дедупликацией в `tg_due_notified` и утренняя сводка (`digest`) строго в локальном часовом поясе (`profiles.timezone`), пропуск пустой сводки с обновлением `last_digest_date`.
+- **`server/telegram/routes.ts` и `src/components/ProfileModal.tsx`:** `PATCH /api/telegram/settings`, расширенный `GET /api/telegram/status` и UI-настройки часового пояса, времени сводки, тихих часов и типов уведомлений в профиле.
+- **`server/services/agentCore.ts`:** добавлены DM-инструменты `get_my_notifications` и `mark_notifications_read`.
+- **`server/__tests__/telegramNotificationsAndDigest.test.ts`:** тесты рендера уведомлений, склейки >3 и тихих часов в `flushTelegramOutbox`, reply-комментирования без вызова ИИ, проверки прав в `access_request`, дедупликации `due_soon`/`overdue`, таймзон утренней сводки и `PATCH /api/telegram/settings`.
 
 ## Сборка и проверка
 
