@@ -168,8 +168,11 @@ export async function transcribeAudioVerbatimWithTitle(
       contextLines.push(`User context/comment: "${cleanComment}".`);
     }
 
+    const isVideo = cleanMime.startsWith('video/');
     const basePrompt =
-      'Transcribe the speech in this audio verbatim in the original spoken language. ' +
+      (isVideo
+        ? 'Transcribe the spoken speech in this video verbatim in the original spoken language. '
+        : 'Transcribe the speech in this audio verbatim in the original spoken language. ') +
       'Fix only obvious punctuation and capitalization; do not summarize, do not translate, and do not add commentary. ' +
       'If there is no intelligible speech, return an empty string.' +
       (contextLines.length ? `\n${contextLines.join('\n')}` : '');
@@ -1275,6 +1278,154 @@ export async function attachGoogleLinkForUser(params: {
     kind: parsed.kind,
     url: normalizedUrl,
     description: description || null,
+  };
+}
+
+export async function refreshGoogleAttachmentForUser(params: {
+  attachmentId: string;
+  userId: string;
+  supabase?: SupabaseAdminClient;
+  lang: ServerLang;
+  channel?: AiChannel;
+}): Promise<{
+  success: true;
+  attachment_id: string;
+  card_id: string;
+  room_id: string | null;
+  table_snapshot?: TableSnapshot | null;
+  snapshot_at?: string | null;
+  description: string;
+  description_translations: null;
+  title: string;
+  kind: GoogleLinkKind;
+  is_private: boolean;
+  not_public: boolean;
+}> {
+  const supabase = params.supabase || getSupabaseAdmin();
+  const lang = params.lang;
+  const channel: AiChannel = params.channel || 'web';
+
+  const { data: att, error: attErr } = await supabase
+    .from('attachments')
+    .select('id, card_id, url, content_type, table_snapshot, description')
+    .eq('id', params.attachmentId)
+    .is('deleted_at', null)
+    .maybeSingle();
+
+  if (attErr || !att) {
+    throw new HttpServiceError(404, st(lang, 'error.attachment_not_found'));
+  }
+
+  if (!att.card_id || !(await canEditCard(att.card_id, params.userId, supabase))) {
+    throw new HttpServiceError(403, st(lang, 'error.forbidden_room_edit'));
+  }
+
+  const { data: cardRow } = await supabase
+    .from('cards')
+    .select('room_id, title')
+    .eq('id', att.card_id)
+    .maybeSingle();
+
+  const { parsed, resolvedUrl, isPrivate: resolvePrivate } = await resolveAndParseGoogleLink(
+    att.url || ''
+  );
+  if (!parsed) {
+    throw new HttpServiceError(400, st(lang, 'error.attachment_not_google_link'));
+  }
+
+  if (parsed.kind === 'sheet') {
+    const validation = validateAndParseGoogleSheetsUrl(resolvedUrl);
+    if (!validation.valid) {
+      throw new HttpServiceError(400, st(lang, 'error.attachment_not_google_sheet'));
+    }
+
+    const sheetData = await fetchGoogleSheetData(validation);
+    const title = sheetData.title || st(lang, 'table.default_title');
+    const snapshot = sheetData.snapshot;
+    const not_public = sheetData.not_public;
+    const description =
+      not_public || !snapshot
+        ? st(lang, 'table.not_public_desc', { title })
+        : await generateTableSummaryWithGemini(title, snapshot, geminiPost, lang, {
+            userId: params.userId,
+            roomId: cardRow?.room_id || null,
+            channel,
+          });
+    const snapshot_at = snapshot ? snapshot.fetched_at : new Date().toISOString();
+
+    await supabase
+      .from('attachments')
+      .update({
+        table_snapshot: snapshot,
+        snapshot_at,
+        description,
+        description_translations: null,
+      })
+      .eq('id', params.attachmentId);
+
+    return {
+      success: true,
+      attachment_id: params.attachmentId,
+      card_id: att.card_id,
+      room_id: cardRow?.room_id || null,
+      table_snapshot: snapshot,
+      snapshot_at,
+      description,
+      description_translations: null,
+      title,
+      kind: 'sheet',
+      not_public,
+      is_private: not_public,
+    };
+  }
+
+  const attachmentUrl = parsed.needsResolve ? resolvedUrl : att.url || resolvedUrl;
+  const processed = await processGoogleLinkAttachment(parsed, attachmentUrl, {
+    userId: params.userId,
+    roomId: cardRow?.room_id || null,
+    channel,
+    attachmentId: att.id,
+    lang,
+    initialPrivate: resolvePrivate,
+  });
+
+  const finalTitle = processed.preferredCardTitle || getGoogleDefaultTitle(parsed.kind, lang);
+
+  await supabase
+    .from('attachments')
+    .update({
+      ...(parsed.needsResolve && resolvedUrl !== att.url ? { url: resolvedUrl } : {}),
+      description: processed.description,
+      description_translations: null,
+      is_processing: false,
+    })
+    .eq('id', params.attachmentId);
+
+  await applyGoogleLinkCardTitle(
+    supabase,
+    att.card_id,
+    cardRow?.title,
+    finalTitle,
+    false
+  );
+
+  await updateCardEmbedding(att.card_id, {
+    userId: params.userId,
+    roomId: cardRow?.room_id || null,
+    channel,
+  });
+
+  return {
+    success: true,
+    attachment_id: params.attachmentId,
+    card_id: att.card_id,
+    room_id: cardRow?.room_id || null,
+    description: processed.description,
+    description_translations: null,
+    title: finalTitle,
+    kind: parsed.kind,
+    is_private: processed.isPrivate,
+    not_public: processed.isPrivate,
   };
 }
 

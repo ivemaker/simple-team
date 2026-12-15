@@ -44,6 +44,7 @@ import {
   maybeRenameCardFromAttachment,
   normalizeUploadMimeType,
   processGoogleLinkAttachment,
+  refreshGoogleAttachmentForUser,
   sanitizeFileName,
   summarizeMergedCard,
   transcribeCardAudioWithTitle,
@@ -215,116 +216,19 @@ async function startServer() {
         return res.status(400).json({ error: st(reqLang, 'error.attachment_id_required') });
       }
 
-      const { data: att, error: attErr } = await supabase
-        .from('attachments')
-        .select('id, card_id, url, content_type, table_snapshot, description')
-        .eq('id', attachment_id)
-        .is('deleted_at', null)
-        .maybeSingle();
-
-      if (attErr || !att) {
-        return res.status(404).json({ error: st(reqLang, 'error.attachment_not_found') });
-      }
-
-      if (!att.card_id || !(await canEditCard(att.card_id, user.id, supabase))) {
-        return res.status(403).json({ error: st(reqLang, 'error.forbidden_room_edit') });
-      }
-
-      const { data: cardRow } = await supabase
-        .from('cards')
-        .select('room_id, title')
-        .eq('id', att.card_id)
-        .maybeSingle();
-
-      const { parsed, resolvedUrl, isPrivate: resolvePrivate } = await resolveAndParseGoogleLink(att.url || '');
-      if (!parsed) {
-        return res.status(400).json({ error: st(reqLang, 'error.attachment_not_google_link') });
-      }
-
-      if (parsed.kind === 'sheet') {
-        const validation = validateAndParseGoogleSheetsUrl(resolvedUrl);
-        if (!validation.valid) {
-          return res.status(400).json({ error: st(reqLang, 'error.attachment_not_google_sheet') });
-        }
-
-        const sheetData = await fetchGoogleSheetData(validation);
-        const title = sheetData.title || st(reqLang, 'table.default_title');
-        const snapshot = sheetData.snapshot;
-        const not_public = sheetData.not_public;
-        const description = not_public || !snapshot
-          ? st(reqLang, 'table.not_public_desc', { title })
-          : await generateTableSummaryWithGemini(title, snapshot, geminiPost, reqLang);
-        const snapshot_at = snapshot ? snapshot.fetched_at : new Date().toISOString();
-
-        await supabase
-          .from('attachments')
-          .update({
-            table_snapshot: snapshot,
-            snapshot_at,
-            description,
-            description_translations: null,
-          })
-          .eq('id', attachment_id);
-
-        return res.json({
-          success: true,
-          attachment_id,
-          table_snapshot: snapshot,
-          snapshot_at,
-          description,
-          title,
-          not_public,
-          is_private: not_public,
-        });
-      }
-
-      const attachmentUrl = parsed.needsResolve ? resolvedUrl : (att.url || resolvedUrl);
-      const processed = await processGoogleLinkAttachment(parsed, attachmentUrl, {
+      const refreshed = await refreshGoogleAttachmentForUser({
+        attachmentId: attachment_id,
         userId: user.id,
-        roomId: cardRow?.room_id || null,
-        channel: 'web',
-        attachmentId: att.id,
-        lang: reqLang,
-        initialPrivate: resolvePrivate,
-      });
-
-      const finalTitle = processed.preferredCardTitle || getGoogleDefaultTitle(parsed.kind, reqLang);
-
-      await supabase
-        .from('attachments')
-        .update({
-          ...(parsed.needsResolve && resolvedUrl !== att.url ? { url: resolvedUrl } : {}),
-          description: processed.description,
-          description_translations: null,
-          is_processing: false,
-        })
-        .eq('id', attachment_id);
-
-      await applyGoogleLinkCardTitle(
         supabase,
-        att.card_id,
-        cardRow?.title,
-        finalTitle,
-        false
-      );
-
-      await updateCardEmbedding(att.card_id, {
-        userId: user.id,
-        roomId: cardRow?.room_id || null,
+        lang: reqLang,
         channel: 'web',
       });
 
-      return res.json({
-        success: true,
-        attachment_id,
-        description: processed.description,
-        description_translations: null,
-        title: finalTitle,
-        kind: parsed.kind,
-        is_private: processed.isPrivate,
-        not_public: processed.isPrivate,
-      });
+      return res.json(refreshed);
     } catch (err: any) {
+      if (err instanceof HttpServiceError) {
+        return res.status(err.status).json({ error: err.message });
+      }
       console.error('/api/links/google/refresh error:', err);
       return res.status(500).json({ error: err.message || 'Internal server error' });
     }

@@ -2,7 +2,8 @@ import crypto from 'crypto';
 import express, { Router } from 'express';
 import { getSupabaseAdmin, requireOwnerAdmin, requireUser } from '../supabase';
 import { sleep } from '../gemini';
-import { processTelegramUpdate } from './bot';
+import { processTelegramBufferedBatch, processTelegramUpdate } from './bot';
+import { isForwardedMessage } from './media';
 import { callTelegramApi, getBotInfoCached } from './rawApi';
 import { cleanupOldUpdates, flushTelegramOutbox } from './outbox';
 
@@ -120,6 +121,45 @@ export function createTelegramRouter(): Router {
         update?.callback_query?.message?.chat?.id ??
         null;
       const chatId = typeof rawChatId === 'number' && Number.isFinite(rawChatId) ? rawChatId : null;
+
+      // Cloud Run buffering for albums (media_group_id) and forwarded messages (forward_origin)
+      // Insert & wait OUTSIDE tg_chat_locks so concurrent updates in the group are never blocked
+      const incomingMsg = update?.message;
+      const isPrivateMsg = incomingMsg?.chat?.type === 'private' && chatId !== null;
+      let bufferSpec: { kind: 'album' | 'forward'; groupKey: string; waitMs: number } | null = null;
+      if (isPrivateMsg) {
+        if (incomingMsg.media_group_id) {
+          const parsedAlbumWait = Number(process.env.TELEGRAM_ALBUM_WAIT_MS);
+          bufferSpec = {
+            kind: 'album',
+            groupKey: `album:${chatId}:${String(incomingMsg.media_group_id)}`,
+            waitMs: Number.isFinite(parsedAlbumWait) && parsedAlbumWait >= 0 ? parsedAlbumWait : 1500,
+          };
+        } else if (isForwardedMessage(incomingMsg)) {
+          const parsedFwdWait = Number(process.env.TELEGRAM_FORWARD_WAIT_MS);
+          bufferSpec = {
+            kind: 'forward',
+            groupKey: `fwd:${chatId}`,
+            waitMs: Number.isFinite(parsedFwdWait) && parsedFwdWait >= 0 ? parsedFwdWait : 2000,
+          };
+        }
+      }
+
+      if (bufferSpec && chatId !== null) {
+        const { error: bufErr } = await supabase.from('tg_media_buffer').insert({
+          group_key: bufferSpec.groupKey,
+          chat_id: chatId,
+          kind: bufferSpec.kind,
+          payload: update,
+        });
+        if (bufErr) {
+          console.warn('tg_media_buffer insert warning (falling back):', bufErr.message);
+          bufferSpec = null;
+        } else if (bufferSpec.waitMs > 0) {
+          await sleep(bufferSpec.waitMs);
+        }
+      }
+
       const lockToken = crypto.randomUUID();
       let lockAcquired = false;
 
@@ -132,7 +172,48 @@ export function createTelegramRouter(): Router {
       }
 
       try {
-        await processTelegramUpdate(update);
+        if (bufferSpec && chatId !== null) {
+          const { data: claimedRows, error: claimErr } = await supabase
+            .from('tg_media_buffer')
+            .update({ processed_at: new Date().toISOString() })
+            .eq('group_key', bufferSpec.groupKey)
+            .is('processed_at', null)
+            .select('*');
+
+          if (claimErr) {
+            console.warn('tg_media_buffer claim warning (falling back):', claimErr.message);
+            await processTelegramUpdate(update);
+          } else if (Array.isArray(claimedRows) && claimedRows.length > 0) {
+            const orderedUpdates = claimedRows
+              .slice()
+              .sort(
+                (a: any, b: any) =>
+                  (Number(a?.payload?.message?.message_id) || 0) -
+                  (Number(b?.payload?.message?.message_id) || 0)
+              )
+              .map((r: any) => r.payload)
+              .filter(Boolean);
+
+            await processTelegramBufferedBatch({
+              kind: bufferSpec.kind,
+              chatId,
+              updates: orderedUpdates.length > 0 ? orderedUpdates : [update],
+            });
+          } else {
+            // Another concurrent webhook already claimed and processed this group
+            await supabase
+              .from('tg_updates')
+              .update({
+                status: 'done',
+                finished_at: new Date().toISOString(),
+              })
+              .eq('update_id', updateId);
+            return res.status(200).json({ ok: true, buffered: true });
+          }
+        } else {
+          await processTelegramUpdate(update);
+        }
+
         await supabase
           .from('tg_updates')
           .update({

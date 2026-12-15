@@ -50,6 +50,8 @@ export interface TelegramDmTurnResult {
   ambiguousKind?: 'room' | 'card';
   ambiguousQuery?: string;
   userTimezone?: string;
+  cardCreated?: boolean;
+  newCardId?: string | null;
 }
 
 export async function getUserTimezone(userId: string): Promise<string> {
@@ -158,6 +160,12 @@ export async function runTelegramDmTurn(params: {
   forcedRoomId?: string | null;
   forcedCardId?: string | null;
   skipUserMessagePersist?: boolean;
+  isVoiceInput?: boolean;
+  forwardedUntrusted?: boolean;
+  attachmentUrl?: string | null;
+  attachmentContentType?: string | null;
+  attachmentDescription?: string | null;
+  attachmentStoragePath?: string | null;
   lang: ServerLang;
 }): Promise<TelegramDmTurnResult> {
   const {
@@ -170,6 +178,12 @@ export async function runTelegramDmTurn(params: {
     forcedRoomId,
     forcedCardId,
     skipUserMessagePersist,
+    isVoiceInput,
+    forwardedUntrusted,
+    attachmentUrl,
+    attachmentContentType,
+    attachmentDescription,
+    attachmentStoragePath,
     lang,
   } = params;
 
@@ -269,6 +283,10 @@ export async function runTelegramDmTurn(params: {
     user: { id: userId },
     roomId: resolvedRoomId,
     message: messageText,
+    attachment_url: attachmentUrl ?? null,
+    attachment_content_type: attachmentContentType ?? null,
+    attachment_description: attachmentDescription ?? null,
+    attachment_storage_path: attachmentStoragePath ?? null,
     channel: 'telegram',
     dmPersonalMode: true,
     skipAgentMessagesPersistence: true,
@@ -276,6 +294,8 @@ export async function runTelegramDmTurn(params: {
     accessibleRooms,
     userTimezone,
     focusedCardId: resolvedCardId,
+    isVoiceInput: Boolean(isVoiceInput),
+    forwardedUntrusted: Boolean(forwardedUntrusted),
   });
 
   const payload = agentRes.payload;
@@ -329,6 +349,8 @@ export async function runTelegramDmTurn(params: {
     ambiguousKind: payload.ambiguousKind,
     ambiguousQuery: payload.ambiguousQuery,
     userTimezone,
+    cardCreated: Boolean(payload.cardCreated),
+    newCardId: payload.newCardId || null,
   };
 }
 

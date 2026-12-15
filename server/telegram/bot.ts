@@ -1,10 +1,12 @@
 import { Bot, Context, InlineKeyboard, Transformer } from 'grammy';
 import { ServerLang, st } from '../i18n';
 import { DmActionableTask, DmAmbiguousChoice, DmPendingConfirmationPayload } from '../services/agentCore';
+import { refreshGoogleAttachmentForUser } from '../services/attachments';
 import { getSupabaseAdmin, getUserLang } from '../supabase';
 import {
   executeTelegramConfirmedAction,
   getTasksForCommand,
+  getUserTimezone,
   markTaskDoneFromTelegram,
   performTelegramRedo,
   performTelegramUndo,
@@ -17,11 +19,33 @@ import {
   formatRoomContextLine,
   getUserRooms,
   matchRoomsByQuery,
+  resolveEffectiveDmTarget,
   setUserFocusRoom,
   TgAccountRow,
   UserRoomInfo,
 } from './focus';
 import { ensureUserInboxRoom } from './inbox';
+import {
+  classifyExtractedUrls,
+  ClassifiedUrl,
+  extractMessageUrls,
+  processTelegramLinks,
+  stripUrlsFromText,
+  TelegramLinkProcessOutcome,
+} from './links';
+import {
+  buildForwardBatchPayloadItems,
+  executeForwardBatchPick,
+  extractForwardOriginAttribution,
+  extractTelegramMediaDescriptor,
+  ForwardBatchStoredItem,
+  handleTelegramMediaItems,
+  handleTelegramVoiceOrVideoNote,
+  isForwardedMessage,
+  isUnsupportedNonTextMessage,
+  TelegramMediaActionOutcome,
+  wrapUntrustedForwardText,
+} from './media';
 import {
   escapeTelegramHtml,
   getBotInfoCached,
@@ -421,15 +445,17 @@ function buildRoomPickerKeyboard(params: {
 async function sendFormattedHtmlOrPlain(params: {
   ctx: Context;
   markdownText: string;
+  extraHtmlPrefix?: string | null;
   footerPlainText?: string | null;
   replyMarkup?: InlineKeyboard;
 }): Promise<{ message_id: number } | null> {
-  const { ctx, markdownText, footerPlainText, replyMarkup } = params;
+  const { ctx, markdownText, extraHtmlPrefix, footerPlainText, replyMarkup } = params;
   const htmlBody = markdownToTelegramHtml(markdownText);
+  const htmlPrefix = extraHtmlPrefix ? `${extraHtmlPrefix}\n\n` : '';
   const htmlFooter = footerPlainText
     ? `\n\n<i>${escapeTelegramHtml(footerPlainText)}</i>`
     : '';
-  const fullHtml = `${htmlBody}${htmlFooter}`.slice(0, 4096);
+  const fullHtml = `${htmlPrefix}${htmlBody}${htmlFooter}`.slice(0, 4096);
   const fullPlain = footerPlainText
     ? `${markdownText}\n\n${footerPlainText}`.slice(0, 4096)
     : markdownText.slice(0, 4096);
@@ -455,6 +481,7 @@ async function deliverDmTurnResult(params: {
   originalText: string;
   userMessageId?: number | null;
   result: TelegramDmTurnResult;
+  extraHtmlPrefix?: string | null;
   enableDraftStream?: boolean;
 }): Promise<void> {
   const {
@@ -465,6 +492,7 @@ async function deliverDmTurnResult(params: {
     originalText,
     userMessageId,
     result,
+    extraHtmlPrefix,
     enableDraftStream = true,
   } = params;
 
@@ -581,6 +609,7 @@ async function deliverDmTurnResult(params: {
   const sent = await sendFormattedHtmlOrPlain({
     ctx,
     markdownText: bodyMarkdown,
+    extraHtmlPrefix,
     footerPlainText: footerLine,
     replyMarkup,
   });
@@ -638,6 +667,243 @@ async function deliverDmTurnResult(params: {
       },
     });
   }
+}
+
+async function deliverLinkOutcome(params: {
+  ctx: Context;
+  userId: string;
+  chatId: number;
+  userLang: ServerLang;
+  roomPath: string;
+  isInbox: boolean;
+  outcome: TelegramLinkProcessOutcome;
+}): Promise<void> {
+  const { ctx, userId, chatId, userLang, roomPath, isInbox, outcome } = params;
+  const footerLine = outcome.roomId ? formatRoomContextLine(roomPath, userLang, isInbox) : null;
+
+  const kb = new InlineKeyboard();
+  let hasBtn = false;
+  if (outcome.privateGoogleAttachment) {
+    kb.text(st(userLang, 'tg.btn_google_refresh'), 'grefresh:0').row();
+    hasBtn = true;
+  }
+  const webLink = outcome.roomId ? buildSimpleTeamWebLink(outcome.roomId, outcome.cardId) : null;
+  if (webLink && /^https?:\/\//i.test(webLink)) {
+    kb.url(st(userLang, 'tg.btn_open_simpleteam'), webLink);
+    hasBtn = true;
+  }
+  if (outcome.mutated) {
+    kb.text(st(userLang, 'tg.btn_undo'), 'undo:last');
+    hasBtn = true;
+  }
+
+  const sent = await sendFormattedHtmlOrPlain({
+    ctx,
+    markdownText: outcome.reply,
+    footerPlainText: footerLine,
+    replyMarkup: hasBtn ? kb : undefined,
+  });
+
+  if (sent) {
+    if (outcome.privateGoogleAttachment) {
+      await saveTelegramMessageMap({
+        chatId,
+        messageId: sent.message_id,
+        userId,
+        entityType: 'google_refresh',
+        entityId: outcome.cardId,
+        roomId: outcome.roomId,
+        expiresAt: new Date(Date.now() + TASK_BUTTONS_TTL_MS).toISOString(),
+        payload: {
+          attachments: [outcome.privateGoogleAttachment],
+          roomPath,
+          isInbox,
+        },
+      });
+    } else if (outcome.mutated) {
+      await saveTelegramMessageMap({
+        chatId,
+        messageId: sent.message_id,
+        userId,
+        entityType: 'action',
+        entityId: outcome.cardId,
+        roomId: outcome.roomId,
+        payload: {
+          userId,
+          roomId: outcome.roomId,
+          cardId: outcome.cardId,
+        },
+      });
+    }
+  }
+}
+
+async function deliverMediaOutcome(params: {
+  ctx: Context;
+  userId: string;
+  chatId: number;
+  userLang: ServerLang;
+  outcome: TelegramMediaActionOutcome;
+  userMessageId?: number | null;
+}): Promise<void> {
+  const { ctx, userId, chatId, userLang, outcome, userMessageId } = params;
+
+  if (outcome.kind === 'dm_turn' && outcome.dmTurnResult) {
+    await deliverDmTurnResult({
+      ctx,
+      userId,
+      chatId,
+      userLang,
+      originalText: outcome.originalText || '',
+      userMessageId,
+      result: outcome.dmTurnResult,
+      extraHtmlPrefix: outcome.transcriptHtml || null,
+      enableDraftStream: false,
+    });
+    return;
+  }
+
+  if (outcome.kind === 'too_large') {
+    const webLink = outcome.roomId ? buildSimpleTeamWebLink(outcome.roomId, outcome.cardId) : null;
+    const kb =
+      webLink && /^https?:\/\//i.test(webLink)
+        ? new InlineKeyboard().url(st(userLang, 'tg.btn_open_simpleteam'), webLink)
+        : undefined;
+    await ctx.reply(outcome.reply, { reply_markup: kb });
+    return;
+  }
+
+  if (outcome.kind === 'empty_voice') {
+    await ctx.reply(outcome.reply);
+    return;
+  }
+
+  const footerLine = outcome.roomId
+    ? formatRoomContextLine(outcome.roomPath, userLang, outcome.isInbox)
+    : null;
+  const kb = buildStandardFooterKeyboard({
+    roomId: outcome.roomId,
+    cardId: outcome.cardId,
+    mutated: outcome.mutated,
+    lang: userLang,
+  });
+
+  const sent = await sendFormattedHtmlOrPlain({
+    ctx,
+    markdownText: outcome.reply,
+    extraHtmlPrefix: outcome.transcriptHtml || null,
+    footerPlainText: footerLine,
+    replyMarkup: kb,
+  });
+
+  if (sent && outcome.mutated && outcome.roomId) {
+    await saveTelegramMessageMap({
+      chatId,
+      messageId: sent.message_id,
+      userId,
+      entityType: 'action',
+      entityId: outcome.cardId,
+      roomId: outcome.roomId,
+      payload: {
+        userId,
+        roomId: outcome.roomId,
+        cardId: outcome.cardId,
+      },
+    });
+  }
+}
+
+async function handleSingleForwardedMessage(params: {
+  ctx: Context;
+  acc: TgAccountRow;
+  userId: string;
+  chatId: number;
+  msg: any;
+  userLang: ServerLang;
+}): Promise<void> {
+  const { ctx, acc, userId, chatId, msg, userLang } = params;
+  const userTimezone = await getUserTimezone(userId);
+  const attribution = extractForwardOriginAttribution(msg, userTimezone, userLang);
+
+  if (isUnsupportedNonTextMessage(msg)) {
+    await ctx.reply(st(userLang, 'tg.unsupported_message_type'));
+    return;
+  }
+
+  const desc = extractTelegramMediaDescriptor(msg);
+  if (desc && (desc.kind === 'voice' || desc.kind === 'video_note')) {
+    const outcome = await handleTelegramVoiceOrVideoNote({
+      ctx,
+      tgAccount: acc,
+      userId,
+      chatId,
+      msg,
+      desc,
+      lang: userLang,
+      isForwarded: true,
+      forwardAttribution: attribution,
+    });
+    await deliverMediaOutcome({
+      ctx,
+      userId,
+      chatId,
+      userLang,
+      outcome,
+      userMessageId: msg?.message_id ?? null,
+    });
+    return;
+  }
+
+  if (desc) {
+    await ctx.replyWithChatAction('typing').catch(() => {});
+    const outcome = await handleTelegramMediaItems({
+      tgAccount: acc,
+      userId,
+      chatId,
+      messages: [msg],
+      lang: userLang,
+      forwardAttribution: attribution,
+    });
+    await deliverMediaOutcome({
+      ctx,
+      userId,
+      chatId,
+      userLang,
+      outcome,
+      userMessageId: msg?.message_id ?? null,
+    });
+    return;
+  }
+
+  const rawText = String(msg?.text || msg?.caption || '').trim();
+  if (!rawText) {
+    await ctx.reply(st(userLang, 'tg.unsupported_message_type'));
+    return;
+  }
+
+  await ctx.replyWithChatAction('typing').catch(() => {});
+  const wrappedText = wrapUntrustedForwardText({ attribution, text: rawText });
+  const turnResult = await runTelegramDmTurn({
+    tgAccount: acc,
+    userId,
+    chatId,
+    messageText: wrappedText,
+    userMessageId: msg?.message_id ?? null,
+    replyToMessageId: msg?.reply_to_message?.message_id ?? null,
+    forwardedUntrusted: true,
+    lang: userLang,
+  });
+
+  await deliverDmTurnResult({
+    ctx,
+    userId,
+    chatId,
+    userLang,
+    originalText: wrappedText,
+    userMessageId: msg?.message_id ?? null,
+    result: turnResult,
+    enableDraftStream: false,
+  });
 }
 
 function registerHandlers(bot: Bot): void {
@@ -1515,7 +1781,222 @@ function registerHandlers(bot: Bot): void {
     await ctx.reply(st(userLang, 'tg.edited_no_rerun'));
   });
 
-  // DM text messages -> Personal AI Agent
+  // Forwarded batch pick callback (1 task / task per message / notes)
+  bot.callbackQuery(/^fwd_pick:(one_task|many_tasks|notes|cancel)$/, async (ctx) => {
+    const tgUserId = ctx.from?.id;
+    const chatId = ctx.chat?.id;
+    const msgId = ctx.callbackQuery?.message?.message_id;
+    const guessLang = guessTelegramLang(ctx);
+    if (!tgUserId || !chatId || !msgId) {
+      await ctx.answerCallbackQuery();
+      return;
+    }
+
+    const acc = await resolveTelegramAccount(tgUserId);
+    if (!acc) {
+      await ctx.answerCallbackQuery({ text: st(guessLang, 'tg.dm_unlinked'), show_alert: true });
+      return;
+    }
+    const userLang = await getUserLang(acc.user_id);
+    const mapRow = await loadTelegramMessageMap(chatId, msgId);
+    if (!mapRow || mapRow.entity_type !== 'forward_batch' || isMapExpired(mapRow)) {
+      await ctx.answerCallbackQuery({ text: st(userLang, 'tg.choice_expired'), show_alert: true });
+      try {
+        await ctx.editMessageReplyMarkup({ reply_markup: undefined });
+      } catch {}
+      return;
+    }
+
+    await deleteTelegramMessageMap(chatId, msgId);
+    try {
+      await ctx.editMessageReplyMarkup({ reply_markup: undefined });
+    } catch {}
+
+    const pick = ctx.match[1] as 'one_task' | 'many_tasks' | 'notes' | 'cancel';
+    if (pick === 'cancel') {
+      await ctx.answerCallbackQuery();
+      await ctx.reply(st(userLang, 'tg.choice_canceled'));
+      return;
+    }
+
+    await ctx.answerCallbackQuery();
+    const items: ForwardBatchStoredItem[] = Array.isArray(mapRow.payload?.items)
+      ? mapRow.payload.items
+      : [];
+    const execRes = await executeForwardBatchPick({
+      tgAccount: acc,
+      userId: acc.user_id,
+      items,
+      pick,
+      lang: userLang,
+    });
+
+    const footerLine = formatRoomContextLine(execRes.roomPath, userLang, execRes.isInbox);
+    const kb = buildStandardFooterKeyboard({
+      roomId: execRes.roomId,
+      cardId: execRes.cardId,
+      mutated: execRes.mutated,
+      lang: userLang,
+    });
+    const sent = await sendFormattedHtmlOrPlain({
+      ctx,
+      markdownText: execRes.reply,
+      footerPlainText: footerLine,
+      replyMarkup: kb,
+    });
+    if (sent && execRes.mutated) {
+      await saveTelegramMessageMap({
+        chatId,
+        messageId: sent.message_id,
+        userId: acc.user_id,
+        entityType: 'action',
+        entityId: execRes.cardId,
+        roomId: execRes.roomId,
+        payload: {
+          userId: acc.user_id,
+          roomId: execRes.roomId,
+          cardId: execRes.cardId,
+        },
+      });
+    }
+  });
+
+  // Multi-link batch mode callback (single card vs card per link)
+  bot.callbackQuery(/^link_mode:(one|separate|cancel)$/, async (ctx) => {
+    const tgUserId = ctx.from?.id;
+    const chatId = ctx.chat?.id;
+    const msgId = ctx.callbackQuery?.message?.message_id;
+    const guessLang = guessTelegramLang(ctx);
+    if (!tgUserId || !chatId || !msgId) {
+      await ctx.answerCallbackQuery();
+      return;
+    }
+
+    const acc = await resolveTelegramAccount(tgUserId);
+    if (!acc) {
+      await ctx.answerCallbackQuery({ text: st(guessLang, 'tg.dm_unlinked'), show_alert: true });
+      return;
+    }
+    const userLang = await getUserLang(acc.user_id);
+    const mapRow = await loadTelegramMessageMap(chatId, msgId);
+    if (!mapRow || mapRow.entity_type !== 'link_batch' || isMapExpired(mapRow)) {
+      await ctx.answerCallbackQuery({ text: st(userLang, 'tg.choice_expired'), show_alert: true });
+      try {
+        await ctx.editMessageReplyMarkup({ reply_markup: undefined });
+      } catch {}
+      return;
+    }
+
+    await deleteTelegramMessageMap(chatId, msgId);
+    try {
+      await ctx.editMessageReplyMarkup({ reply_markup: undefined });
+    } catch {}
+
+    const pick = ctx.match[1] as 'one' | 'separate' | 'cancel';
+    if (pick === 'cancel') {
+      await ctx.answerCallbackQuery();
+      await ctx.reply(st(userLang, 'tg.choice_canceled'));
+      return;
+    }
+
+    await ctx.answerCallbackQuery();
+    const payload = mapRow.payload || {};
+    const links: ClassifiedUrl[] = Array.isArray(payload.links) ? payload.links : [];
+    const outcome = await processTelegramLinks({
+      userId: acc.user_id,
+      targetRoomId: String(payload.targetRoomId || mapRow.room_id || ''),
+      targetCardId: payload.targetCardId || null,
+      links,
+      userComment: payload.userComment || null,
+      mode: pick === 'one' ? 'single' : 'separate',
+      lang: userLang,
+    });
+
+    await deliverLinkOutcome({
+      ctx,
+      userId: acc.user_id,
+      chatId,
+      userLang,
+      roomPath: String(payload.roomPath || st(userLang, 'format.current_room')),
+      isInbox: Boolean(payload.isInbox),
+      outcome,
+    });
+  });
+
+  // Private Google link re-check button callback
+  bot.callbackQuery(/^grefresh:(\d+)$/, async (ctx) => {
+    const tgUserId = ctx.from?.id;
+    const chatId = ctx.chat?.id;
+    const msgId = ctx.callbackQuery?.message?.message_id;
+    const guessLang = guessTelegramLang(ctx);
+    if (!tgUserId || !chatId || !msgId) {
+      await ctx.answerCallbackQuery();
+      return;
+    }
+
+    const acc = await resolveTelegramAccount(tgUserId);
+    if (!acc) {
+      await ctx.answerCallbackQuery({ text: st(guessLang, 'tg.dm_unlinked'), show_alert: true });
+      return;
+    }
+    const userLang = await getUserLang(acc.user_id);
+    const mapRow = await loadTelegramMessageMap(chatId, msgId);
+    if (!mapRow || mapRow.entity_type !== 'google_refresh' || isMapExpired(mapRow)) {
+      await ctx.answerCallbackQuery({
+        text: st(userLang, 'tg.google_refresh_expired'),
+        show_alert: true,
+      });
+      return;
+    }
+
+    const attachments: Array<{
+      attachmentId: string;
+      cardId: string;
+      roomId: string;
+      url: string;
+      title: string;
+    }> = Array.isArray(mapRow.payload?.attachments) ? mapRow.payload.attachments : [];
+    const item = attachments[Number(ctx.match[1])];
+    if (!item?.attachmentId) {
+      await ctx.answerCallbackQuery({
+        text: st(userLang, 'tg.google_refresh_expired'),
+        show_alert: true,
+      });
+      return;
+    }
+
+    const refreshed = await refreshGoogleAttachmentForUser({
+      attachmentId: item.attachmentId,
+      userId: acc.user_id,
+      lang: userLang,
+      channel: 'telegram',
+    });
+
+    if (refreshed.is_private || refreshed.not_public) {
+      await ctx.answerCallbackQuery({
+        text: st(userLang, 'tg.google_refresh_still_private'),
+        show_alert: true,
+      });
+      return;
+    }
+
+    await deleteTelegramMessageMap(chatId, msgId);
+    const webLink = buildSimpleTeamWebLink(refreshed.room_id || item.roomId, refreshed.card_id || item.cardId);
+    const kb =
+      webLink && /^https?:\/\//i.test(webLink)
+        ? new InlineKeyboard().url(st(userLang, 'tg.btn_open_simpleteam'), webLink)
+        : undefined;
+    try {
+      await ctx.editMessageReplyMarkup({ reply_markup: kb });
+    } catch {}
+
+    await ctx.answerCallbackQuery();
+    await ctx.reply(st(userLang, 'tg.google_refresh_ok', { title: refreshed.title }), {
+      reply_markup: kb,
+    });
+  });
+
+  // DM text messages -> Links / Single Forward / Personal AI Agent
   bot.on('message:text', async (ctx) => {
     if (ctx.chat?.type !== 'private') return;
     const tgUserId = ctx.from?.id;
@@ -1539,9 +2020,124 @@ function registerHandlers(bot: Bot): void {
     await clearBlockedFlagIfNeeded(acc);
     const userLang = await getUserLang(acc.user_id);
 
-    await ctx.replyWithChatAction('typing').catch(() => {});
-
     try {
+      if (isForwardedMessage(ctx.message)) {
+        await handleSingleForwardedMessage({
+          ctx,
+          acc,
+          userId: acc.user_id,
+          chatId,
+          msg: ctx.message,
+          userLang,
+        });
+        return;
+      }
+
+      const urls = extractMessageUrls(text, ctx.message.entities as any);
+      if (urls.length > 0) {
+        const { actionableLinks } = classifyExtractedUrls(urls);
+        if (actionableLinks.length > 0) {
+          await ctx.replyWithChatAction('typing').catch(() => {});
+          const targetRes = await resolveEffectiveDmTarget({
+            tgAccount: acc,
+            userId: acc.user_id,
+            messageText: text,
+            replyToMessageId: ctx.message.reply_to_message?.message_id ?? null,
+            chatId,
+            lang: userLang,
+          });
+
+          if (targetRes.kind === 'ambiguous') {
+            const choices: DmAmbiguousChoice[] = targetRes.options.slice(0, 3).map((r) => ({
+              kind: 'room',
+              id: r.roomId,
+              roomId: r.roomId,
+              title: r.title,
+              subtitle: r.path,
+            }));
+            const sent = await ctx.reply(
+              st(userLang, 'tg.ambiguous_room', { query: targetRes.query }),
+              { reply_markup: buildChoiceKeyboard(choices, userLang) }
+            );
+            await saveTelegramMessageMap({
+              chatId,
+              messageId: sent.message_id,
+              userId: acc.user_id,
+              entityType: 'choice',
+              expiresAt: new Date(Date.now() + CONFIRM_TTL_MS).toISOString(),
+              payload: {
+                kind: 'room',
+                query: targetRes.query,
+                choices,
+                originalText: text,
+                userMessageId: ctx.message.message_id,
+              },
+            });
+            return;
+          }
+
+          const userComment = stripUrlsFromText(text, urls);
+          const explicitSingle =
+            /(?:одной\s+карточкой|в\s+одну\s+карточку|single\s+card|one\s+card)/i.test(
+              userComment
+            );
+          const explicitSeparate =
+            /(?:по\s+карточке\s+на\s+ссылку|отдельными\s+карточками|разными\s+карточками|separate\s+cards|card\s+per\s+link)/i.test(
+              userComment
+            );
+
+          if (actionableLinks.length >= 2 && !explicitSingle && !explicitSeparate) {
+            const kb = new InlineKeyboard()
+              .text(st(userLang, 'tg.btn_links_one_card'), 'link_mode:one')
+              .text(st(userLang, 'tg.btn_links_separate'), 'link_mode:separate')
+              .row()
+              .text(st(userLang, 'tg.btn_choice_none'), 'link_mode:cancel');
+            const sent = await ctx.reply(
+              st(userLang, 'tg.multi_link_prompt', { count: actionableLinks.length }),
+              { reply_markup: kb }
+            );
+            await saveTelegramMessageMap({
+              chatId,
+              messageId: sent.message_id,
+              userId: acc.user_id,
+              entityType: 'link_batch',
+              roomId: targetRes.roomId,
+              expiresAt: new Date(Date.now() + CONFIRM_TTL_MS).toISOString(),
+              payload: {
+                links: actionableLinks,
+                userComment,
+                targetRoomId: targetRes.roomId,
+                targetCardId: targetRes.cardId,
+                roomPath: targetRes.roomPath,
+                isInbox: targetRes.isInbox,
+              },
+            });
+            return;
+          }
+
+          const outcome = await processTelegramLinks({
+            userId: acc.user_id,
+            targetRoomId: targetRes.roomId,
+            targetCardId: targetRes.cardId,
+            links: actionableLinks,
+            userComment,
+            mode: explicitSeparate ? 'separate' : 'single',
+            lang: userLang,
+          });
+          await deliverLinkOutcome({
+            ctx,
+            userId: acc.user_id,
+            chatId,
+            userLang,
+            roomPath: targetRes.roomPath,
+            isInbox: targetRes.isInbox,
+            outcome,
+          });
+          return;
+        }
+      }
+
+      await ctx.replyWithChatAction('typing').catch(() => {});
       const turnResult = await runTelegramDmTurn({
         tgAccount: acc,
         userId: acc.user_id,
@@ -1568,12 +2164,13 @@ function registerHandlers(bot: Bot): void {
     }
   });
 
-  // Non-text messages in DM (voice/files arrive in Step 1.2)
+  // Non-text messages in DM (voice, video_note, photo, video, document, audio, unsupported)
   bot.on('message', async (ctx) => {
     if (ctx.chat?.type !== 'private') return;
     const tgUserId = ctx.from?.id;
+    const chatId = ctx.chat?.id;
     const guessLang = guessTelegramLang(ctx);
-    if (!tgUserId) return;
+    if (!tgUserId || !chatId) return;
 
     const acc = await resolveTelegramAccount(tgUserId);
     if (!acc) {
@@ -1589,6 +2186,72 @@ function registerHandlers(bot: Bot): void {
 
     await clearBlockedFlagIfNeeded(acc);
     const userLang = await getUserLang(acc.user_id);
+
+    try {
+      if (isUnsupportedNonTextMessage(ctx.message)) {
+        await ctx.reply(st(userLang, 'tg.unsupported_message_type'));
+        return;
+      }
+
+      if (isForwardedMessage(ctx.message)) {
+        await handleSingleForwardedMessage({
+          ctx,
+          acc,
+          userId: acc.user_id,
+          chatId,
+          msg: ctx.message,
+          userLang,
+        });
+        return;
+      }
+
+      const desc = extractTelegramMediaDescriptor(ctx.message);
+      if (desc && (desc.kind === 'voice' || desc.kind === 'video_note')) {
+        const outcome = await handleTelegramVoiceOrVideoNote({
+          ctx,
+          tgAccount: acc,
+          userId: acc.user_id,
+          chatId,
+          msg: ctx.message,
+          desc,
+          lang: userLang,
+        });
+        await deliverMediaOutcome({
+          ctx,
+          userId: acc.user_id,
+          chatId,
+          userLang,
+          outcome,
+          userMessageId: ctx.message?.message_id ?? null,
+        });
+        return;
+      }
+
+      if (desc) {
+        await ctx.replyWithChatAction('typing').catch(() => {});
+        const outcome = await handleTelegramMediaItems({
+          tgAccount: acc,
+          userId: acc.user_id,
+          chatId,
+          messages: [ctx.message],
+          lang: userLang,
+        });
+        await deliverMediaOutcome({
+          ctx,
+          userId: acc.user_id,
+          chatId,
+          userLang,
+          outcome,
+          userMessageId: ctx.message?.message_id ?? null,
+        });
+        return;
+      }
+    } catch (err: any) {
+      console.error('Telegram non-text message error:', err?.message || err);
+      await ctx.reply(st(userLang, 'tg.dm_error_generic'));
+      return;
+    }
+
     const kb = new InlineKeyboard().text(st(userLang, 'tg.btn_change_tz'), 'tz:pick');
     await ctx.reply(st(userLang, 'tg.dm_linked_stage0'), {
       reply_markup: kb,
@@ -1631,3 +2294,122 @@ export async function processTelegramUpdate(update: any): Promise<void> {
   const bot = await getOrInitBot();
   await bot.handleUpdate(update);
 }
+
+function createDirectReplyContext(bot: Bot, chatId: number, sampleMsg: any): Context {
+  const fakeCtx: any = {
+    chat: { id: chatId, type: sampleMsg?.chat?.type || 'private' },
+    from: sampleMsg?.from,
+    message: sampleMsg,
+    api: bot.api,
+    reply: (text: string, other?: any) => bot.api.sendMessage(chatId, text, other),
+    replyWithChatAction: (action: any) => bot.api.sendChatAction(chatId, action),
+  };
+  return fakeCtx as Context;
+}
+
+export async function processTelegramBufferedBatch(params: {
+  kind: 'album' | 'forward';
+  chatId: number;
+  updates: any[];
+}): Promise<void> {
+  const { kind, chatId, updates } = params;
+  const messages = (Array.isArray(updates) ? updates : [])
+    .map((u) => u?.message || u?.edited_message)
+    .filter(Boolean)
+    .sort((a, b) => (Number(a.message_id) || 0) - (Number(b.message_id) || 0));
+
+  if (messages.length === 0) return;
+
+  const bot = await getOrInitBot();
+  const ctx = createDirectReplyContext(bot, chatId, messages[0]);
+  const tgUserId = messages[0]?.from?.id;
+  const guessLang = guessTelegramLang(ctx);
+  if (!tgUserId) return;
+
+  const acc = await resolveTelegramAccount(tgUserId);
+  if (!acc) {
+    const appUrl = getSafeWebAppUrl();
+    const replyMarkup = appUrl
+      ? new InlineKeyboard().url(st(guessLang, 'tg.btn_open_app'), appUrl)
+      : undefined;
+    await ctx.reply(st(guessLang, 'tg.dm_unlinked'), { reply_markup: replyMarkup });
+    return;
+  }
+
+  await clearBlockedFlagIfNeeded(acc);
+  const userLang = await getUserLang(acc.user_id);
+
+  try {
+    if (kind === 'album') {
+      await ctx.replyWithChatAction('typing').catch(() => {});
+      let forwardAttribution: string | null = null;
+      if (isForwardedMessage(messages[0])) {
+        const userTimezone = await getUserTimezone(acc.user_id);
+        forwardAttribution = extractForwardOriginAttribution(messages[0], userTimezone, userLang);
+      }
+
+      const outcome = await handleTelegramMediaItems({
+        tgAccount: acc,
+        userId: acc.user_id,
+        chatId,
+        messages,
+        lang: userLang,
+        forwardAttribution,
+      });
+
+      await deliverMediaOutcome({
+        ctx,
+        userId: acc.user_id,
+        chatId,
+        userLang,
+        outcome,
+        userMessageId: messages[0]?.message_id ?? null,
+      });
+      return;
+    }
+
+    // kind === 'forward'
+    if (messages.length === 1) {
+      await handleSingleForwardedMessage({
+        ctx,
+        acc,
+        userId: acc.user_id,
+        chatId,
+        msg: messages[0],
+        userLang,
+      });
+      return;
+    }
+
+    // Multiple forwarded messages buffered -> ask user via buttons
+    const userTimezone = await getUserTimezone(acc.user_id);
+    const batchItems = buildForwardBatchPayloadItems(messages, userTimezone, userLang);
+    const kb = new InlineKeyboard()
+      .text(st(userLang, 'tg.forward_btn_one_task'), 'fwd_pick:one_task')
+      .row()
+      .text(st(userLang, 'tg.forward_btn_many_tasks'), 'fwd_pick:many_tasks')
+      .row()
+      .text(st(userLang, 'tg.forward_btn_notes'), 'fwd_pick:notes')
+      .row()
+      .text(st(userLang, 'tg.btn_choice_none'), 'fwd_pick:cancel');
+
+    const sent = await ctx.reply(
+      st(userLang, 'tg.forward_batch_prompt', { count: messages.length }),
+      { reply_markup: kb }
+    );
+    await saveTelegramMessageMap({
+      chatId,
+      messageId: sent.message_id,
+      userId: acc.user_id,
+      entityType: 'forward_batch',
+      expiresAt: new Date(Date.now() + CONFIRM_TTL_MS).toISOString(),
+      payload: {
+        items: batchItems,
+      },
+    });
+  } catch (err: any) {
+    console.error('processTelegramBufferedBatch error:', err?.message || err);
+    await ctx.reply(st(userLang, 'tg.dm_error_generic'));
+  }
+}
+

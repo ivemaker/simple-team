@@ -22,6 +22,7 @@ vi.mock('../supabase', () => ({
 
 vi.mock('../telegram/bot', () => ({
   processTelegramUpdate: mockProcessTelegramUpdate,
+  processTelegramBufferedBatch: vi.fn(),
 }));
 
 vi.mock('../telegram/outbox', () => ({

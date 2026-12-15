@@ -303,3 +303,12 @@ export function formatDueDateForUser(
     month: 'short',
   }).format(dt);
 }
+
+export function formatLocalDateTimeFromEpoch(
+  epochSec: number,
+  rawTimeZone: string | null | undefined,
+  lang: ServerLang
+): string {
+  if (!Number.isFinite(epochSec)) return '';
+  return formatDueDateForUser(new Date(epochSec * 1000).toISOString(), true, rawTimeZone, lang);
+}

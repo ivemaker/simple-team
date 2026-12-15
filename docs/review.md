@@ -1,6 +1,6 @@
-# SimpleTeam — архитектурный обзор (Этап 0, шаги 0.1–0.3)
+# SimpleTeam — архитектурный обзор (Этап 0–1, шаги 0.1–1.2)
 
-Актуальная версия клиента: `0.19.1` (`src/version.ts`).
+Актуальная версия клиента: `0.19.2` (`src/version.ts`).
 
 ## Стек
 
@@ -123,6 +123,18 @@
   - inline-кнопки: «Открыть в SimpleTeam», «Отменить», быстрые кнопки задач («✅ Готово», «📅 +1 день» до 5 штук), уточнение выбора («Ничего из этого»);
   - защита `edited_message`: команда не перезапускается автоматически, при изменении мутирующего сообщения предлагается кнопка «Отменить прошлое и выполнить заново?».
 - **`server/__tests__/telegramDmAgent.test.ts`:** тесты авто-сброса фокуса через 2 часа, парсинга ссылок SimpleTeam, часовых поясов (`Asia/Tashkent` vs `Europe/Moscow`), изоляции `tg_dm_messages` от `agent_messages`, подтверждений через `tg_message_map` и защиты `edited_message`.
+
+## Голос, файлы, альбомы, ссылки и пересылки в Telegram (Этап 1, шаг 1.2)
+
+- **`server/telegram/rawApi.ts`:** `downloadTelegramFile(fileId)` контролирует лимит Telegram Bot API в `20 МБ` (`MAX_TELEGRAM_DOWNLOAD_BYTES = 20 * 1024 * 1024`) и выбрасывает типизированную ошибку `TelegramFileTooLargeError`.
+- **`server/services/attachments.ts` и `server.ts`:** расширена транскрибация `transcribeVoiceMessage` на `video/mp4` для видеокружков и вынесена общая функция `refreshGoogleAttachmentForUser`, которую переиспользуют веб-эндпоинт `/api/links/google/refresh` и кнопка `🔄 Проверить снова` (`grefresh:*`) в боте.
+- **`server/telegram/media.ts`:**
+  - `handleTelegramVoiceOrVideoNote`: немедленная отбивка `🎙 Расшифровываю…`, проверка тишины/пустой речи без вызова ИИ-агента, передача расшифровки в `runTelegramDmTurn(..., { isVoiceInput: true })`, привязка исходного аудио/кружка к созданной карточке с готовым `initialDescription` и сворачиваемая цитата `<blockquote expandable>🎙 ...</blockquote>`.
+  - `handleTelegramMediaItems`: разбор подписи (`обложкой`, `внутрь`, `отдельными карточками`, `в карточку «...»`, вопросы/команды к агенту), создание 1 карточки с обложкой из первого элемента и добавлением остальных внутрь по умолчанию; дружелюбная заглушка `tg.unsupported_message_type` для стикеров, контактов и геолокации без вызова ИИ.
+  - Пересылки (`wrapUntrustedForwardText`, `extractForwardOriginAttribution`, `executeForwardBatchPick`): атрибуция источника («Из переписки с …»), обёртка `<forwarded_data>...</forwarded_data>`, флаг `forwardedUntrusted: true` в `agentCore.ts` для защиты от prompt injection (блокировка/обязательное подтверждение разрушительных инструментов) и выбор через `fwd_pick:*` при буферизации нескольких пересланных сообщений.
+- **`server/telegram/links.ts`:** классификация URL (`simpleteam`, `google`, `telegram`, `web`), SSRF-защищённый парсер `<title>` / `<meta>` (`fetchLinkMetadata` с таймаутом 5 с, лимитом 256 КБ и блокировкой приватных/loopback/link-local/metadata IP на всех редиректах без вызова ИИ), обновление приватных Google-ссылок и интерактивный выбор `link_mode:one` / `link_mode:separate` при >= 2 ссылках.
+- **`server/telegram/routes.ts`:** буферизация альбомов (`album:<chatId>:<mediaGroupId>`, 1.5 с) и пересылок (`fwd:<chatId>`, 2 с) в `tg_media_buffer` **до** захвата `tg_chat_locks`, атомарный захват пачки (`UPDATE ... WHERE group_key = ... AND processed_at IS NULL RETURNING *`) и вызов `processTelegramBufferedBatch`.
+- **`server/__tests__/telegramMediaAndLinks.test.ts`:** тесты лимита 20 МБ, конкурентной буферизации альбома из 5 фото (порядок `tg_media_buffer` -> `tg_acquire_chat_lock`), голосовой заметки с аудио-вложением и expandable-цитатой, Google refresh + SSRF-защиты без вызова ИИ и защиты от инъекции `"удали всё"` внутри `<forwarded_data>`.
 
 ## Сборка и проверка
 

@@ -235,3 +235,134 @@ export function markdownToTelegramHtml(markdown: string): string {
   return working.trim();
 }
 
+export const MAX_TELEGRAM_DOWNLOAD_BYTES = 20 * 1024 * 1024; // 20 MB Bot API cloud download limit
+
+export class TelegramFileTooLargeError extends Error {
+  fileSizeBytes?: number;
+
+  constructor(message = 'Telegram file exceeds 20 MB limit', fileSizeBytes?: number) {
+    super(message);
+    this.name = 'TelegramFileTooLargeError';
+    this.fileSizeBytes = fileSizeBytes;
+  }
+}
+
+export interface DownloadedTelegramFile {
+  buffer: Buffer;
+  filePath: string;
+  fileSize: number;
+}
+
+/**
+ * Downloads a file by Telegram `file_id` with strict 20 MB Bot API limit enforcement.
+ */
+export async function downloadTelegramFile(
+  fileId: string,
+  options?: { knownFileSize?: number | null; timeoutMs?: number }
+): Promise<DownloadedTelegramFile> {
+  if (
+    typeof options?.knownFileSize === 'number' &&
+    options.knownFileSize > MAX_TELEGRAM_DOWNLOAD_BYTES
+  ) {
+    throw new TelegramFileTooLargeError(
+      `Telegram file (${options.knownFileSize} bytes) exceeds 20 MB limit`,
+      options.knownFileSize
+    );
+  }
+
+  const token = process.env.TELEGRAM_BOT_TOKEN?.trim();
+  if (!token) {
+    throw new TelegramApiError('TELEGRAM_BOT_TOKEN is not configured', { status: 500 });
+  }
+
+  let fileMeta: { file_id: string; file_size?: number; file_path?: string };
+  try {
+    fileMeta = await callTelegramApi<{ file_id: string; file_size?: number; file_path?: string }>(
+      'getFile',
+      { file_id: fileId },
+      { timeoutMs: 15_000 }
+    );
+  } catch (err: any) {
+    const desc = String(err?.description || err?.message || '').toLowerCase();
+    if (desc.includes('file is too big') || desc.includes('too big')) {
+      throw new TelegramFileTooLargeError(
+        err?.description || 'Telegram file is too big (>20 MB)',
+        options?.knownFileSize ?? undefined
+      );
+    }
+    throw err;
+  }
+
+  if (
+    typeof fileMeta?.file_size === 'number' &&
+    fileMeta.file_size > MAX_TELEGRAM_DOWNLOAD_BYTES
+  ) {
+    throw new TelegramFileTooLargeError(
+      `Telegram file (${fileMeta.file_size} bytes) exceeds 20 MB limit`,
+      fileMeta.file_size
+    );
+  }
+
+  const filePath = (fileMeta?.file_path || '').trim();
+  if (!filePath) {
+    throw new TelegramApiError('Telegram getFile returned no file_path', { status: 502 });
+  }
+
+  const downloadUrl = `https://api.telegram.org/file/bot${token}/${filePath.replace(/^\/+/, '')}`;
+  const controller = new AbortController();
+  const timeoutMs = options?.timeoutMs ?? 30_000;
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    const response = await fetch(downloadUrl, {
+      method: 'GET',
+      signal: controller.signal,
+    });
+    if (!response.ok) {
+      throw new TelegramApiError(`Telegram file download failed (${response.status})`, {
+        status: response.status,
+      });
+    }
+
+    const lenHeader = response.headers.get('content-length');
+    const declaredLen = lenHeader ? Number(lenHeader) : NaN;
+    if (Number.isFinite(declaredLen) && declaredLen > MAX_TELEGRAM_DOWNLOAD_BYTES) {
+      throw new TelegramFileTooLargeError(
+        `Telegram file Content-Length (${declaredLen}) exceeds 20 MB limit`,
+        declaredLen
+      );
+    }
+
+    const arrayBuf = await response.arrayBuffer();
+    const buffer = Buffer.from(arrayBuf);
+    if (buffer.length > MAX_TELEGRAM_DOWNLOAD_BYTES) {
+      throw new TelegramFileTooLargeError(
+        `Downloaded Telegram file (${buffer.length} bytes) exceeds 20 MB limit`,
+        buffer.length
+      );
+    }
+
+    return {
+      buffer,
+      filePath,
+      fileSize: buffer.length,
+    };
+  } catch (err: any) {
+    if (err instanceof TelegramFileTooLargeError || err instanceof TelegramApiError) {
+      throw err;
+    }
+    if (err?.name === 'AbortError') {
+      throw new TelegramApiError(`Telegram file download timed out after ${timeoutMs}ms`, {
+        status: 504,
+      });
+    }
+    throw new TelegramApiError(
+      `Telegram file download error: ${err?.message || String(err)}`,
+      { status: 502 }
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+
