@@ -2836,8 +2836,11 @@ OPERATING RULES:
           return { error: st(userLang, 'sticker.locked_target', { title: stk?.title || '' }) };
         }
 
-        const patch: Record<string, any> = {};
+        const dbUpdate: Record<string, any> = {};
+        const stateBefore: Record<string, any> = {};
+        const stateAfter: Record<string, any> = {};
         let renamedNotice: string | null = null;
+        let desiredType: 'note' | 'task' | null = null;
 
         if (typeof args.title === 'string' && args.title.trim()) {
           const desiredTitle = args.title.trim();
@@ -2850,45 +2853,86 @@ OPERATING RULES:
           if (typeof nextTitle === 'string' && nextTitle.trim()) {
             finalTitle = nextTitle.trim();
           }
-          patch.title = finalTitle;
+          if (finalTitle !== card.title) {
+            dbUpdate.title = finalTitle;
+            stateBefore.title = card.title;
+            stateAfter.title = finalTitle;
+          }
           if (finalTitle !== desiredTitle) {
             renamedNotice = st(userLang, 'card.renamed_name_taken', { finalTitle, desiredTitle });
           }
         }
 
-        if (typeof args.body === 'string') patch.body = args.body;
-        if (args.type === 'note' || args.type === 'task') patch.type = args.type;
+        if (typeof args.body === 'string' && args.body !== (card.body ?? '')) {
+          dbUpdate.body = args.body;
+          dbUpdate.body_is_auto = false;
+          stateBefore.body = card.body ?? null;
+          stateAfter.body = args.body;
+        }
+        if (args.type === 'note' || args.type === 'task') {
+          desiredType = args.type;
+        }
         if (args.status === 'todo' || args.status === 'doing' || args.status === 'done') {
-          patch.status = args.status;
-          patch.type = 'task';
+          desiredType = 'task';
+          if (args.status !== card.status) {
+            dbUpdate.status = args.status;
+            stateBefore.status = card.status ?? null;
+            stateAfter.status = args.status;
+          }
         }
         if (args.assignee !== undefined) {
           const aRes = resolveAssignee(args.assignee, members, userLang);
           if (aRes.error) return { error: aRes.error };
           if (aRes.clear) {
-            patch.assignee_id = null;
+            if ((card.assignee_id ?? null) !== null) {
+              dbUpdate.assignee_id = null;
+              stateBefore.assignee_id = card.assignee_id ?? null;
+              stateAfter.assignee_id = null;
+            }
           } else if (aRes.member) {
-            patch.assignee_id = aRes.member.user_id;
-            patch.type = 'task';
+            desiredType = 'task';
+            if (aRes.member.user_id !== (card.assignee_id ?? null)) {
+              dbUpdate.assignee_id = aRes.member.user_id;
+              stateBefore.assignee_id = card.assignee_id ?? null;
+              stateAfter.assignee_id = aRes.member.user_id;
+            }
           }
         }
         if (args.start_at !== undefined) {
           if (args.start_at === null || args.start_at === 'none' || args.start_at === '') {
-            patch.start_at = null;
-            patch.has_start_time = false;
+            if ((card.start_at ?? null) !== null || Boolean(card.has_start_time)) {
+              dbUpdate.start_at = null;
+              dbUpdate.has_start_time = false;
+              stateBefore.start_at = card.start_at ?? null;
+              stateBefore.has_start_time = Boolean(card.has_start_time);
+              stateAfter.start_at = null;
+              stateAfter.has_start_time = false;
+            }
           } else {
             const parsed = parseAgentDateInput(args.start_at, userTimezone);
             if (parsed) {
-              patch.start_at = parsed.iso;
-              patch.has_start_time = parsed.hasTime;
-              patch.type = 'task';
+              desiredType = 'task';
+              if (parsed.iso !== (card.start_at ?? null) || parsed.hasTime !== Boolean(card.has_start_time)) {
+                dbUpdate.start_at = parsed.iso;
+                dbUpdate.has_start_time = parsed.hasTime;
+                stateBefore.start_at = card.start_at ?? null;
+                stateBefore.has_start_time = Boolean(card.has_start_time);
+                stateAfter.start_at = parsed.iso;
+                stateAfter.has_start_time = parsed.hasTime;
+              }
             }
           }
         }
         if (args.due_at !== undefined) {
           if (args.due_at === null || args.due_at === 'none' || args.due_at === '') {
-            patch.due_at = null;
-            patch.has_due_time = false;
+            if ((card.due_at ?? null) !== null || Boolean(card.has_due_time)) {
+              dbUpdate.due_at = null;
+              dbUpdate.has_due_time = false;
+              stateBefore.due_at = card.due_at ?? null;
+              stateBefore.has_due_time = Boolean(card.has_due_time);
+              stateAfter.due_at = null;
+              stateAfter.has_due_time = false;
+            }
           } else {
             const parsed = parseAgentDateInput(args.due_at, userTimezone);
             if (parsed) {
@@ -2905,16 +2949,21 @@ OPERATING RULES:
                   }),
                 };
               }
-              patch.due_at = parsed.iso;
-              patch.has_due_time = parsed.hasTime;
-              patch.type = 'task';
+              desiredType = 'task';
+              if (parsed.iso !== (card.due_at ?? null) || parsed.hasTime !== Boolean(card.has_due_time)) {
+                dbUpdate.due_at = parsed.iso;
+                dbUpdate.has_due_time = parsed.hasTime;
+                stateBefore.due_at = card.due_at ?? null;
+                stateBefore.has_due_time = Boolean(card.has_due_time);
+                stateAfter.due_at = parsed.iso;
+                stateAfter.has_due_time = parsed.hasTime;
+              }
             }
           }
         }
         if (args.label_name !== undefined) {
-          if (args.label_name === null || args.label_name === 'none' || args.label_name === '') {
-            patch.label_id = null;
-          } else {
+          let nextLabelId: string | null = null;
+          if (args.label_name !== null && args.label_name !== 'none' && args.label_name !== '') {
             const lbl = getLabelMatch(args.label_name, labelsList);
             if (!lbl) {
               return {
@@ -2924,29 +2973,62 @@ OPERATING RULES:
                 }),
               };
             }
-            patch.label_id = lbl.id;
+            nextLabelId = lbl.id;
+          }
+          if (nextLabelId !== (card.label_id ?? null)) {
+            dbUpdate.label_id = nextLabelId;
+            stateBefore.label_id = card.label_id ?? null;
+            stateAfter.label_id = nextLabelId;
           }
         }
 
-        if (Object.keys(patch).length === 0) {
+        if (desiredType && desiredType !== card.type) {
+          dbUpdate.type = desiredType;
+          stateBefore.type = card.type;
+          stateAfter.type = desiredType;
+          if (desiredType === 'task' && dbUpdate.status === undefined && !card.status) {
+            dbUpdate.status = 'todo';
+            stateBefore.status = card.status ?? null;
+            stateAfter.status = 'todo';
+          }
+        }
+
+        if (Object.keys(dbUpdate).length === 0) {
           return { message: st(userLang, 'action.no_changes_needed') };
         }
 
-        const { error: updErr } = await supabase.rpc('update_cards_fields', {
-          card_ids: [card.id],
-          patch,
-          requesting_user_id: userId,
-        });
+        dbUpdate.updated_at = new Date().toISOString();
+        const { error: updErr } = await supabase
+          .from('cards')
+          .update(dbUpdate)
+          .eq('id', card.id);
 
         if (updErr) {
-          return { error: st(userLang, 'card.update_failed', { title: card.title, message: updErr.message }) };
+          return {
+            error: st(userLang, 'card.update_failed', {
+              title: card.title,
+              message: dmPersonalMode ? translateServerDbError(updErr, userLang) : updErr.message,
+            }),
+          };
+        }
+
+        Object.assign(card, dbUpdate);
+        if (Object.keys(stateAfter).length > 0) {
+          await callLogActionRpc(supabase, channel, {
+            target_room_id: roomId,
+            p_action_type: 'update',
+            target_card_id: card.id,
+            p_before_state: stateBefore,
+            p_after_state: stateAfter,
+            p_user_id: userId,
+          });
         }
 
         void updateCardEmbedding(card.id, { userId, roomId, channel });
         responseFlags.cardUpdated = true;
         responseFlags.targetCardId = card.id;
         recordUsedCard(card);
-        return { message: renamedNotice || st(userLang, 'card.updated_single', { name: `«${patch.title || card.title}»` }) };
+        return { message: renamedNotice || st(userLang, 'card.updated_single', { name: `«${dbUpdate.title || card.title}»` }) };
       }
 
       case 'bulk_update_cards': {
@@ -3428,12 +3510,28 @@ OPERATING RULES:
         if (args.to_canvas) {
           const toMove = cards.filter((c) => Boolean(c.sticker_id) && !isCardLockedBySticker(c, cardIdx));
           if (toMove.length === 0) return { message: st(userLang, 'sticker.moved_already_canvas') };
-          const { error } = await supabase.rpc('update_cards_fields', {
-            card_ids: toMove.map((c) => c.id),
-            patch: { sticker_id: null },
+          const basePos = findNextFreePosition(combinedCards);
+          let nextX = basePos.x;
+          const baseY = basePos.y;
+          const moves = toMove.map((c) => {
+            const pos_x = nextX;
+            const pos_y = baseY;
+            nextX += Math.max(240, c.width || 240) + 24;
+            return { id: c.id, pos_x, pos_y, sticker_id: null as string | null };
+          });
+          const { error } = await supabase.rpc('move_cards', {
+            moves,
             requesting_user_id: userId,
           });
           if (error) return { error: st(userLang, 'sticker.move_failed', { message: error.message }) };
+          for (const mv of moves) {
+            const c = cardIdx.byId.get(mv.id);
+            if (c) {
+              c.pos_x = mv.pos_x;
+              c.pos_y = mv.pos_y;
+              c.sticker_id = null;
+            }
+          }
           responseFlags.cardUpdated = true;
           return { message: st(userLang, 'sticker.moved_to_canvas', { count: toMove.length }) };
         }
@@ -3443,21 +3541,45 @@ OPERATING RULES:
         if (stkRes.sticker.sticker_locked) {
           return { error: st(userLang, 'sticker.locked_target', { title: stkRes.sticker.title }) };
         }
-        const toMove = cards.filter((c) => c.sticker_id !== stkRes.sticker!.id && !isCardLockedBySticker(c, cardIdx));
+        const targetSticker = stkRes.sticker;
+        const toMove = cards.filter((c) => c.sticker_id !== targetSticker.id && !isCardLockedBySticker(c, cardIdx));
         if (toMove.length === 0) {
-          return { message: st(userLang, 'sticker.moved_already_there', { title: stkRes.sticker.title }) };
+          return { message: st(userLang, 'sticker.moved_already_there', { title: targetSticker.title }) };
         }
-        const { error } = await supabase.rpc('update_cards_fields', {
-          card_ids: toMove.map((c) => c.id),
-          patch: { sticker_id: stkRes.sticker.id },
+        const existingMembers = combinedCards.filter(
+          (c) => c.sticker_id === targetSticker.id && c.type !== 'sticker'
+        );
+        const innerX = Math.round((targetSticker.pos_x || 0) + 16);
+        let nextY =
+          existingMembers.length > 0
+            ? Math.round(
+                Math.max(...existingMembers.map((m) => (m.pos_y || 0) + (m.height || 80))) + 12
+              )
+            : Math.round((targetSticker.pos_y || 0) + 48);
+        const moves = toMove.map((c) => {
+          const pos_x = innerX;
+          const pos_y = nextY;
+          nextY += Math.max(80, c.height || 80) + 12;
+          return { id: c.id, pos_x, pos_y, sticker_id: targetSticker.id };
+        });
+        const { error } = await supabase.rpc('move_cards', {
+          moves,
           requesting_user_id: userId,
         });
         if (error) return { error: st(userLang, 'sticker.move_failed', { message: error.message }) };
+        for (const mv of moves) {
+          const c = cardIdx.byId.get(mv.id);
+          if (c) {
+            c.pos_x = mv.pos_x;
+            c.pos_y = mv.pos_y;
+            c.sticker_id = targetSticker.id;
+          }
+        }
         responseFlags.cardUpdated = true;
         return {
           message: st(userLang, 'sticker.moved_to_sticker', {
             count: toMove.length,
-            title: stkRes.sticker.title,
+            title: targetSticker.title,
           }),
         };
       }
@@ -3642,45 +3764,46 @@ OPERATING RULES:
         const { group, item } = fRes.resolved;
         if (!item.card_id) return { error: st(userLang, 'checklist.item_generic_not_found') };
 
-        const patch: Record<string, any> = {};
+        const itemPatch: Record<string, any> = {};
         const changeNotes: string[] = [];
+        let newTitle: string | null = null;
 
         if (typeof args.done === 'boolean') {
-          patch.status = args.done ? 'done' : 'todo';
+          itemPatch.status = args.done ? 'done' : 'todo';
           changeNotes.push(st(userLang, args.done ? 'format.marked_done' : 'format.unmarked'));
         }
         if (args.status === 'todo' || args.status === 'doing' || args.status === 'done') {
-          patch.status = args.status;
-          patch.type = 'task';
+          itemPatch.status = args.status;
+          itemPatch.type = 'task';
           changeNotes.push(st(userLang, 'format.status', { status: st(userLang, `format.${args.status}`) }));
         }
         if (typeof args.new_text === 'string' && args.new_text.trim()) {
-          patch.title = args.new_text.trim();
-          changeNotes.push(st(userLang, 'format.text', { text: patch.title }));
+          newTitle = args.new_text.trim();
+          changeNotes.push(st(userLang, 'format.text', { text: newTitle }));
         }
         if (args.assignee !== undefined) {
           const aRes = resolveAssignee(args.assignee, members, userLang);
           if (aRes.error) return { error: aRes.error };
           if (aRes.clear) {
-            patch.assignee_id = null;
+            itemPatch.assignee_id = null;
             changeNotes.push(st(userLang, 'format.assignee_removed'));
           } else if (aRes.member) {
-            patch.assignee_id = aRes.member.user_id;
-            patch.type = 'task';
+            itemPatch.assignee_id = aRes.member.user_id;
+            itemPatch.type = 'task';
             changeNotes.push(st(userLang, 'format.assignee', { email: aRes.member.email || aRes.member.nickname || '' }));
           }
         }
         if (args.due_at !== undefined) {
           const parsed = parseAgentDateInput(args.due_at, userTimezone);
           if (parsed) {
-            patch.due_at = parsed.iso;
-            patch.has_due_time = parsed.hasTime;
-            patch.type = 'task';
+            itemPatch.due_at = parsed.iso;
+            itemPatch.has_due_time = parsed.hasTime;
+            itemPatch.type = 'task';
             changeNotes.push(st(userLang, 'format.due', { date: parsed.iso.slice(0, 10) }));
           }
         }
 
-        if (Object.keys(patch).length === 0) {
+        if (Object.keys(itemPatch).length === 0 && !newTitle) {
           return {
             message: st(userLang, 'checklist.item_left_unchanged', {
               text: fRes.resolved.text,
@@ -3690,12 +3813,43 @@ OPERATING RULES:
           };
         }
 
-        const { error } = await supabase.rpc('update_cards_fields', {
-          card_ids: [item.card_id],
-          patch,
-          requesting_user_id: userId,
-        });
-        if (error) return { error: st(userLang, 'checklist.update_failed', { message: error.message }) };
+        if (Object.keys(itemPatch).length > 0) {
+          let { error } = await supabase.rpc('update_checklist_items', {
+            p_card_ids: [cRes.card.id],
+            p_item_ids: [item.id],
+            p_patch: itemPatch,
+            p_log_room: roomId,
+          });
+          if (error && error.code === 'PGRST202') {
+            const retryRes = await supabase.rpc('update_checklist_items', {
+              p_card_ids: [cRes.card.id],
+              p_item_ids: [item.id],
+              p_patch: itemPatch,
+              requesting_user_id: userId,
+              p_log_room: roomId,
+            });
+            error = retryRes.error;
+          }
+          if (error) return { error: st(userLang, 'checklist.update_failed', { message: error.message }) };
+        }
+
+        if (newTitle && newTitle !== fRes.resolved.text) {
+          const { error: titleErr } = await supabase
+            .from('cards')
+            .update({ title: newTitle, updated_at: new Date().toISOString() })
+            .eq('id', item.card_id);
+          if (titleErr) {
+            return { error: st(userLang, 'checklist.update_failed', { message: titleErr.message }) };
+          }
+          await callLogActionRpc(supabase, channel, {
+            target_room_id: roomId,
+            p_action_type: 'update',
+            target_card_id: item.card_id,
+            p_before_state: { title: fRes.resolved.text },
+            p_after_state: { title: newTitle },
+            p_user_id: userId,
+          });
+        }
 
         responseFlags.cardUpdated = true;
         responseFlags.targetCardId = cRes.card.id;
@@ -3757,23 +3911,42 @@ OPERATING RULES:
           finalTitle = uniqTitle.trim();
         }
 
+        const nowIso = new Date().toISOString();
         if (gRes.group.sticker_id) {
-          const { error } = await supabase.rpc('update_cards_fields', {
-            card_ids: [gRes.group.sticker_id],
-            patch: { title: finalTitle },
-            requesting_user_id: userId,
-          });
+          const { error } = await supabase
+            .from('cards')
+            .update({ title: finalTitle, updated_at: nowIso })
+            .eq('id', gRes.group.sticker_id);
           if (error) return { error: st(userLang, 'checklist.rename_list_failed', { message: error.message }) };
+          const stkCard = cardIdx.byId.get(gRes.group.sticker_id);
+          if (stkCard) stkCard.title = finalTitle;
+          await callLogActionRpc(supabase, channel, {
+            target_room_id: roomId,
+            p_action_type: 'update',
+            target_card_id: gRes.group.sticker_id,
+            p_before_state: { title: gRes.group.title },
+            p_after_state: { title: finalTitle },
+            p_user_id: userId,
+          });
         } else {
-          const updated = normalizeChecklist(cRes.card.checklist).map((g) =>
+          const beforeChecklist = cRes.card.checklist;
+          const updated = normalizeChecklist(beforeChecklist).map((g) =>
             g.id === gRes.group!.id ? { ...g, title: finalTitle } : g
           );
-          const { error } = await supabase.rpc('update_cards_fields', {
-            card_ids: [cRes.card.id],
-            patch: { checklist: updated },
-            requesting_user_id: userId,
-          });
+          const { error } = await supabase
+            .from('cards')
+            .update({ checklist: updated, updated_at: nowIso })
+            .eq('id', cRes.card.id);
           if (error) return { error: st(userLang, 'checklist.rename_list_failed', { message: error.message }) };
+          cRes.card.checklist = updated;
+          await callLogActionRpc(supabase, channel, {
+            target_room_id: roomId,
+            p_action_type: 'update',
+            target_card_id: cRes.card.id,
+            p_before_state: { checklist: beforeChecklist },
+            p_after_state: { checklist: updated },
+            p_user_id: userId,
+          });
         }
 
         responseFlags.cardUpdated = true;

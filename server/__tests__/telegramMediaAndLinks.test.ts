@@ -2289,7 +2289,9 @@ describe('Telegram Stage 1.2: Voice, Media Albums, Links, Refresh, SSRF & Forwar
     expect(parsedIntent.asTask).toBe(true);
     expect(parsedIntent.hasAgentQuestionOrCommand).toBe(true);
 
-    const updateCardsCalls: Array<{ card_ids: string[]; patch: Record<string, any> }> = [];
+    const updateCardsFieldsCalls: Array<{ card_ids: string[]; patch: Record<string, any> }> = [];
+    const cardsDirectUpdates: Array<{ id: string; patch: Record<string, any> }> = [];
+    const logActionCalls: Array<Record<string, any>> = [];
     const oldCard = {
       id: CARD_1_ID,
       room_id: ROOM_MKT_ID,
@@ -2326,7 +2328,11 @@ describe('Telegram Stage 1.2: Voice, Media Albums, Links, Refresh, SSRF & Forwar
           return { data: args.desired_title, error: null };
         }
         if (fn === 'update_cards_fields') {
-          updateCardsCalls.push({ card_ids: args.card_ids, patch: args.patch });
+          updateCardsFieldsCalls.push({ card_ids: args.card_ids, patch: args.patch });
+          return { error: null };
+        }
+        if (fn === 'log_action') {
+          logActionCalls.push(args);
           return { error: null };
         }
         return { data: null, error: null };
@@ -2364,6 +2370,12 @@ describe('Telegram Stage 1.2: Voice, Media Albums, Links, Refresh, SSRF & Forwar
                   error: null,
                 }),
               }),
+            }),
+            update: (patch: Record<string, any>) => ({
+              eq: async (_col: string, id: string) => {
+                cardsDirectUpdates.push({ id, patch });
+                return { error: null };
+              },
             }),
           };
         }
@@ -2488,15 +2500,501 @@ describe('Telegram Stage 1.2: Voice, Media Albums, Links, Refresh, SSRF & Forwar
       `Только что загруженная карточка с файлами имеет номер [K2] (id: ${CARD_2_ID}, название: «Референс персонажа»). Для её обновления ВСЕГДА передавай card_ref: "K2" или use_selection: true в update_card`
     );
 
-    expect(updateCardsCalls).toHaveLength(1);
-    expect(updateCardsCalls[0].card_ids).toEqual([CARD_2_ID]);
-    expect(updateCardsCalls[0].card_ids).not.toContain(CARD_1_ID);
-    expect(updateCardsCalls[0].patch).toMatchObject({
+    expect(updateCardsFieldsCalls).toHaveLength(0);
+    expect(cardsDirectUpdates).toHaveLength(1);
+    expect(cardsDirectUpdates[0].id).toBe(CARD_2_ID);
+    expect(cardsDirectUpdates[0].id).not.toBe(CARD_1_ID);
+    expect(cardsDirectUpdates[0].patch).toMatchObject({
       title: 'Смоделировать персонажа',
-      type: 'task',
-      status: 'todo',
+    });
+    expect(typeof cardsDirectUpdates[0].patch.updated_at).toBe('string');
+    expect(logActionCalls).toHaveLength(1);
+    expect(logActionCalls[0]).toMatchObject({
+      target_room_id: ROOM_MKT_ID,
+      p_action_type: 'update',
+      target_card_id: CARD_2_ID,
+      p_before_state: { title: 'Референс персонажа' },
+      p_after_state: { title: 'Смоделировать персонажа' },
+      p_user_id: 'user-focus-k2',
     });
     expect(outcome.payload.cardUpdated).toBe(true);
     expect(outcome.payload.targetCardId).toBe(CARD_2_ID);
   });
+
+  it('persists due_at, has_due_time, type=task, status, title, body, and assignee_id directly into cards + log_action without calling update_cards_fields (0.19.8)', async () => {
+    const updateCardsFieldsCalls: any[] = [];
+    const cardsDirectUpdates: Array<{ id: string; patch: Record<string, any> }> = [];
+    const logActionCalls: Array<Record<string, any>> = [];
+    const noteCard = {
+      id: CARD_1_ID,
+      room_id: ROOM_MKT_ID,
+      title: 'Черновик макета',
+      body: 'Старый текст',
+      body_is_auto: true,
+      type: 'note',
+      status: null,
+      assignee_id: null,
+      due_at: null,
+      has_due_time: false,
+      pos_x: 0,
+      pos_y: 0,
+      width: 300,
+      height: 180,
+      created_at: '2026-12-16T05:00:00.000Z',
+    };
+
+    mockGetSupabaseAdmin.mockImplementation(() => ({
+      rpc: async (fn: string, args: any) => {
+        if (fn === 'user_has_room_access') return { data: true, error: null };
+        if (fn === 'user_can_edit_room') return { data: true, error: null };
+        if (fn === 'get_room_members') {
+          return {
+            data: [{ user_id: 'member-oleg', email: 'oleg@simpleteam.app', nickname: 'Олег' }],
+            error: null,
+          };
+        }
+        if (fn === 'next_available_card_title') {
+          return { data: args.desired_title, error: null };
+        }
+        if (fn === 'card_max_allowed_due') {
+          return { data: null, error: null };
+        }
+        if (fn === 'update_cards_fields') {
+          updateCardsFieldsCalls.push(args);
+          return { error: null };
+        }
+        if (fn === 'log_action') {
+          logActionCalls.push(args);
+          return { error: null };
+        }
+        return { data: null, error: null };
+      },
+      from: (table: string) => {
+        if (table === 'rooms') {
+          return {
+            select: () => ({
+              eq: () => ({
+                maybeSingle: async () => ({
+                  data: { id: ROOM_MKT_ID, title: 'Маркетинг', parent_card_id: null },
+                  error: null,
+                }),
+              }),
+            }),
+          };
+        }
+        if (table === 'cards') {
+          return {
+            select: () => ({
+              eq: (_col: string, val: string) => ({
+                is: () => ({
+                  order: async () => ({
+                    data: val === ROOM_MKT_ID ? [noteCard] : [],
+                    error: null,
+                  }),
+                  maybeSingle: async () => ({
+                    data: val === CARD_1_ID ? noteCard : null,
+                    error: null,
+                  }),
+                }),
+                maybeSingle: async () => ({
+                  data: { title: 'Маркетинг', parent_card_id: null },
+                  error: null,
+                }),
+              }),
+            }),
+            update: (patch: Record<string, any>) => ({
+              eq: async (_col: string, id: string) => {
+                cardsDirectUpdates.push({ id, patch });
+                return { error: null };
+              },
+            }),
+          };
+        }
+        if (table === 'attachments') {
+          return { select: () => ({ in: () => ({ is: async () => ({ data: [], error: null }) }) }) };
+        }
+        if (table === 'labels' || table === 'room_labels') {
+          return { select: () => ({ or: () => ({ order: async () => ({ data: [], error: null }) }) }) };
+        }
+        if (table === 'app_knowledge') {
+          return { select: () => ({ order: async () => ({ data: [], error: null }) }) };
+        }
+        if (table === 'action_log') {
+          return { update: () => ({ eq: () => ({ eq: () => ({ gte: async () => ({ error: null }) }) }) }) };
+        }
+        return {
+          select: () => ({
+            eq: () => ({
+              is: () => ({ order: async () => ({ data: [], error: null }) }),
+              order: async () => ({ data: [], error: null }),
+            }),
+          }),
+        };
+      },
+    }));
+
+    const actualAgentCore = await vi.importActual<typeof import('../services/agentCore')>(
+      '../services/agentCore'
+    );
+    mockGenerateAgentReply
+      .mockResolvedValueOnce({
+        text: null,
+        functionCalls: [
+          {
+            name: 'update_card',
+            args: {
+              card_ref: 'K1',
+              title: 'Сделать 3D-персонажа',
+              body: 'Финальный рендер для лендинга',
+              status: 'doing',
+              due_at: '2026-12-21T18:00',
+              assignee: 'Олег',
+            },
+          },
+        ],
+        rawCandidate: {
+          role: 'model',
+          parts: [
+            {
+              functionCall: {
+                name: 'update_card',
+                args: {
+                  card_ref: 'K1',
+                  title: 'Сделать 3D-персонажа',
+                  body: 'Финальный рендер для лендинга',
+                  status: 'doing',
+                  due_at: '2026-12-21T18:00',
+                  assignee: 'Олег',
+                },
+              },
+            },
+          ],
+        },
+        usageMetadata: null,
+      })
+      .mockResolvedValueOnce({
+        text: 'Готово! Превратил карточку в задачу «Сделать 3D-персонажа» со сроком 21 декабря.',
+        functionCalls: [],
+        rawCandidate: {
+          role: 'model',
+          parts: [{ text: 'Готово! Превратил карточку в задачу «Сделать 3D-персонажа» со сроком 21 декабря.' }],
+        },
+        usageMetadata: null,
+      });
+
+    const outcome = await actualAgentCore.runRoomAgentTurn({
+      user: { id: 'user-0198-upd' },
+      roomId: ROOM_MKT_ID,
+      message: 'Сделай из заметки K1 задачу «Сделать 3D-персонажа» на Олега до 21.12 18:00 в работе',
+      channel: 'telegram',
+      dmPersonalMode: true,
+      skipAgentMessagesPersistence: true,
+      dmHistoryOverride: [],
+      userTimezone: 'Europe/Moscow',
+    });
+
+    expect(updateCardsFieldsCalls).toHaveLength(0);
+    expect(cardsDirectUpdates).toHaveLength(1);
+    expect(cardsDirectUpdates[0].id).toBe(CARD_1_ID);
+    expect(cardsDirectUpdates[0].patch).toMatchObject({
+      title: 'Сделать 3D-персонажа',
+      body: 'Финальный рендер для лендинга',
+      body_is_auto: false,
+      type: 'task',
+      status: 'doing',
+      assignee_id: 'member-oleg',
+      has_due_time: true,
+    });
+    expect(cardsDirectUpdates[0].patch.due_at).toMatch(/^2026-12-21T15:00:00/);
+    expect(typeof cardsDirectUpdates[0].patch.updated_at).toBe('string');
+
+    expect(logActionCalls).toHaveLength(1);
+    expect(logActionCalls[0]).toMatchObject({
+      target_room_id: ROOM_MKT_ID,
+      p_action_type: 'update',
+      target_card_id: CARD_1_ID,
+      p_user_id: 'user-0198-upd',
+      p_before_state: {
+        title: 'Черновик макета',
+        body: 'Старый текст',
+        type: 'note',
+        status: null,
+        assignee_id: null,
+        due_at: null,
+        has_due_time: false,
+      },
+      p_after_state: {
+        title: 'Сделать 3D-персонажа',
+        body: 'Финальный рендер для лендинга',
+        type: 'task',
+        status: 'doing',
+        assignee_id: 'member-oleg',
+        has_due_time: true,
+      },
+    });
+    expect(outcome.payload.cardUpdated).toBe(true);
+    expect(outcome.payload.targetCardId).toBe(CARD_1_ID);
+  });
+
+  it('uses move_cards, update_checklist_items, and direct cards.update for move_cards_to_sticker, update_checklist_item, and rename_checklist (0.19.8)', async () => {
+    const updateCardsFieldsCalls: any[] = [];
+    const moveCardsCalls: Array<{ moves: any[]; requesting_user_id: string }> = [];
+    const updateChecklistItemsCalls: Array<Record<string, any>> = [];
+    const cardsDirectUpdates: Array<{ id: string; patch: Record<string, any> }> = [];
+    const logActionCalls: Array<Record<string, any>> = [];
+
+    const stickerId = 'stk-sprint-1';
+    const childItemCardId = 'child-item-card-1';
+    const roomCards = [
+      {
+        id: stickerId,
+        room_id: ROOM_MKT_ID,
+        title: 'Спринт',
+        type: 'sticker',
+        sticker_locked: false,
+        pos_x: 500,
+        pos_y: 100,
+        width: 340,
+        height: 400,
+        created_at: '2026-12-10T10:00:00.000Z',
+      },
+      {
+        id: CARD_1_ID,
+        room_id: ROOM_MKT_ID,
+        title: 'Чеклист релиза',
+        type: 'note',
+        sticker_id: null,
+        pos_x: 0,
+        pos_y: 0,
+        width: 280,
+        height: 140,
+        created_at: '2026-12-15T10:00:00.000Z',
+        checklist: [
+          {
+            id: 'list-1',
+            title: 'План запуска',
+            sticker_id: null,
+            items: [
+              { id: 'item-1', card_id: childItemCardId, text: 'Проверить деплой', done: false },
+            ],
+          },
+        ],
+      },
+    ];
+    const childItemCard = {
+      id: childItemCardId,
+      room_id: ROOM_MKT_ID,
+      title: 'Проверить деплой',
+      type: 'task',
+      status: 'todo',
+      assignee_id: null,
+      due_at: null,
+      has_due_time: false,
+      sticker_id: null,
+    };
+
+    mockGetSupabaseAdmin.mockImplementation(() => ({
+      rpc: async (fn: string, args: any) => {
+        if (fn === 'user_has_room_access') return { data: true, error: null };
+        if (fn === 'user_can_edit_room') return { data: true, error: null };
+        if (fn === 'get_room_members') return { data: [], error: null };
+        if (fn === 'next_available_checklist_title') {
+          return { data: args.desired_title, error: null };
+        }
+        if (fn === 'update_cards_fields') {
+          updateCardsFieldsCalls.push(args);
+          return { error: null };
+        }
+        if (fn === 'move_cards') {
+          moveCardsCalls.push(args);
+          return { error: null };
+        }
+        if (fn === 'update_checklist_items') {
+          updateChecklistItemsCalls.push(args);
+          return { error: null };
+        }
+        if (fn === 'log_action') {
+          logActionCalls.push(args);
+          return { error: null };
+        }
+        return { data: null, error: null };
+      },
+      from: (table: string) => {
+        if (table === 'rooms') {
+          return {
+            select: () => ({
+              eq: () => ({
+                maybeSingle: async () => ({
+                  data: { id: ROOM_MKT_ID, title: 'Маркетинг', parent_card_id: null },
+                  error: null,
+                }),
+              }),
+            }),
+          };
+        }
+        if (table === 'cards') {
+          return {
+            select: () => ({
+              eq: (_col: string, val: string) => ({
+                is: () => ({
+                  order: async () => ({
+                    data: val === ROOM_MKT_ID ? roomCards : [],
+                    error: null,
+                  }),
+                  maybeSingle: async () => ({ data: null, error: null }),
+                }),
+                maybeSingle: async () => ({
+                  data: { title: 'Маркетинг', parent_card_id: null },
+                  error: null,
+                }),
+              }),
+              in: () => ({
+                is: async () => ({
+                  data: [childItemCard],
+                  error: null,
+                }),
+              }),
+            }),
+            update: (patch: Record<string, any>) => ({
+              eq: async (_col: string, id: string) => {
+                cardsDirectUpdates.push({ id, patch });
+                return { error: null };
+              },
+            }),
+          };
+        }
+        if (table === 'attachments') {
+          return { select: () => ({ in: () => ({ is: async () => ({ data: [], error: null }) }) }) };
+        }
+        if (table === 'labels' || table === 'room_labels') {
+          return { select: () => ({ or: () => ({ order: async () => ({ data: [], error: null }) }) }) };
+        }
+        if (table === 'app_knowledge') {
+          return { select: () => ({ order: async () => ({ data: [], error: null }) }) };
+        }
+        if (table === 'action_log') {
+          return { update: () => ({ eq: () => ({ eq: () => ({ gte: async () => ({ error: null }) }) }) }) };
+        }
+        return {
+          select: () => ({
+            eq: () => ({
+              is: () => ({ order: async () => ({ data: [], error: null }) }),
+              order: async () => ({ data: [], error: null }),
+            }),
+          }),
+        };
+      },
+    }));
+
+    const actualAgentCore = await vi.importActual<typeof import('../services/agentCore')>(
+      '../services/agentCore'
+    );
+    mockGenerateAgentReply
+      .mockResolvedValueOnce({
+        text: null,
+        functionCalls: [
+          {
+            name: 'move_cards_to_sticker',
+            args: { card_refs: ['K1'], sticker_title: 'Спринт' },
+          },
+          {
+            name: 'update_checklist_item',
+            args: {
+              card_ref: 'K1',
+              list_title: 'План запуска',
+              item_index: 1,
+              done: true,
+              due_at: '2026-12-20',
+              new_text: 'Проверить прод-деплой',
+            },
+          },
+          {
+            name: 'rename_checklist',
+            args: {
+              card_ref: 'K1',
+              old_title: 'План запуска',
+              new_title: 'Финальный план',
+            },
+          },
+        ],
+        rawCandidate: { role: 'model', parts: [] },
+        usageMetadata: null,
+      })
+      .mockResolvedValueOnce({
+        text: 'Перенёс карточку в «Спринт», обновил пункт чеклиста и переименовал список!',
+        functionCalls: [],
+        rawCandidate: {
+          role: 'model',
+          parts: [{ text: 'Перенёс карточку в «Спринт», обновил пункт чеклиста и переименовал список!' }],
+        },
+        usageMetadata: null,
+      });
+
+    const outcome = await actualAgentCore.runRoomAgentTurn({
+      user: { id: 'user-0198-multi' },
+      roomId: ROOM_MKT_ID,
+      message: 'Перенеси K1 в стикер Спринт, обнови первый пункт и переименуй чеклист',
+      channel: 'telegram',
+      dmPersonalMode: true,
+      skipAgentMessagesPersistence: true,
+      dmHistoryOverride: [],
+      userTimezone: 'Europe/Moscow',
+    });
+
+    expect(updateCardsFieldsCalls).toHaveLength(0);
+
+    // 1. move_cards_to_sticker -> move_cards RPC with sticker_id and inner coords
+    expect(moveCardsCalls).toHaveLength(1);
+    expect(moveCardsCalls[0].requesting_user_id).toBe('user-0198-multi');
+    expect(moveCardsCalls[0].moves).toEqual([
+      { id: CARD_1_ID, pos_x: 516, pos_y: 148, sticker_id: stickerId },
+    ]);
+
+    // 2. update_checklist_item -> update_checklist_items RPC + direct cards.update for new_text
+    expect(updateChecklistItemsCalls).toHaveLength(1);
+    expect(updateChecklistItemsCalls[0]).toMatchObject({
+      p_card_ids: [CARD_1_ID],
+      p_item_ids: ['item-1'],
+      p_log_room: ROOM_MKT_ID,
+      p_patch: {
+        status: 'done',
+        type: 'task',
+        has_due_time: false,
+      },
+    });
+    expect(updateChecklistItemsCalls[0].p_patch.due_at).toMatch(/^2026-12-19T21:00:00|2026-12-20/);
+
+    // 3. Direct cards.update for both item text rename and JSONB checklist rename
+    expect(cardsDirectUpdates).toHaveLength(2);
+    expect(cardsDirectUpdates[0]).toMatchObject({
+      id: childItemCardId,
+      patch: { title: 'Проверить прод-деплой' },
+    });
+    expect(cardsDirectUpdates[1]).toMatchObject({
+      id: CARD_1_ID,
+      patch: {
+        checklist: [
+          expect.objectContaining({
+            id: 'list-1',
+            title: 'Финальный план',
+          }),
+        ],
+      },
+    });
+    expect(logActionCalls).toHaveLength(2);
+    expect(logActionCalls[0]).toMatchObject({
+      target_room_id: ROOM_MKT_ID,
+      p_action_type: 'update',
+      target_card_id: childItemCardId,
+      p_before_state: { title: 'Проверить деплой' },
+      p_after_state: { title: 'Проверить прод-деплой' },
+    });
+    expect(logActionCalls[1]).toMatchObject({
+      target_room_id: ROOM_MKT_ID,
+      p_action_type: 'update',
+      target_card_id: CARD_1_ID,
+    });
+    expect(outcome.payload.cardUpdated).toBe(true);
+  });
 });
+

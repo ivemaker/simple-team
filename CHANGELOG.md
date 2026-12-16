@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.19.8] — Исправление потери due_at, title, body, type, sticker_id и чек-листов при вызове update_cards_fields (Этап 1)
+
+### Патч 0.19.8
+- Поднята версия клиента в `src/version.ts` до `'0.19.8'`.
+- **Исправлены вызовы обновления карточек в `server/services/agentCore.ts`** (SQL-функция `update_cards_fields` принимает только `label_id`, `status`, `assignee_id` и молча отбрасывала все остальные поля):
+  - `update_card`: переведён на прямое обновление таблицы `cards` (`updated_at`, `body_is_auto: false` при изменении `body`, автоматический перевод `type: 'task'` при передаче `status` / `due_at` / `start_at` / `assignee`) со сбором `stateBefore`/`stateAfter` только по реально изменившимся полям и записью истории через `callLogActionRpc` для работы `/undo` и кнопки «Отменить»;
+  - `move_cards_to_sticker`: переведён на RPC `move_cards` с расчётом неперекрывающихся координат карточек внутри стикера или на холсте;
+  - `update_checklist_item`: поля задачи/статуса/даты/исполнителя передаются через RPC `update_checklist_items`, а переименование (`new_text`) обновляет `cards.title` дочерней карточки напрямую с логированием через `callLogActionRpc`;
+  - `rename_checklist`: переименование стикера или списка чек-листа выполняет прямое обновление `cards` (`title` / `checklist`, `updated_at`) + `callLogActionRpc`.
+- **Аудит всего `server/`:** проверены все вызовы `update_cards_fields` (в `dmAgent.ts` и `notifications.ts` передаётся строго `{ status }`).
+- **Тесты и документация:** обновлён тест `0.19.7` и добавлены автотесты `0.19.8` в `server/__tests__/telegramMediaAndLinks.test.ts` и `server/__tests__/telegramDmAgent.test.ts` (проверка сохранения `due_at`, `has_due_time`, `type: 'task'`, `status: 'doing'`, `title` напрямую в `cards` и вызова `log_action`); обновлена документация `docs/review.md`.
+
+#### Для соцсетей / релиза
+- Исправили критический баг в серверной логике ИИ-агента SimpleTeam: теперь изменение заголовка, описания, типа, стикера и дедлайнов карточек и пунктов чек-листа сохраняется в базе целиком и с полной поддержкой «Отменить» (/undo).
+
 ## [0.19.7] — Точная привязка forcedCardId в агенте, надёжный asTask и окно альбомов 4 с (Этап 1)
 
 ### Патч 0.19.7

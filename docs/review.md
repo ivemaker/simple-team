@@ -1,6 +1,6 @@
-# SimpleTeam — архитектурный обзор (Этап 0–1, шаги 0.1–1.3, патч 0.19.7)
+# SimpleTeam — архитектурный обзор (Этап 0–1, шаги 0.1–1.3, патч 0.19.8)
 
-Актуальная версия клиента: `0.19.7` (`src/version.ts`).
+Актуальная версия клиента: `0.19.8` (`src/version.ts`).
 
 ## Стек
 
@@ -161,6 +161,13 @@
   - в `agentCore.ts` `focusedCardId` добавляется в `selectedCardIds` / `verifiedSelectedCards` и гарантируется в `combinedCards` (с дозагрузкой при отсутствии), формируется `selectionContextLine`, в `update_card` поддержан `use_selection: true`, а при `attachmentAlreadyInFocusedCard` системная подсказка передаёт точный `[Kn]` новой карточки;
   - в `dmAgent.ts` `resolvedCardId` пробрасывается также в `selected_card_ids`;
   - в `media.ts` (`parseMediaCaptionIntent`) расширен `asTask` на «Сделай из фоток/картинок/файла задачу ...», а в `routes.ts` окно альбома увеличено до `4000 мс` (максимум `15000 мс`).
+
+- **Патч `0.19.8` (отказ от некорректного использования `update_cards_fields` в `agentCore.ts`):**
+  - по итогам аудита `server/` подтверждено, что `dmAgent.ts` и `notifications.ts` передают в `update_cards_fields` только `{ status }`, а в `agentCore.ts` исправлены все 4 инструмента, терявшие поля:
+  - `update_card` переведён на прямое обновление таблицы `cards` (`updated_at`, `body_is_auto: false`, автоперевод `type: 'task'`) и `callLogActionRpc`;
+  - `move_cards_to_sticker` использует `move_cards` с расчётом неперекрывающихся координат;
+  - `update_checklist_item` использует `update_checklist_items` (плюс прямое обновление `cards.title` + `callLogActionRpc` для `new_text`);
+  - `rename_checklist` обновляет `cards` (`title` / `checklist`) напрямую + `callLogActionRpc`.
 
 ## Сборка и проверка
 
