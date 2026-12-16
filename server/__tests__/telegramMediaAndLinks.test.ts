@@ -288,6 +288,8 @@ describe('Telegram Stage 1.2: Voice, Media Albums, Links, Refresh, SSRF & Forwar
       group_key: string;
       chat_id: number;
       kind: string;
+      tg_message_id: number;
+      item_json: any;
       payload: any;
       processed_at: string | null;
     }> = [];
@@ -390,6 +392,8 @@ describe('Telegram Stage 1.2: Voice, Media Albums, Links, Refresh, SSRF & Forwar
                 group_key: row.group_key,
                 chat_id: row.chat_id,
                 kind: row.kind,
+                tg_message_id: row.tg_message_id,
+                item_json: row.item_json,
                 payload: row.payload,
                 processed_at: null,
               });
@@ -449,7 +453,7 @@ describe('Telegram Stage 1.2: Voice, Media Albums, Links, Refresh, SSRF & Forwar
         if (table === 'tg_message_map') {
           return { upsert: async () => ({ error: null }) };
         }
-        if (table === 'action_logs' || table === 'cards') {
+        if (table === 'action_log' || table === 'cards') {
           return { update: () => ({ eq: () => ({ eq: () => ({ gte: async () => ({ error: null }) }) }), is: async () => ({ error: null }) }) };
         }
         return {};
@@ -488,7 +492,15 @@ describe('Telegram Stage 1.2: Voice, Media Albums, Links, Refresh, SSRF & Forwar
       expect(res.status).toBe(200);
     }
 
-    // All 5 buffer inserts MUST happen BEFORE the first tg_acquire_chat_lock
+    // All 5 buffer inserts MUST store tg_message_id & item_json and happen BEFORE tg_acquire_chat_lock
+    expect(bufferRows).toHaveLength(5);
+    for (const row of bufferRows) {
+      expect(typeof row.tg_message_id).toBe('number');
+      expect(row.tg_message_id).toBeGreaterThan(300);
+      expect(row.item_json?.message?.message_id).toBe(row.tg_message_id);
+      expect(row.payload?.message?.message_id).toBe(row.tg_message_id);
+    }
+
     const firstLockIdx = timeline.indexOf('acquire_lock');
     const lastBufferIdx = timeline.lastIndexOf('buffer_insert');
     expect(firstLockIdx).toBeGreaterThan(-1);
@@ -1053,5 +1065,388 @@ describe('Telegram Stage 1.2: Voice, Media Albums, Links, Refresh, SSRF & Forwar
     expect(bulkUpdateRpcCalls).toHaveLength(0);
     expect(realAgentOutcome.payload.pendingConfirmation?.action).toBe('delete_all_cards_in_room');
     expect(runRoomAgentTurn).toBeDefined();
+  });
+
+  it('handles 3-photo album gracefully when describeAttachmentWithTitle returns null on a photo (0.19.4)', async () => {
+    const bufferRows: any[] = [];
+    const attachmentUpdates: any[] = [];
+    const cardUpdates: any[] = [];
+    let createMediaCardsCount = 0;
+
+    global.fetch = vi.fn(async (input: any) => {
+      const url = String(input);
+      if (url.includes('/getFile')) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              ok: true,
+              result: {
+                file_id: 'photo-null-id',
+                file_size: 1000,
+                file_path: 'photos/null_test.jpg',
+              },
+            }),
+        } as any;
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-length': '4' }),
+        arrayBuffer: async () => Uint8Array.from([0xff, 0xd8, 0xff, 0xd9]).buffer,
+      } as any;
+    }) as any;
+
+    // Photo 1 returns null from Gemini (e.g. blocked or transient failure)
+    mockDescribeAttachmentWithTitle.mockResolvedValueOnce(null as any);
+    mockMaybeRenameCardFromAttachment.mockResolvedValueOnce(true as any);
+    mockUploadCardAttachmentBuffer.mockResolvedValue({
+      payload: { id: 'att-extra-null', url: 'https://cdn.test/extra.jpg', storagePath: 'rooms/r/extra.jpg' },
+      backgroundPromise: Promise.resolve(),
+    });
+
+    mockGetSupabaseAdmin.mockImplementation(() => ({
+      rpc: async (fn: string) => {
+        if (fn === 'tg_acquire_chat_lock') return { data: true, error: null };
+        if (fn === 'tg_release_chat_lock') return { data: true, error: null };
+        if (fn === 'tg_list_user_rooms') {
+          return {
+            data: [{ room_id: ROOM_MKT_ID, title: 'Маркетинг', path: 'Маркетинг', is_inbox: false }],
+            error: null,
+          };
+        }
+        if (fn === 'user_has_room_access') return { data: true, error: null };
+        if (fn === 'user_can_edit_room') return { data: true, error: null };
+        if (fn === 'create_media_cards') {
+          createMediaCardsCount++;
+          return { data: [{ card_id: CARD_1_ID }], error: null };
+        }
+        return { data: null, error: null };
+      },
+      storage: {
+        from: () => ({
+          upload: async () => ({ error: null }),
+          getPublicUrl: (path: string) => ({ data: { publicUrl: `https://cdn.test/${path}` } }),
+        }),
+      },
+      from: (table: string) => {
+        if (table === 'tg_updates') {
+          return {
+            insert: async () => ({ error: null }),
+            update: () => ({ eq: async () => ({ error: null }) }),
+            delete: () => ({ eq: async () => ({ error: null }) }),
+          };
+        }
+        if (table === 'tg_media_buffer') {
+          return {
+            insert: async (row: any) => {
+              bufferRows.push({ ...row, id: `b-${bufferRows.length + 1}`, processed_at: null });
+              return { error: null };
+            },
+            update: (patch: { processed_at: string }) => ({
+              eq: (_c: string, key: string) => ({
+                is: () => ({
+                  select: async () => {
+                    const claimed = bufferRows.filter((r) => r.group_key === key && r.processed_at === null);
+                    for (const r of claimed) r.processed_at = patch.processed_at;
+                    return { data: claimed, error: null };
+                  },
+                }),
+              }),
+            }),
+          };
+        }
+        if (table === 'tg_accounts') {
+          return {
+            select: () => ({
+              eq: () => ({
+                maybeSingle: async () => ({
+                  data: {
+                    user_id: 'user-null-ai',
+                    tg_user_id: 88010,
+                    blocked_at: null,
+                    focus_room_id: ROOM_MKT_ID,
+                    focus_set_at: new Date().toISOString(),
+                  },
+                  error: null,
+                }),
+              }),
+            }),
+          };
+        }
+        if (table === 'attachments') {
+          return {
+            select: () => ({
+              eq: () => ({
+                is: () => ({
+                  order: () => ({
+                    limit: () => ({
+                      maybeSingle: async () => ({ data: { id: 'att-cover-null' }, error: null }),
+                    }),
+                  }),
+                }),
+              }),
+            }),
+            update: (patch: any) => ({
+              eq: async () => {
+                attachmentUpdates.push(patch);
+                return { error: null };
+              },
+            }),
+          };
+        }
+        if (table === 'cards') {
+          return {
+            select: () => ({
+              eq: () => ({
+                maybeSingle: async () => ({ data: { title: 'Скриншоты UI' }, error: null }),
+              }),
+            }),
+            update: (patch: any) => ({
+              eq: async () => {
+                cardUpdates.push(patch);
+                return { error: null };
+              },
+            }),
+          };
+        }
+        if (table === 'action_log') {
+          return { update: () => ({ eq: () => ({ eq: () => ({ gte: async () => ({ error: null }) }) }) }) };
+        }
+        if (table === 'tg_message_map') {
+          return { upsert: async () => ({ error: null }) };
+        }
+        return {};
+      },
+    }));
+
+    const app = makeWebhookApp();
+    const responses = await Promise.all(
+      [1, 2, 3].map((idx) =>
+        request(app)
+          .post('/api/telegram/webhook')
+          .set('X-Telegram-Bot-Api-Secret-Token', 'test-webhook-secret')
+          .send({
+            update_id: 6100 + idx,
+            message: {
+              message_id: 700 + idx,
+              media_group_id: 'album-null-ai',
+              date: 1700000000,
+              chat: { id: 88010, type: 'private' },
+              from: { id: 88010, is_bot: false, first_name: 'Tester', language_code: 'ru' },
+              ...(idx === 1 ? { caption: 'Скриншоты UI' } : {}),
+              photo: [{ file_id: `null-p-${idx}`, width: 800, height: 600, file_size: 1000 }],
+            },
+          })
+      )
+    );
+
+    for (const res of responses) {
+      expect(res.status).toBe(200);
+    }
+
+    expect(createMediaCardsCount).toBe(1);
+    expect(mockUploadCardAttachmentBuffer).toHaveBeenCalledTimes(2);
+    expect(
+      attachmentUpdates.some((u) => u.description === 'Скриншоты UI' && u.is_processing === false)
+    ).toBe(true);
+
+    const sends = sentBotCalls.filter((c) => c.method === 'sendMessage');
+    expect(sends).toHaveLength(1);
+    expect(sends[0].payload.text).toContain('3 файлов');
+    expect(sends[0].payload.text).toContain('Скриншоты UI');
+    expect(sends[0].payload.text).not.toContain('true');
+  });
+
+  it('caption "Закинь в задачу" on 3-photo album creates 1 task (type=task) in focus without room disambiguation or dmAgent duplicate (0.19.4)', async () => {
+    const bufferRows: any[] = [];
+    const cardUpdates: any[] = [];
+    let createMediaCardsCount = 0;
+
+    global.fetch = vi.fn(async (input: any) => {
+      const url = String(input);
+      if (url.includes('/getFile')) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              ok: true,
+              result: {
+                file_id: 'photo-task-id',
+                file_size: 1000,
+                file_path: 'photos/task_album.jpg',
+              },
+            }),
+        } as any;
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-length': '4' }),
+        arrayBuffer: async () => Uint8Array.from([0xff, 0xd8, 0xff, 0xd9]).buffer,
+      } as any;
+    }) as any;
+
+    mockDescribeAttachmentWithTitle.mockResolvedValue({
+      title: 'Макет страницы',
+      description: 'Описание макета',
+    });
+    mockMaybeRenameCardFromAttachment.mockResolvedValue('Макет страницы');
+    mockUploadCardAttachmentBuffer.mockResolvedValue({
+      payload: { id: 'att-task-extra', url: 'https://cdn.test/extra.jpg', storagePath: 'rooms/r/extra.jpg' },
+      backgroundPromise: Promise.resolve(),
+    });
+
+    mockGetSupabaseAdmin.mockImplementation(() => ({
+      rpc: async (fn: string) => {
+        if (fn === 'tg_acquire_chat_lock') return { data: true, error: null };
+        if (fn === 'tg_release_chat_lock') return { data: true, error: null };
+        if (fn === 'tg_list_user_rooms') {
+          return {
+            data: [
+              { room_id: ROOM_MKT_ID, title: 'Маркетинг', path: 'Маркетинг', is_inbox: false },
+              { room_id: '99999999-9999-4999-8999-999999999999', title: 'Задачи команды', path: 'Задачи команды', is_inbox: false },
+            ],
+            error: null,
+          };
+        }
+        if (fn === 'user_has_room_access') return { data: true, error: null };
+        if (fn === 'user_can_edit_room') return { data: true, error: null };
+        if (fn === 'create_media_cards') {
+          createMediaCardsCount++;
+          return { data: [{ card_id: CARD_1_ID }], error: null };
+        }
+        return { data: null, error: null };
+      },
+      storage: {
+        from: () => ({
+          upload: async () => ({ error: null }),
+          getPublicUrl: (path: string) => ({ data: { publicUrl: `https://cdn.test/${path}` } }),
+        }),
+      },
+      from: (table: string) => {
+        if (table === 'tg_updates') {
+          return {
+            insert: async () => ({ error: null }),
+            update: () => ({ eq: async () => ({ error: null }) }),
+            delete: () => ({ eq: async () => ({ error: null }) }),
+          };
+        }
+        if (table === 'tg_media_buffer') {
+          return {
+            insert: async (row: any) => {
+              bufferRows.push({ ...row, id: `bt-${bufferRows.length + 1}`, processed_at: null });
+              return { error: null };
+            },
+            update: (patch: { processed_at: string }) => ({
+              eq: (_c: string, key: string) => ({
+                is: () => ({
+                  select: async () => {
+                    const claimed = bufferRows.filter((r) => r.group_key === key && r.processed_at === null);
+                    for (const r of claimed) r.processed_at = patch.processed_at;
+                    return { data: claimed, error: null };
+                  },
+                }),
+              }),
+            }),
+          };
+        }
+        if (table === 'tg_accounts') {
+          return {
+            select: () => ({
+              eq: () => ({
+                maybeSingle: async () => ({
+                  data: {
+                    user_id: 'user-task-album',
+                    tg_user_id: 88011,
+                    blocked_at: null,
+                    focus_room_id: ROOM_MKT_ID,
+                    focus_set_at: new Date().toISOString(),
+                  },
+                  error: null,
+                }),
+              }),
+            }),
+          };
+        }
+        if (table === 'attachments') {
+          return {
+            select: () => ({
+              eq: () => ({
+                is: () => ({
+                  order: () => ({
+                    limit: () => ({
+                      maybeSingle: async () => ({ data: { id: 'att-cover-task' }, error: null }),
+                    }),
+                  }),
+                }),
+              }),
+            }),
+            update: () => ({ eq: async () => ({ error: null }) }),
+          };
+        }
+        if (table === 'cards') {
+          return {
+            update: (patch: any) => ({
+              eq: async (_col: string, id: string) => {
+                cardUpdates.push({ id, patch });
+                return { error: null };
+              },
+            }),
+          };
+        }
+        if (table === 'action_log') {
+          return { update: () => ({ eq: () => ({ eq: () => ({ gte: async () => ({ error: null }) }) }) }) };
+        }
+        if (table === 'tg_message_map') {
+          return { upsert: async () => ({ error: null }) };
+        }
+        return {};
+      },
+    }));
+
+    const app = makeWebhookApp();
+    const responses = await Promise.all(
+      [1, 2, 3].map((idx) =>
+        request(app)
+          .post('/api/telegram/webhook')
+          .set('X-Telegram-Bot-Api-Secret-Token', 'test-webhook-secret')
+          .send({
+            update_id: 6200 + idx,
+            message: {
+              message_id: 800 + idx,
+              media_group_id: 'album-as-task',
+              date: 1700000000,
+              chat: { id: 88011, type: 'private' },
+              from: { id: 88011, is_bot: false, first_name: 'Tester', language_code: 'ru' },
+              ...(idx === 1 ? { caption: 'Закинь в задачу' } : {}),
+              photo: [{ file_id: `task-p-${idx}`, width: 800, height: 600, file_size: 1000 }],
+            },
+          })
+      )
+    );
+
+    for (const res of responses) {
+      expect(res.status).toBe(200);
+    }
+
+    // Never invokes DM agent to create a duplicate card
+    expect(mockRunRoomAgentTurn).not.toHaveBeenCalled();
+
+    // Creates 1 task card in focus room (Маркетинг), attaches 2 extra photos inside
+    expect(createMediaCardsCount).toBe(1);
+    expect(mockUploadCardAttachmentBuffer).toHaveBeenCalledTimes(2);
+    expect(
+      cardUpdates.some(
+        (u) => u.id === CARD_1_ID && u.patch.type === 'task' && u.patch.status === 'todo'
+      )
+    ).toBe(true);
+
+    const sends = sentBotCalls.filter((c) => c.method === 'sendMessage');
+    expect(sends).toHaveLength(1);
+    expect(sends[0].payload.text).toContain('Комната: Маркетинг');
+    expect(sends[0].payload.text).toContain('3 файлов');
   });
 });

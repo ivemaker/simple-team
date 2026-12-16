@@ -108,11 +108,19 @@ export function createTelegramRouter(): Router {
         return res.status(400).json({ error: 'Invalid update_id' });
       }
 
+      const rawChatId =
+        update?.message?.chat?.id ??
+        update?.edited_message?.chat?.id ??
+        update?.callback_query?.message?.chat?.id ??
+        null;
+      const chatId = typeof rawChatId === 'number' && Number.isFinite(rawChatId) ? rawChatId : null;
+
       const supabase = getSupabaseAdmin();
       const { error: insertErr } = await supabase
         .from('tg_updates')
         .insert({
           update_id: updateId,
+          ...(chatId !== null ? { chat_id: chatId } : {}),
           status: 'processing',
           received_at: new Date().toISOString(),
         });
@@ -124,13 +132,6 @@ export function createTelegramRouter(): Router {
         console.error('tg_updates insert error:', insertErr);
         return res.status(500).json({ ok: false, error: insertErr.message });
       }
-
-      const rawChatId =
-        update?.message?.chat?.id ??
-        update?.edited_message?.chat?.id ??
-        update?.callback_query?.message?.chat?.id ??
-        null;
-      const chatId = typeof rawChatId === 'number' && Number.isFinite(rawChatId) ? rawChatId : null;
 
       // Cloud Run buffering for albums (media_group_id) and forwarded messages (forward_origin)
       // Insert & wait OUTSIDE tg_chat_locks so concurrent updates in the group are never blocked
@@ -160,6 +161,8 @@ export function createTelegramRouter(): Router {
           group_key: bufferSpec.groupKey,
           chat_id: chatId,
           kind: bufferSpec.kind,
+          tg_message_id: incomingMsg.message_id ?? 0,
+          item_json: update,
           payload: update,
         });
         if (bufErr) {
@@ -196,12 +199,15 @@ export function createTelegramRouter(): Router {
           } else if (Array.isArray(claimedRows) && claimedRows.length > 0) {
             const orderedUpdates = claimedRows
               .slice()
-              .sort(
-                (a: any, b: any) =>
-                  (Number(a?.payload?.message?.message_id) || 0) -
-                  (Number(b?.payload?.message?.message_id) || 0)
-              )
-              .map((r: any) => r.payload)
+              .sort((a: any, b: any) => {
+                const aMsg = a?.item_json ?? a?.payload;
+                const bMsg = b?.item_json ?? b?.payload;
+                return (
+                  (Number(a?.tg_message_id ?? aMsg?.message?.message_id) || 0) -
+                  (Number(b?.tg_message_id ?? bMsg?.message?.message_id) || 0)
+                );
+              })
+              .map((r: any) => r.item_json ?? r.payload)
               .filter(Boolean);
 
             await processTelegramBufferedBatch({

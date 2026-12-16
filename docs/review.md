@@ -1,6 +1,6 @@
-# SimpleTeam — архитектурный обзор (Этап 0–1, шаги 0.1–1.3)
+# SimpleTeam — архитектурный обзор (Этап 0–1, шаги 0.1–1.3, патч 0.19.4)
 
-Актуальная версия клиента: `0.19.3` (`src/version.ts`).
+Актуальная версия клиента: `0.19.4` (`src/version.ts`).
 
 ## Стек
 
@@ -146,6 +146,7 @@
 - **`server/telegram/routes.ts` и `src/components/ProfileModal.tsx`:** `PATCH /api/telegram/settings`, расширенный `GET /api/telegram/status` и UI-настройки часового пояса, времени сводки, тихих часов и типов уведомлений в профиле.
 - **`server/services/agentCore.ts`:** добавлены DM-инструменты `get_my_notifications` и `mark_notifications_read`.
 - **`server/__tests__/telegramNotificationsAndDigest.test.ts`:** тесты рендера уведомлений, склейки >3 и тихих часов в `flushTelegramOutbox`, reply-комментирования без вызова ИИ, проверки прав в `access_request`, дедупликации `due_soon`/`overdue`, таймзон утренней сводки и `PATCH /api/telegram/settings`.
+- **Патч `0.19.4` (живой тест Этапа 1):** в `routes.ts` добавлены `chat_id` в `tg_updates` и `tg_message_id` / `item_json` в `tg_media_buffer` (`r.item_json ?? r.payload` при захвате); в `media.ts` добавлена null-защита `aiRes?.description` / `aiRes?.title`, корректная обработка boolean-возврата `maybeRenameCardFromAttachment`, исправлено имя таблицы `action_log` и поддержано намерение `asTask` («Закинь в задачу») без ложного срабатывания `dmAgent` или поиска комнаты в `focus.ts`.
 
 ## Сборка и проверка
 

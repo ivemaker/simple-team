@@ -46,6 +46,7 @@ export interface ParsedMediaCaptionIntent {
   replaceCover: boolean;
   forceInside: boolean;
   separateCards: boolean;
+  asTask: boolean;
   cardNameHint: string | null;
   hasAgentQuestionOrCommand: boolean;
   cleanInstructionText: string;
@@ -258,6 +259,7 @@ export function parseMediaCaptionIntent(rawCaption: string | null | undefined): 
       replaceCover: false,
       forceInside: false,
       separateCards: false,
+      asTask: false,
       cardNameHint: null,
       hasAgentQuestionOrCommand: false,
       cleanInstructionText: '',
@@ -276,6 +278,9 @@ export function parseMediaCaptionIntent(rawCaption: string | null | undefined): 
   const separateCards = /(?:отдельными\s+карточками|разными\s+карточками|по\s+карточке\s+на\s+файл|каждый\s+отдельно|separate\s+cards|one\s+per\s+file)/i.test(
     withoutUrls
   );
+  const asTask = /(?:^|[\s,(])(?:закинь\s+в\s+задачу|добавь\s+в\s+задачу|поставь\s+в\s+задачу|положи\s+в\s+задачу|сохрани\s+(?:как|в)\s+задачу|сделай\s+(?:из\s+этого\s+)?задач(?:ей|у)|как\s+задачу|в\s+задач[уи]|make\s+(?:it\s+)?(?:a\s+)?task|as\s+(?:a\s+)?task|to\s+tasks?)(?=$|[\s.,!?;:)])/i.test(
+    withoutUrls
+  );
 
   let cardNameHint: string | null = null;
   const quotedCardMatch = withoutUrls.match(
@@ -291,10 +296,18 @@ export function parseMediaCaptionIntent(rawCaption: string | null | undefined): 
     .replace(/(?:отдельными\s+карточками|разными\s+карточками|по\s+карточке\s+на\s+файл|каждый\s+отдельно|separate\s+cards|one\s+per\s+file)/gi, ' ')
     .replace(/(?:на\s+обложку|сделай\s+обложкой|замени\s+обложку|обложкой|as\s+cover|replace\s+cover)/gi, ' ')
     .replace(/(?:во\s+внутрь|внутрь|внутри|inside)/gi, ' ')
+    .replace(/(?:закинь\s+в\s+задачу|добавь\s+в\s+задачу|поставь\s+в\s+задачу|положи\s+в\s+задачу|сохрани\s+(?:как|в)\s+задачу|сделай\s+(?:из\s+этого\s+)?задач(?:ей|у)|как\s+задачу|в\s+задач[уи]|make\s+(?:it\s+)?(?:a\s+)?task|as\s+(?:a\s+)?task|to\s+tasks?)/gi, ' ')
     .replace(/(?:в|к)\s+карточк[уеа]\s*[«"'][^«»"'\n]{2,80}[»"']/gi, ' ')
     .replace(/(?:в|к)\s+карточк[уеа]\s+[a-zA-Zа-яА-ЯёЁ0-9_-]+(?:\s+[a-zA-Zа-яА-ЯёЁ0-9_-]+){0,3}/gi, ' ')
     .replace(/\s+/g, ' ')
     .trim();
+
+  if (asTask) {
+    stripped = stripped
+      .replace(/^(?:закинь|добавь|положи|сохрани|сделай|это)\b[\s:,-]*/gi, '')
+      .replace(/^[:\-—\s]+/, '')
+      .trim();
+  }
 
   // Strip simple room placement suffix like "в Маркетинг" / "в комнату Лендинг" only when checking command intent
   const withoutRoomOnly = stripped
@@ -320,6 +333,7 @@ export function parseMediaCaptionIntent(rawCaption: string | null | undefined): 
     replaceCover,
     forceInside,
     separateCards,
+    asTask,
     cardNameHint,
     hasAgentQuestionOrCommand,
     cleanInstructionText: withoutUrls,
@@ -360,7 +374,7 @@ async function markTelegramLogSource(
   try {
     const supabase = getSupabaseAdmin();
     await supabase
-      .from('action_logs')
+      .from('action_log')
       .update({ source: 'telegram' })
       .eq('user_id', userId)
       .eq('room_id', roomId)
@@ -855,8 +869,11 @@ export async function handleTelegramMediaItems(params: {
       lang,
     });
 
+    const aiDescription = aiRes?.description ?? null;
+    const aiTitle = aiRes?.title ?? null;
+
     const finalDesc =
-      truncateDescriptionAt300(aiRes.description || combinedComment, 300) || null;
+      truncateDescriptionAt300(aiDescription || combinedComment, 300) || null;
     if (attId && finalDesc) {
       await supabase
         .from('attachments')
@@ -866,16 +883,46 @@ export async function handleTelegramMediaItems(params: {
       await supabase.from('attachments').update({ is_processing: false }).eq('id', attId);
     }
 
-    const renamed = await maybeRenameCardFromAttachment(
+    const suggestedTitle =
+      aiTitle || (combinedComment ? cleanSmartCardTitle(combinedComment.slice(0, 60)) : null);
+    const renamed: unknown = await maybeRenameCardFromAttachment(
       supabase,
       newCardId,
       baseName,
-      aiRes.title || (combinedComment ? cleanSmartCardTitle(combinedComment.slice(0, 60)) : null)
+      suggestedTitle
     );
-    const finalTitle = renamed || baseName;
+    let finalTitle = baseName;
+    if (typeof renamed === 'string' && renamed.trim()) {
+      finalTitle = renamed.trim();
+    } else if (renamed === true) {
+      let dbTitle = '';
+      try {
+        const cardsTable: any = supabase.from('cards');
+        if (cardsTable && typeof cardsTable.select === 'function') {
+          const { data: freshCard } = await cardsTable
+            .select('title')
+            .eq('id', newCardId)
+            .maybeSingle();
+          if (typeof freshCard?.title === 'string') {
+            dbTitle = freshCard.title.trim();
+          }
+        }
+      } catch {
+        // Ignore if minimal mock does not implement cards.select
+      }
+      finalTitle = dbTitle || aiTitle || suggestedTitle || baseName;
+    }
 
+    const cardPatch: Record<string, any> = {};
+    if (intent.asTask) {
+      cardPatch.type = 'task';
+      cardPatch.status = 'todo';
+    }
     if (extraBodyText && extraBodyText.trim()) {
-      await supabase.from('cards').update({ body: extraBodyText.trim() }).eq('id', newCardId);
+      cardPatch.body = extraBodyText.trim();
+    }
+    if (Object.keys(cardPatch).length > 0) {
+      await supabase.from('cards').update(cardPatch).eq('id', newCardId);
     }
 
     await updateCardEmbedding(newCardId, {

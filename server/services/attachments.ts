@@ -1774,13 +1774,13 @@ export async function uploadCardAttachmentBuffer(params: {
                   lang,
                 });
 
-            if (aiRes.description) {
+            if (aiRes?.description) {
               await adminSb
                 .from('attachments')
                 .update({ description: aiRes.description, is_processing: false })
                 .eq('id', attachmentId!);
 
-              if (canRename && aiRes.title) {
+              if (canRename && aiRes?.title) {
                 await maybeRenameCardFromAttachment(adminSb, finalCardId, currentTitle, aiRes.title);
               }
             } else {

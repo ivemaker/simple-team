@@ -240,11 +240,32 @@ export function matchRoomsByQuery(
   return { matches: [], matchType: 'none' };
 }
 
+const CARD_TYPE_MENTION_STOP_WORDS = new Set([
+  'задача',
+  'задачу',
+  'задачи',
+  'задаче',
+  'заметка',
+  'заметку',
+  'заметки',
+  'заметке',
+  'карточка',
+  'карточку',
+  'карточки',
+  'карточке',
+  'task',
+  'tasks',
+  'note',
+  'notes',
+  'card',
+  'cards',
+]);
+
 function extractRoomMentionCandidates(text: string): string[] {
   const candidates: string[] = [];
   const seen = new Set<string>();
 
-  const pushCandidate = (raw: string) => {
+  const pushCandidate = (raw: string, skipStopWords = false) => {
     const cleaned = raw
       .trim()
       .replace(/^(?:комнат[ауеы]?|папк[ауеи]?|раздел|проект|room|folder)\s+/i, '')
@@ -253,6 +274,12 @@ function extractRoomMentionCandidates(text: string): string[] {
       .trim();
     const norm = normalizeRoomText(cleaned);
     if (!norm || norm.length < 2 || seen.has(norm)) return;
+    if (skipStopWords) {
+      const firstWord = norm.split(' ')[0] || '';
+      if (CARD_TYPE_MENTION_STOP_WORDS.has(norm) || CARD_TYPE_MENTION_STOP_WORDS.has(firstWord)) {
+        return;
+      }
+    }
     seen.add(norm);
     candidates.push(cleaned);
   };
@@ -261,19 +288,19 @@ function extractRoomMentionCandidates(text: string): string[] {
   const quotedRe = /(?:^|[\s,(])(?:в\s+(?:комнату|папку|раздел)?|комната|room|in|to)\s*[«"']([^«»"'\n]{2,60})[»"']/gi;
   let m: RegExpExecArray | null;
   while ((m = quotedRe.exec(text)) !== null) {
-    pushCandidate(m[1]);
+    pushCandidate(m[1], false);
   }
 
   // Explicit room keywords: в комнату X, комната X, room X
-  const explicitRe = /(?:^|[\s,(])(?:в\s+комнату|в\s+папку|в\s+раздел|комната|in\s+room|to\s+room)\s+([a-zA-Zа-яА-ЯёЁ0-9_-]+(?:\s+[a-zA-Zа-яА-ЯёЁ0-9_-]+){0,2})/gi;
+  const explicitRe = /(?:^|[\s,(])(?:в\s+комнату|в\s+папку|в\s+раздел|комната|in\s+room|to\s+room)\s+([a-zA-Zа-яА-ЯёЁ0-9_-]+(?:\s+(?!(?:в|во|in|to)(?=$|[\s,.!?;:)\n]))[a-zA-Zа-яА-ЯёЁ0-9_-]+){0,2})/gi;
   while ((m = explicitRe.exec(text)) !== null) {
-    pushCandidate(m[1]);
+    pushCandidate(m[1], false);
   }
 
   // Natural "в <RoomName>" / "in <RoomName>" (1-2 capitalized or regular words before punctuation/end)
-  const prepRe = /(?:^|[\s,(])(?:в|во|in|to)\s+([a-zA-Zа-яА-ЯёЁ0-9_-]+(?:\s+[a-zA-Zа-яА-ЯёЁ0-9_-]+)?)(?=$|[\s,.!?;:)\n])/gi;
+  const prepRe = /(?:^|[\s,(])(?:в|во|in|to)\s+([a-zA-Zа-яА-ЯёЁ0-9_-]+(?:\s+(?!(?:в|во|in|to)(?=$|[\s,.!?;:)\n]))[a-zA-Zа-яА-ЯёЁ0-9_-]+)?)(?=$|[\s,.!?;:)\n])/gi;
   while ((m = prepRe.exec(text)) !== null) {
-    pushCandidate(m[1]);
+    pushCandidate(m[1], true);
   }
 
   return candidates;
