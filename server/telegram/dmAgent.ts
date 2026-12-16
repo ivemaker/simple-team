@@ -166,6 +166,8 @@ export async function runTelegramDmTurn(params: {
   attachmentContentType?: string | null;
   attachmentDescription?: string | null;
   attachmentStoragePath?: string | null;
+  attachmentAlreadyInFocusedCard?: boolean;
+  attachedFilesCount?: number;
   lang: ServerLang;
 }): Promise<TelegramDmTurnResult> {
   const {
@@ -184,6 +186,8 @@ export async function runTelegramDmTurn(params: {
     attachmentContentType,
     attachmentDescription,
     attachmentStoragePath,
+    attachmentAlreadyInFocusedCard,
+    attachedFilesCount,
     lang,
   } = params;
 
@@ -294,6 +298,8 @@ export async function runTelegramDmTurn(params: {
     accessibleRooms,
     userTimezone,
     focusedCardId: resolvedCardId,
+    attachmentAlreadyInFocusedCard: Boolean(attachmentAlreadyInFocusedCard),
+    attachedFilesCount: typeof attachedFilesCount === 'number' ? attachedFilesCount : undefined,
     isVoiceInput: Boolean(isVoiceInput),
     forwardedUntrusted: Boolean(forwardedUntrusted),
   });

@@ -1,6 +1,6 @@
-# SimpleTeam — архитектурный обзор (Этап 0–1, шаги 0.1–1.3, патч 0.19.5)
+# SimpleTeam — архитектурный обзор (Этап 0–1, шаги 0.1–1.3, патч 0.19.6)
 
-Актуальная версия клиента: `0.19.5` (`src/version.ts`).
+Актуальная версия клиента: `0.19.6` (`src/version.ts`).
 
 ## Стек
 
@@ -151,6 +151,11 @@
   - `POST /api/telegram/webhook` сразу сохраняет элементы альбомов (`media_group_id`) и пересылок в `tg_media_buffer`, переводит `tg_updates` в `'done'` и мгновенно возвращает `200 { ok: true, buffered: true }` без `sleep` и блокировки `tg_chat_locks`; сборка и обработка пачки перенесена в `flushTelegramMediaBuffer()` внутри `POST /api/telegram/flush` (окно `1600 мс` / `2000 мс` от `max(created_at)`, затем блокировка и атомарный захват);
   - в `createOneCardFromItem` (`media.ts`) задача/тело карточки применяются сразу после `create_media_cards`, а AI-описание, переименование и эмбеддинг защищены `try/catch`; ошибки в `bot.ts` фиксируются в `tg_updates.status = 'error'` с текстом исключения;
   - добавлен `getNextRightmostCardPosition` (`server/services/attachments.ts`), применённый для новых карточек из медиа, пересылок, ссылок и ИИ-агента (`max(pos_x + width) + 40`, `pos_y` самой правой карточки или `(0, 0)` для пустой комнаты).
+
+- **Патч `0.19.6` (`create_media_cards`, скользящее окно альбомов и контекст `dmAgent`):**
+  - добавлен `extractCreateMediaCardsResult(rpcRes)` (`server/services/attachments.ts`) с поддержкой реального SQL-ответа `{ card_ids, attachment_ids }` и легаси-массивов `[{ card_id }]`, применённый в `media.ts`, `attachments.ts` и `server.ts`;
+  - в `flushTelegramMediaBuffer()` реализовано скользящее окно ожидания альбома (`3000 мс` тишины от `max(created_at)`, до `12000 мс`) с перечитыванием `max(created_at)` перед захватом `tg_chat_locks`;
+  - при командах к альбому/файлу в `runTelegramDmTurn` -> `runRoomAgentTurn` передаются `forcedCardId: primaryCardId` и `attachmentAlreadyInFocusedCard: true`, чтобы агент обновлял уже созданную карточку через `update_card` без создания дубля.
 
 ## Сборка и проверка
 

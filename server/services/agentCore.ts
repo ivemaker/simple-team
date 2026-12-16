@@ -1970,6 +1970,8 @@ export async function runRoomAgentTurn(params: {
   }>;
   skipAgentMessagesPersistence?: boolean;
   focusedCardId?: string | null;
+  attachmentAlreadyInFocusedCard?: boolean;
+  attachedFilesCount?: number;
   isVoiceInput?: boolean;
   forwardedUntrusted?: boolean;
 }): Promise<AgentTurnResult> {
@@ -2371,7 +2373,21 @@ ${cardLines.join('\n') || '(empty room)'}
 ${memoryLines.length > 0 ? `LONG-TERM MEMORY SUMMARIES (use expand_memory_chunk if details needed):\n${memoryLines.join('\n')}\n` : ''}
 ${
   hasAttachment
-    ? `CURRENT CHAT TURN HAS AN UPLOADED ATTACHMENT:
+    ? params.attachmentAlreadyInFocusedCard && params.focusedCardId
+      ? `CURRENT CHAT TURN HAS ${
+          typeof params.attachedFilesCount === 'number' && params.attachedFilesCount > 1
+            ? `${params.attachedFilesCount} UPLOADED ATTACHMENTS`
+            : 'AN UPLOADED ATTACHMENT'
+        } ALREADY SAVED INSIDE CARD ${
+          cardIdx.byId.has(params.focusedCardId)
+            ? `[${cardIdx.refById.get(params.focusedCardId)}] "${cardIdx.byId.get(params.focusedCardId)!.title}" `
+            : ''
+        }(id: ${params.focusedCardId}):
+- URL: ${params.attachment_url}
+- Content-Type: ${params.attachment_content_type || 'unknown'}
+- Description/Transcript: ${params.attachment_description || '(none)'}
+IMPORTANT: All file(s) from this message/album are ALREADY uploaded inside that existing card (id: ${params.focusedCardId}). Do NOT call create_card and do NOT create a duplicate card! If the user asks to turn them into a task, rename, set due date, assign, or modify ("сделай из фоток задачу ...", "поставь дедлайн ..."), you MUST update that card via update_card (card_ref, title, type="task", status="todo", due_at, assignee, body).`
+      : `CURRENT CHAT TURN HAS AN UPLOADED ATTACHMENT:
 - URL: ${params.attachment_url}
 - Content-Type: ${params.attachment_content_type || 'unknown'}
 - Description/Transcript: ${params.attachment_description || '(none)'}

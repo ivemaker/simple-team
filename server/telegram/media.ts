@@ -9,6 +9,7 @@ import { logAiUsage, updateCardEmbedding } from '../gemini';
 import { ServerLang, st } from '../i18n';
 import {
   describeAttachmentWithTitle,
+  extractCreateMediaCardsResult,
   getNextRightmostCardPosition,
   maybeRenameCardFromAttachment,
   normalizeUploadMimeType,
@@ -305,7 +306,7 @@ export function parseMediaCaptionIntent(rawCaption: string | null | undefined): 
 
   if (asTask) {
     stripped = stripped
-      .replace(/^(?:закинь|добавь|положи|сохрани|сделай|это)\b[\s:,-]*/gi, '')
+      .replace(/^(?:закинь|добавь|положи|сохрани|сделай|это)(?=$|[\s:,-])[\s:,-]*/gi, '')
       .replace(/^[:\-—\s]+/, '')
       .trim();
   }
@@ -317,11 +318,11 @@ export function parseMediaCaptionIntent(rawCaption: string | null | undefined): 
 
   const hasQuestion =
     /\?/.test(withoutRoomOnly) ||
-    /^(?:что|как|какие|какой|где|кто|почему|зачем|сколько|объясни|расскажи|прочитай|перескажи|резюмируй|what|how|why|who|explain|summarize|read|describe)\b/i.test(
+    /^(?:что|как|какие|какой|где|кто|почему|зачем|сколько|объясни|расскажи|прочитай|перескажи|резюмируй|what|how|why|who|explain|summarize|read|describe)(?=$|[\s.,!?;:)])/i.test(
       withoutRoomOnly
     );
   const hasActionCommand =
-    /(?:сделай|создай|добавь|составь|выпиши|перенеси|поставь|назначь|разбей|преврати|удали|переведи|задач[уи]|чек-?лист|create|make|add|turn|convert|assign|reschedule|translate)\b/i.test(
+    /(?:^|[\s,(])(?:сделай|создай|добавь|составь|выпиши|перенеси|поставь|назначь|разбей|преврати|удали|переведи|задач[уи]|чек-?лист|create|make|add|turn|convert|assign|reschedule|translate)(?=$|[\s.,!?;:)])/i.test(
       withoutRoomOnly
     );
 
@@ -767,6 +768,8 @@ export async function handleTelegramMediaItems(params: {
         attachmentContentType: primaryAttachmentMime,
         attachmentDescription: primaryAttachmentDesc,
         attachmentStoragePath: primaryAttachmentPath,
+        attachmentAlreadyInFocusedCard: true,
+        attachedFilesCount: items.length,
         lang,
       });
 
@@ -843,8 +846,8 @@ export async function handleTelegramMediaItems(params: {
       throw new Error(rpcErr.message);
     }
 
-    const createdRow = Array.isArray(rpcRes) && rpcRes.length > 0 ? rpcRes[0] : null;
-    const newCardId: string = createdRow?.card_id || createdRow?.id || '';
+    const extracted = extractCreateMediaCardsResult(rpcRes);
+    const newCardId: string = extracted.firstCardId;
     if (!newCardId) {
       throw new Error('create_media_cards returned no card id');
     }
@@ -862,19 +865,21 @@ export async function handleTelegramMediaItems(params: {
       await supabase.from('cards').update(cardPatch).eq('id', newCardId);
     }
 
-    let attId: string | null = null;
-    try {
-      const { data: attRow } = await supabase
-        .from('attachments')
-        .select('id')
-        .eq('card_id', newCardId)
-        .is('deleted_at', null)
-        .order('created_at', { ascending: false })
-        .limit(1)
-        .maybeSingle();
-      attId = attRow?.id || null;
-    } catch (attQueryErr: any) {
-      console.warn('Telegram createOneCardFromItem attachment lookup failed:', attQueryErr?.message || attQueryErr);
+    let attId: string | null = extracted.firstAttachmentId;
+    if (!attId) {
+      try {
+        const { data: attRow } = await supabase
+          .from('attachments')
+          .select('id')
+          .eq('card_id', newCardId)
+          .is('deleted_at', null)
+          .order('created_at', { ascending: false })
+          .limit(1)
+          .maybeSingle();
+        attId = attRow?.id || null;
+      } catch (attQueryErr: any) {
+        console.warn('Telegram createOneCardFromItem attachment lookup failed:', attQueryErr?.message || attQueryErr);
+      }
     }
 
     let aiDescription: string | null = null;
@@ -1033,6 +1038,8 @@ export async function handleTelegramMediaItems(params: {
       attachmentContentType: primaryAttachmentMime,
       attachmentDescription: primaryAttachmentDesc,
       attachmentStoragePath: primaryAttachmentPath,
+      attachmentAlreadyInFocusedCard: true,
+      attachedFilesCount: items.length,
       lang,
     });
 

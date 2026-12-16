@@ -90,6 +90,7 @@ vi.mock('../services/agentCore', async (importOriginal) => {
 });
 
 import { runRoomAgentTurn } from '../services/agentCore';
+import { extractCreateMediaCardsResult } from '../services/attachments';
 import {
   downloadTelegramFile,
   MAX_TELEGRAM_DOWNLOAD_BYTES,
@@ -361,7 +362,7 @@ describe('Telegram Stage 1.2: Voice, Media Albums, Links, Refresh, SSRF & Forwar
         if (fn === 'user_can_edit_room') return { data: true, error: null };
         if (fn === 'create_media_cards') {
           createMediaCardsCount++;
-          return { data: [{ card_id: CARD_1_ID }], error: null };
+          return { data: { card_ids: [CARD_1_ID], attachment_ids: ['att-cover-1'] }, error: null };
         }
         return { data: null, error: null };
       },
@@ -1141,7 +1142,7 @@ describe('Telegram Stage 1.2: Voice, Media Albums, Links, Refresh, SSRF & Forwar
         if (fn === 'user_can_edit_room') return { data: true, error: null };
         if (fn === 'create_media_cards') {
           createMediaCardsCount++;
-          return { data: [{ card_id: CARD_1_ID }], error: null };
+          return { data: { card_ids: [CARD_1_ID], attachment_ids: ['att-cover-null'] }, error: null };
         }
         return { data: null, error: null };
       },
@@ -1355,7 +1356,7 @@ describe('Telegram Stage 1.2: Voice, Media Albums, Links, Refresh, SSRF & Forwar
         if (fn === 'user_can_edit_room') return { data: true, error: null };
         if (fn === 'create_media_cards') {
           createMediaCardsCount++;
-          return { data: [{ card_id: CARD_1_ID }], error: null };
+          return { data: { card_ids: [CARD_1_ID], attachment_ids: ['att-cover-task'] }, error: null };
         }
         return { data: null, error: null };
       },
@@ -1550,6 +1551,7 @@ describe('Telegram Stage 1.2: Voice, Media Albums, Links, Refresh, SSRF & Forwar
         if (fn === 'user_can_edit_room') return { data: true, error: null };
         if (fn === 'create_media_cards') {
           rpcPositions.push({ p_x: args.p_x, p_y: args.p_y });
+          // Also verify legacy array shape [{ card_id }] remains backward-compatible
           return { data: [{ card_id: CARD_1_ID }], error: null };
         }
         return { data: null, error: null };
@@ -1692,7 +1694,7 @@ describe('Telegram Stage 1.2: Voice, Media Albums, Links, Refresh, SSRF & Forwar
         if (fn === 'user_has_room_access') return { data: true, error: null };
         if (fn === 'user_can_edit_room') return { data: true, error: null };
         if (fn === 'create_media_cards') {
-          return { data: [{ card_id: CARD_1_ID }], error: null };
+          return { data: { card_ids: [CARD_1_ID], attachment_ids: ['att-cover-res'] }, error: null };
         }
         return { data: null, error: null };
       },
@@ -1925,5 +1927,355 @@ describe('Telegram Stage 1.2: Voice, Media Albums, Links, Refresh, SSRF & Forwar
           String(u.patch.error).includes('FATAL DB RPC failure')
       )
     ).toBe(true);
+  });
+
+  it('extractCreateMediaCardsResult supports both DB object { card_ids, attachment_ids } and legacy array [{ card_id }], and attachGoogleLinkForUser works with DB object (0.19.6)', async () => {
+    expect(
+      extractCreateMediaCardsResult({
+        card_ids: ['card-db-1', 'card-db-2'],
+        attachment_ids: ['att-db-1', 'att-db-2'],
+      })
+    ).toEqual({
+      cardIds: ['card-db-1', 'card-db-2'],
+      attachmentIds: ['att-db-1', 'att-db-2'],
+      firstCardId: 'card-db-1',
+      firstAttachmentId: 'att-db-1',
+    });
+
+    expect(extractCreateMediaCardsResult([{ card_id: 'card-legacy-1' }])).toEqual({
+      cardIds: ['card-legacy-1'],
+      attachmentIds: [],
+      firstCardId: 'card-legacy-1',
+      firstAttachmentId: null,
+    });
+
+    // Test real attachGoogleLinkForUser with SQL object { card_ids, attachment_ids }
+    const actualAttachments = await vi.importActual<typeof import('../services/attachments')>(
+      '../services/attachments'
+    );
+    const attUpdates: Array<{ id: string; patch: any }> = [];
+    const htmlStr =
+      '<html><head><title>Спецификация персонажа — Google Docs</title></head><body></body></html>';
+    const fetchSpy = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-type': 'text/html; charset=utf-8' }),
+      arrayBuffer: async () => Buffer.from(htmlStr, 'utf8').buffer,
+      text: async () => htmlStr,
+    }));
+    global.fetch = fetchSpy as any;
+
+    const fakeSupabase: any = {
+      rpc: async (fn: string) => {
+        if (fn === 'user_can_edit_room') return { data: true, error: null };
+        if (fn === 'next_available_card_title') return { data: 'Спецификация персонажа', error: null };
+        if (fn === 'create_media_cards') {
+          return {
+            data: { card_ids: ['card-google-obj-1'], attachment_ids: ['att-google-obj-1'] },
+            error: null,
+          };
+        }
+        return { data: null, error: null };
+      },
+      from: (table: string) => {
+        if (table === 'attachments') {
+          return {
+            update: (patch: any) => ({
+              eq: async (_c: string, id: string) => {
+                attUpdates.push({ id, patch });
+                return { error: null };
+              },
+            }),
+          };
+        }
+        return {};
+      },
+    };
+
+    const gRes = await actualAttachments.attachGoogleLinkForUser({
+      userId: 'user-g-obj',
+      supabase: fakeSupabase,
+      lang: 'ru',
+      channel: 'telegram',
+      url: 'https://docs.google.com/document/d/abc123XYZ/edit',
+      room_id: ROOM_MKT_ID,
+      pos_x: 120,
+      pos_y: 40,
+    });
+
+    expect(gRes.card_ids).toEqual(['card-google-obj-1']);
+    expect(gRes.attachment_id).toBe('att-google-obj-1');
+    expect(
+      attUpdates.some((u) => u.id === 'att-google-obj-1' && u.patch.is_processing === false)
+    ).toBe(true);
+  });
+
+  it('merges 4-photo album with sliding quiet window when photo 4 arrives mid-sleep, and passes forcedCardId + attachmentAlreadyInFocusedCard to dmAgent without creating duplicate card (0.19.6)', async () => {
+    process.env.TELEGRAM_ALBUM_WAIT_MS = '120';
+    process.env.TELEGRAM_ALBUM_MAX_WAIT_MS = '1000';
+
+    const bufferRows: Array<{
+      id: string;
+      group_key: string;
+      chat_id: number;
+      kind: string;
+      tg_message_id: number;
+      item_json: any;
+      payload: any;
+      created_at: string;
+      processed_at: string | null;
+    }> = [];
+    let createMediaCardsCount = 0;
+
+    global.fetch = vi.fn(async (input: any) => {
+      const url = String(input);
+      if (url.includes('/getFile')) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              ok: true,
+              result: { file_id: 'char-photo', file_size: 1000, file_path: 'photos/char.jpg' },
+            }),
+        } as any;
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-length': '4' }),
+        arrayBuffer: async () => Uint8Array.from([0xff, 0xd8, 0xff, 0xd9]).buffer,
+      } as any;
+    }) as any;
+
+    mockDescribeAttachmentWithTitle.mockResolvedValue({
+      title: 'Референс персонажа',
+      description: '3D-концепт персонажа в полный рост',
+    });
+    mockMaybeRenameCardFromAttachment.mockResolvedValue('Референс персонажа');
+    mockUploadCardAttachmentBuffer.mockResolvedValue({
+      payload: { id: 'att-extra-4', url: 'https://cdn.test/extra.jpg', storagePath: 'rooms/r/extra.jpg' },
+      backgroundPromise: Promise.resolve(),
+    });
+    mockRunRoomAgentTurn.mockResolvedValue({
+      payload: {
+        reply: 'Обновил карточку «Смоделировать персонажа» как задачу со сроком до понедельника.',
+        cardUpdated: true,
+        targetCardId: CARD_1_ID,
+      },
+    } as any);
+
+    mockGetSupabaseAdmin.mockImplementation(() => ({
+      rpc: async (fn: string) => {
+        if (fn === 'tg_acquire_chat_lock') return { data: true, error: null };
+        if (fn === 'tg_release_chat_lock') return { data: true, error: null };
+        if (fn === 'tg_list_user_rooms') {
+          return {
+            data: [{ room_id: ROOM_MKT_ID, title: 'Маркетинг', path: 'Маркетинг', is_inbox: false }],
+            error: null,
+          };
+        }
+        if (fn === 'user_has_room_access') return { data: true, error: null };
+        if (fn === 'user_can_edit_room') return { data: true, error: null };
+        if (fn === 'create_media_cards') {
+          createMediaCardsCount++;
+          return { data: { card_ids: [CARD_1_ID], attachment_ids: ['att-char-1'] }, error: null };
+        }
+        return { data: null, error: null };
+      },
+      storage: {
+        from: () => ({
+          upload: async () => ({ error: null }),
+          getPublicUrl: (path: string) => ({ data: { publicUrl: `https://cdn.test/${path}` } }),
+        }),
+      },
+      from: (table: string) => {
+        if (table === 'tg_updates') {
+          return {
+            insert: async () => ({ error: null }),
+            update: () => ({ eq: async () => ({ error: null }) }),
+            delete: () => ({ eq: async () => ({ error: null }) }),
+          };
+        }
+        if (table === 'tg_media_buffer') {
+          return {
+            insert: async (row: any) => {
+              bufferRows.push({
+                ...row,
+                id: `b4-${bufferRows.length + 1}`,
+                created_at: new Date().toISOString(),
+                processed_at: null,
+              });
+              return { error: null };
+            },
+            select: () => ({
+              eq: (_col: string, key: string) => ({
+                is: async () => ({
+                  data: bufferRows.filter((r) => r.group_key === key && r.processed_at === null),
+                  error: null,
+                }),
+              }),
+              is: () => ({
+                order: () => ({
+                  limit: async () => ({
+                    data: bufferRows.filter((r) => r.processed_at === null),
+                    error: null,
+                  }),
+                }),
+              }),
+            }),
+            update: (patch: { processed_at: string }) => ({
+              eq: (_c: string, key: string) => ({
+                is: () => ({
+                  select: async () => {
+                    const claimed = bufferRows.filter((r) => r.group_key === key && r.processed_at === null);
+                    for (const r of claimed) r.processed_at = patch.processed_at;
+                    return { data: claimed, error: null };
+                  },
+                }),
+              }),
+            }),
+          };
+        }
+        if (table === 'tg_accounts') {
+          return {
+            select: () => ({
+              eq: () => ({
+                maybeSingle: async () => ({
+                  data: {
+                    user_id: 'user-4photo',
+                    tg_user_id: 88016,
+                    blocked_at: null,
+                    focus_room_id: ROOM_MKT_ID,
+                    focus_set_at: new Date().toISOString(),
+                  },
+                  error: null,
+                }),
+              }),
+            }),
+          };
+        }
+        if (table === 'profiles') {
+          return {
+            select: () => ({
+              eq: () => ({
+                maybeSingle: async () => ({ data: { timezone: 'Europe/Moscow' }, error: null }),
+              }),
+            }),
+          };
+        }
+        if (table === 'tg_dm_messages') {
+          return {
+            select: () => ({
+              eq: () => ({
+                gte: async () => ({ count: 0, error: null }),
+                order: () => ({ limit: async () => ({ data: [], error: null }) }),
+              }),
+            }),
+            insert: async () => ({ error: null }),
+          };
+        }
+        if (table === 'attachments') {
+          return {
+            update: () => ({ eq: async () => ({ error: null }) }),
+          };
+        }
+        if (table === 'cards') {
+          return {
+            select: () => ({
+              eq: () => ({
+                is: async () => ({ data: [], error: null }),
+                maybeSingle: async () => ({ data: { title: 'Референс персонажа' }, error: null }),
+              }),
+            }),
+            update: () => ({ eq: async () => ({ error: null }) }),
+          };
+        }
+        if (table === 'action_log') {
+          return {
+            update: () => ({
+              eq: () => ({
+                eq: () => ({
+                  gte: async () => ({ error: null }),
+                }),
+              }),
+            }),
+          };
+        }
+        if (table === 'tg_message_map') {
+          return { upsert: async () => ({ error: null }) };
+        }
+        return {};
+      },
+    }));
+
+    const app = makeWebhookApp();
+    // Photos 1..3 arrive immediately
+    for (const idx of [1, 2, 3]) {
+      const r = await request(app)
+        .post('/api/telegram/webhook')
+        .set('X-Telegram-Bot-Api-Secret-Token', 'test-webhook-secret')
+        .send({
+          update_id: 6600 + idx,
+          message: {
+            message_id: 1000 + idx,
+            media_group_id: 'album-4-sliding',
+            date: 1700000000,
+            chat: { id: 88016, type: 'private' },
+            from: { id: 88016, is_bot: false, first_name: 'Tester', language_code: 'ru' },
+            ...(idx === 1
+              ? { caption: 'Сделай из фоток задачу смоделировать персонажа до понедельника' }
+              : {}),
+            photo: [{ file_id: `char-p-${idx}`, width: 800, height: 600, file_size: 1000 }],
+          },
+        });
+      expect(r.status).toBe(200);
+      expect(r.body).toEqual({ ok: true, buffered: true });
+    }
+
+    // Photo 4 arrives 15ms later (while flushTelegramMediaBuffer is inside its sliding window sleep)
+    let photo4Promise: Promise<any> | null = null;
+    setTimeout(() => {
+      photo4Promise = request(app)
+        .post('/api/telegram/webhook')
+        .set('X-Telegram-Bot-Api-Secret-Token', 'test-webhook-secret')
+        .send({
+          update_id: 6604,
+          message: {
+            message_id: 1004,
+            media_group_id: 'album-4-sliding',
+            date: 1700000001,
+            chat: { id: 88016, type: 'private' },
+            from: { id: 88016, is_bot: false, first_name: 'Tester', language_code: 'ru' },
+            photo: [{ file_id: 'char-p-4', width: 800, height: 600, file_size: 1000 }],
+          },
+        })
+        .then((r) => r);
+    }, 15);
+
+    const flushRes = await flushTelegramMediaBuffer();
+    if (photo4Promise) await photo4Promise;
+    expect(flushRes).toEqual({ groups: 1, processed: 1 });
+
+    // All 4 photos merged into 1 single card (1 cover + 3 inside)
+    expect(createMediaCardsCount).toBe(1);
+    expect(mockUploadCardAttachmentBuffer).toHaveBeenCalledTimes(3);
+    for (const call of mockUploadCardAttachmentBuffer.mock.calls) {
+      expect(call[0].cardId).toBe(CARD_1_ID);
+    }
+
+    // Agent received forcedCardId = CARD_1_ID and explicit instruction not to duplicate
+    expect(mockRunRoomAgentTurn).toHaveBeenCalledTimes(1);
+    const agentCallArg = (mockRunRoomAgentTurn as any).mock.calls[0][0];
+    expect(agentCallArg.focusedCardId).toBe(CARD_1_ID);
+    expect(agentCallArg.attachmentAlreadyInFocusedCard).toBe(true);
+    expect(agentCallArg.attachedFilesCount).toBe(4);
+    expect(agentCallArg.message).toContain('смоделировать персонажа до понедельника');
+
+    const sends = sentBotCalls.filter((c) => c.method === 'sendMessage');
+    expect(sends).toHaveLength(1);
+    expect(sends[0].payload.text).toContain('Смоделировать персонажа');
+
+    delete process.env.TELEGRAM_ALBUM_MAX_WAIT_MS;
   });
 });

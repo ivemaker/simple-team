@@ -40,6 +40,7 @@ import {
   attachGoogleLinkForUser,
   describeAttachment,
   describeAttachmentWithTitle,
+  extractCreateMediaCardsResult,
   generateTableSummaryWithGemini,
   maybeRenameCardFromAttachment,
   normalizeUploadMimeType,
@@ -379,15 +380,15 @@ async function startServer() {
           return res.status(500).json({ error: rpcErr.message });
         }
 
-        if (Array.isArray(rpcRes) && rpcRes.length > 0) {
-          const createdCard = rpcRes[0];
-          const newCardId = createdCard.card_id || createdCard.id;
-          if (newCardId) {
-            card_ids = [newCardId];
+        const extracted = extractCreateMediaCardsResult(rpcRes);
+        if (extracted.firstCardId) {
+          card_ids = extracted.cardIds;
+          attachment_id = extracted.firstAttachmentId;
+          if (!attachment_id) {
             const { data: attRow } = await supabase
               .from('attachments')
               .select('id')
-              .eq('card_id', newCardId)
+              .eq('card_id', extracted.firstCardId)
               .is('deleted_at', null)
               .order('created_at', { ascending: false })
               .limit(1)

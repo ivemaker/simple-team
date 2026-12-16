@@ -120,10 +120,22 @@ export async function flushTelegramMediaBuffer(): Promise<{ groups: number; proc
 
   const parsedAlbumWait = Number(process.env.TELEGRAM_ALBUM_WAIT_MS);
   const albumWaitMs =
-    Number.isFinite(parsedAlbumWait) && parsedAlbumWait >= 0 ? parsedAlbumWait : 1600;
+    Number.isFinite(parsedAlbumWait) && parsedAlbumWait >= 0 ? parsedAlbumWait : 3000;
+  const parsedAlbumMaxWait = Number(process.env.TELEGRAM_ALBUM_MAX_WAIT_MS);
+  const albumMaxWaitMs =
+    Number.isFinite(parsedAlbumMaxWait) && parsedAlbumMaxWait >= 0 ? parsedAlbumMaxWait : 12000;
   const parsedFwdWait = Number(process.env.TELEGRAM_FORWARD_WAIT_MS);
   const forwardWaitMs =
     Number.isFinite(parsedFwdWait) && parsedFwdWait >= 0 ? parsedFwdWait : 2000;
+
+  const getMaxCreatedMs = (list: any[]): number => {
+    let maxTs = 0;
+    for (const row of list) {
+      const ts = row?.created_at ? Date.parse(row.created_at) : NaN;
+      if (Number.isFinite(ts) && ts > maxTs) maxTs = ts;
+    }
+    return maxTs;
+  };
 
   const groups = new Map<string, any[]>();
   for (const r of rows) {
@@ -147,22 +159,50 @@ export async function flushTelegramMediaBuffer(): Promise<{ groups: number; proc
     const kind: 'album' | 'forward' =
       groupRows[0]?.kind === 'forward' || groupKey.startsWith('fwd:') ? 'forward' : 'album';
     const waitTargetMs = kind === 'forward' ? forwardWaitMs : albumWaitMs;
+    const maxWaitMs = kind === 'forward' ? Math.max(waitTargetMs, 6000) : albumMaxWaitMs;
 
-    let maxCreatedMs = 0;
-    for (const r of groupRows) {
-      const ts = r?.created_at ? Date.parse(r.created_at) : NaN;
-      if (Number.isFinite(ts) && ts > maxCreatedMs) {
-        maxCreatedMs = ts;
-      }
-    }
     if (waitTargetMs > 0) {
-      if (maxCreatedMs > 0) {
-        const elapsed = Date.now() - maxCreatedMs;
-        if (elapsed < waitTargetMs) {
-          await sleep(waitTargetMs - elapsed);
+      let currentMaxCreatedMs = getMaxCreatedMs(groupRows);
+      const waitDeadline = Date.now() + maxWaitMs;
+      while (true) {
+        const now = Date.now();
+        const remainingBudget = waitDeadline - now;
+        if (remainingBudget <= 0) break;
+
+        if (currentMaxCreatedMs > 0) {
+          const elapsed = now - currentMaxCreatedMs;
+          if (elapsed >= waitTargetMs) break;
+          const sleepMs = Math.min(waitTargetMs - elapsed, remainingBudget);
+          if (sleepMs > 0) {
+            await sleep(sleepMs);
+          }
+        } else {
+          await sleep(Math.min(waitTargetMs, remainingBudget));
+          break;
         }
-      } else {
-        await sleep(waitTargetMs);
+
+        // Re-read max(created_at) for this group_key to catch frames that arrived while sleeping
+        try {
+          const bufSel: any = supabase.from('tg_media_buffer').select('created_at');
+          if (bufSel && typeof bufSel.eq === 'function') {
+            const eqRes = bufSel.eq('group_key', groupKey);
+            const { data: latestRows } =
+              eqRes && typeof eqRes.is === 'function'
+                ? await eqRes.is('processed_at', null)
+                : await eqRes;
+            if (Array.isArray(latestRows)) {
+              if (latestRows.length === 0) break;
+              const refreshedMax = getMaxCreatedMs(latestRows);
+              if (refreshedMax > currentMaxCreatedMs) {
+                currentMaxCreatedMs = refreshedMax;
+                continue;
+              }
+            }
+          }
+        } catch {
+          // Ignore if minimal unit test mock does not implement chained eq() on select()
+        }
+        break;
       }
     }
 

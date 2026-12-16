@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.19.6] — Фикс create_media_cards, скользящее окно альбомов и обновление задачи агентом (Этап 1)
+
+### Патч 0.19.6
+- Поднята версия клиента в `src/version.ts` до `'0.19.6'`.
+- **Разбор результата RPC `create_media_cards` (`server/services/attachments.ts`, `server/telegram/media.ts`, `server.ts`):**
+  - добавлен общий хелпер `extractCreateMediaCardsResult(rpcRes)`, поддерживающий как реальный формат SQL-функции `{ card_ids: string[], attachment_ids: string[] }`, так и легаси-формат массива `[{ card_id, id, attachment_id }]`;
+  - все вызовы `create_media_cards` (`createOneCardFromItem`, `attachGoogleLinkForUser`, `uploadCardAttachmentBuffer`, `/api/tables/google`) переведены на `extractCreateMediaCardsResult(rpcRes)` с использованием `firstCardId` и `firstAttachmentId` без лишнего запроса к `attachments` при наличии `attachment_ids`.
+- **Скользящее окно склейки альбомов (`server/telegram/routes.ts`):**
+  - в `flushTelegramMediaBuffer()` окно ожидания для `album` увеличено до `3000 мс` по умолчанию (с максимумом `12000 мс`, переопределение через `TELEGRAM_ALBUM_WAIT_MS` / `TELEGRAM_ALBUM_MAX_WAIT_MS`): после сна сервер перечитывает `max(created_at)` для `group_key` и продлевает ожидание при долёте новых фото с мобильного клиента до захвата `tg_chat_locks` и всей пачки.
+- **Обновление созданной карточки с файлами вместо дубля (`server/telegram/media.ts`, `server/telegram/dmAgent.ts`, `server/services/agentCore.ts`):**
+  - при командах к альбому/файлу вроде «Сделай из фоток задачу смоделировать персонажа до понедельника» в `runTelegramDmTurn` -> `runRoomAgentTurn` передаются `forcedCardId: primaryCardId`, `attachmentAlreadyInFocusedCard: true` и `attachedFilesCount`; агент получает явную инструкцию обновить существующую карточку через `update_card`, не создавая дубль через `create_card`.
+- **Тесты и документация:** в `server/__tests__/telegramMediaAndLinks.test.ts` моки `create_media_cards` обновлены под реальный формат БД `{ card_ids, attachment_ids }`, добавлены регрессионные тесты `0.19.6` для `extractCreateMediaCardsResult`, Google-ссылок, скользящего окна альбома из 4 фото и передачи `forcedCardId` в агент; обновлена документация `docs/review.md`.
+
+#### Для соцсетей / релиза
+- Исправили склейку фотоальбомов в Telegram-боте SimpleTeam: кадры больше не теряются при задержках мобильной сети, все файлы попадают в одну карточку, а команды вроде «Сделай из фоток задачу до понедельника» сразу превращают эту карточку в задачу без создания лишних дублей.
+
 ## [0.19.5] — Фикс альбомов на вебхуке Telegram, диагностики ошибок и позиционирования карточек (Этап 1)
 
 ### Патч 0.19.5

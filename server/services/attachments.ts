@@ -77,13 +77,69 @@ export async function getNextRightmostCardPosition(
         ? rightmostCard.pos_y
         : 0;
 
-    return {
-      x: Math.round(maxRight + 40),
-      y: Math.round(py),
-    };
+  return {
+    x: Math.round(maxRight + 40),
+    y: Math.round(py),
+  };
   } catch {
     return { x: 0, y: 0 };
   }
+}
+
+export interface CreateMediaCardsExtracted {
+  cardIds: string[];
+  attachmentIds: string[];
+  firstCardId: string;
+  firstAttachmentId: string | null;
+}
+
+export function extractCreateMediaCardsResult(rpcRes: unknown): CreateMediaCardsExtracted {
+  const cardIds: string[] = [];
+  const attachmentIds: string[] = [];
+
+  const pushUnique = (arr: string[], val: unknown) => {
+    if (typeof val === 'string') {
+      const trimmed = val.trim();
+      if (trimmed && !arr.includes(trimmed)) {
+        arr.push(trimmed);
+      }
+    }
+  };
+
+  if (Array.isArray(rpcRes)) {
+    for (const item of rpcRes) {
+      if (typeof item === 'string') {
+        pushUnique(cardIds, item);
+      } else if (item && typeof item === 'object') {
+        const obj = item as Record<string, any>;
+        pushUnique(cardIds, obj.card_id ?? obj.id);
+        pushUnique(attachmentIds, obj.attachment_id);
+        if (Array.isArray(obj.card_ids)) {
+          for (const cid of obj.card_ids) pushUnique(cardIds, cid);
+        }
+        if (Array.isArray(obj.attachment_ids)) {
+          for (const aid of obj.attachment_ids) pushUnique(attachmentIds, aid);
+        }
+      }
+    }
+  } else if (rpcRes && typeof rpcRes === 'object') {
+    const obj = rpcRes as Record<string, any>;
+    if (Array.isArray(obj.card_ids)) {
+      for (const cid of obj.card_ids) pushUnique(cardIds, cid);
+    }
+    if (Array.isArray(obj.attachment_ids)) {
+      for (const aid of obj.attachment_ids) pushUnique(attachmentIds, aid);
+    }
+    pushUnique(cardIds, obj.card_id ?? obj.id);
+    pushUnique(attachmentIds, obj.attachment_id);
+  }
+
+  return {
+    cardIds,
+    attachmentIds,
+    firstCardId: cardIds[0] || '',
+    firstAttachmentId: attachmentIds[0] || null,
+  };
 }
 
 export function normalizeUploadMimeType(rawContentType: string | undefined, fileName?: string): string {
@@ -1280,15 +1336,15 @@ export async function attachGoogleLinkForUser(params: {
 
     if (rpcErr) throw new Error(rpcErr.message);
 
-    if (Array.isArray(rpcRes) && rpcRes.length > 0) {
-      const createdCard = rpcRes[0];
-      const newCardId = createdCard.card_id || createdCard.id;
-      if (newCardId) {
-        card_ids = [newCardId];
+    const extracted = extractCreateMediaCardsResult(rpcRes);
+    if (extracted.firstCardId) {
+      card_ids = extracted.cardIds;
+      attachment_id = extracted.firstAttachmentId;
+      if (!attachment_id) {
         const { data: attRow } = await supabase
           .from('attachments')
           .select('id')
-          .eq('card_id', newCardId)
+          .eq('card_id', extracted.firstCardId)
           .is('deleted_at', null)
           .order('created_at', { ascending: false })
           .limit(1)
@@ -1728,13 +1784,14 @@ export async function uploadCardAttachmentBuffer(params: {
       throw new HttpServiceError(500, mediaErr.message);
     }
 
-    const created = Array.isArray(mediaRes) && mediaRes.length > 0 ? mediaRes[0] : null;
-    finalCardId = created?.card_id || created?.id || params.cardId;
+    const extracted = extractCreateMediaCardsResult(mediaRes);
+    finalCardId = extracted.firstCardId || params.cardId;
     finalRoomId = childRoomId;
     createdNewCard = finalCardId !== params.cardId;
     finalCardTitle = baseName;
 
-    if (finalCardId) {
+    attachmentId = extracted.firstAttachmentId;
+    if (!attachmentId && finalCardId) {
       const { data: attRow } = await supabase
         .from('attachments')
         .select('id')
