@@ -177,4 +177,116 @@ describe('Telegram Webhook & Flush Routes', () => {
     expect(mockFlushTelegramOutbox).toHaveBeenCalledWith(50);
     expect(mockCleanupOldUpdates).toHaveBeenCalledTimes(1);
   });
+
+  it('POST /api/telegram/webhook returns 200 { ok: true, buffered: true } immediately for media_group_id without tg_acquire_chat_lock', async () => {
+    const bufferInserts: any[] = [];
+    const tgUpdatesPatches: Array<{ update_id: number; patch: any }> = [];
+    const rpcCalls: string[] = [];
+
+    mockGetSupabaseAdmin.mockImplementation(() => ({
+      rpc: async (fnName: string) => {
+        rpcCalls.push(fnName);
+        return { data: true, error: null };
+      },
+      from: (table: string) => {
+        if (table === 'tg_updates') {
+          return {
+            insert: async () => ({ error: null }),
+            update: (patch: any) => ({
+              eq: async (_col: string, val: number) => {
+                tgUpdatesPatches.push({ update_id: val, patch });
+                return { error: null };
+              },
+            }),
+          };
+        }
+        if (table === 'tg_media_buffer') {
+          return {
+            insert: async (row: any) => {
+              bufferInserts.push(row);
+              return { error: null };
+            },
+          };
+        }
+        throw new Error(`Unexpected table ${table}`);
+      },
+    }));
+
+    const app = buildTestApp();
+    const res = await request(app)
+      .post('/api/telegram/webhook')
+      .set('X-Telegram-Bot-Api-Secret-Token', 'test-webhook-secret')
+      .send({
+        update_id: 888001,
+        message: {
+          message_id: 42,
+          media_group_id: 'grp-fast-1',
+          chat: { id: 55502, type: 'private' },
+          from: { id: 55502, is_bot: false, first_name: 'Ivan' },
+          photo: [{ file_id: 'f-1', width: 100, height: 100, file_size: 500 }],
+          date: 1700000000,
+        },
+      });
+
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ ok: true, buffered: true });
+    expect(bufferInserts).toHaveLength(1);
+    expect(bufferInserts[0].group_key).toBe('album:55502:grp-fast-1');
+    expect(rpcCalls).not.toContain('tg_acquire_chat_lock');
+    expect(mockProcessTelegramUpdate).not.toHaveBeenCalled();
+    expect(tgUpdatesPatches.some((u) => u.update_id === 888001 && u.patch.status === 'done')).toBe(
+      true
+    );
+  });
+
+  it('POST /api/telegram/webhook records error status and message in tg_updates when handler throws', async () => {
+    const tgUpdatesPatches: Array<{ update_id: number; patch: any }> = [];
+
+    mockGetSupabaseAdmin.mockImplementation(() => ({
+      rpc: async () => ({ data: true, error: null }),
+      from: (table: string) => {
+        if (table === 'tg_updates') {
+          return {
+            insert: async () => ({ error: null }),
+            update: (patch: any) => ({
+              eq: async (_col: string, val: number) => {
+                tgUpdatesPatches.push({ update_id: val, patch });
+                return { error: null };
+              },
+            }),
+          };
+        }
+        throw new Error(`Unexpected table ${table}`);
+      },
+    }));
+
+    mockProcessTelegramUpdate.mockRejectedValueOnce({
+      error: new Error('Simulated handler explosion'),
+    });
+
+    const app = buildTestApp();
+    const res = await request(app)
+      .post('/api/telegram/webhook')
+      .set('X-Telegram-Bot-Api-Secret-Token', 'test-webhook-secret')
+      .send({
+        update_id: 888002,
+        message: {
+          message_id: 43,
+          chat: { id: 55503, type: 'private' },
+          from: { id: 55503, is_bot: false, first_name: 'Ivan' },
+          text: 'Привет',
+          date: 1700000000,
+        },
+      });
+
+    expect(res.status).toBe(200);
+    expect(
+      tgUpdatesPatches.some(
+        (u) =>
+          u.update_id === 888002 &&
+          u.patch.status === 'error' &&
+          String(u.patch.error).includes('Simulated handler explosion')
+      )
+    ).toBe(true);
+  });
 });

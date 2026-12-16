@@ -2,7 +2,7 @@ import dns from 'dns/promises';
 import net from 'net';
 import { ServerLang, st } from '../i18n';
 import { logAiUsage, updateCardEmbedding } from '../gemini';
-import { attachGoogleLinkForUser } from '../services/attachments';
+import { attachGoogleLinkForUser, getNextRightmostCardPosition } from '../services/attachments';
 import { getSupabaseAdmin } from '../supabase';
 import { sanitizeUserComment, truncateDescriptionAt300 } from '../attachmentTitleUtils';
 import { parseGoogleLink } from '../../src/utils/googleLinks';
@@ -442,14 +442,16 @@ async function createNoteCardInRoom(params: {
     finalTitle = uniqTitle.trim();
   }
 
+  const nextPos = await getNextRightmostCardPosition(supabase, params.roomId);
+
   const { data: created, error } = await supabase
     .from('cards')
     .insert({
       room_id: params.roomId,
       title: finalTitle,
       body: params.body,
-      pos_x: 0,
-      pos_y: 0,
+      pos_x: nextPos.x,
+      pos_y: nextPos.y,
       width: 260,
       height: 110,
       type: 'note',
@@ -523,14 +525,19 @@ export async function processTelegramLinks(params: {
 
     for (const item of links) {
       if (item.kind === 'google') {
+        const effectiveCardId = links.length === 1 ? targetCardId || null : null;
+        const nextPos = effectiveCardId
+          ? null
+          : await getNextRightmostCardPosition(supabase, targetRoomId);
         const gRes = await attachGoogleLinkForUser({
           userId,
           supabase,
           lang,
           channel: 'telegram',
           url: item.url,
-          card_id: links.length === 1 ? targetCardId || null : null,
+          card_id: effectiveCardId,
           room_id: targetRoomId,
+          ...(nextPos ? { pos_x: nextPos.x, pos_y: nextPos.y } : {}),
           userComment: cleanComment,
         });
         anyMutated = true;

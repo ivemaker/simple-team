@@ -37,6 +37,55 @@ export function sanitizeFileName(rawName: string): string {
   return base.replace(/[^a-zA-Z0-9._-]/g, '_') || 'file';
 }
 
+export async function getNextRightmostCardPosition(
+  supabase: SupabaseAdminClient,
+  roomId: string
+): Promise<{ x: number; y: number }> {
+  try {
+    const cardsTable: any = supabase?.from?.('cards');
+    if (!cardsTable || typeof cardsTable.select !== 'function') {
+      return { x: 0, y: 0 };
+    }
+    const { data, error } = await cardsTable
+      .select('pos_x, pos_y, width')
+      .eq('room_id', roomId)
+      .is('deleted_at', null);
+
+    if (error || !Array.isArray(data) || data.length === 0) {
+      return { x: 0, y: 0 };
+    }
+
+    let maxRight = -Infinity;
+    let rightmostCard: any = null;
+    for (const c of data) {
+      const px = typeof c?.pos_x === 'number' && Number.isFinite(c.pos_x) ? c.pos_x : 0;
+      const w =
+        typeof c?.width === 'number' && Number.isFinite(c.width) && c.width > 0 ? c.width : 240;
+      const right = px + w;
+      if (right > maxRight) {
+        maxRight = right;
+        rightmostCard = c;
+      }
+    }
+
+    if (!rightmostCard || !Number.isFinite(maxRight)) {
+      return { x: 0, y: 0 };
+    }
+
+    const py =
+      typeof rightmostCard?.pos_y === 'number' && Number.isFinite(rightmostCard.pos_y)
+        ? rightmostCard.pos_y
+        : 0;
+
+    return {
+      x: Math.round(maxRight + 40),
+      y: Math.round(py),
+    };
+  } catch {
+    return { x: 0, y: 0 };
+  }
+}
+
 export function normalizeUploadMimeType(rawContentType: string | undefined, fileName?: string): string {
   const clean = (rawContentType || '').split(';')[0].trim().toLowerCase();
   if (clean && clean !== 'application/octet-stream' && clean !== 'binary/octet-stream') {

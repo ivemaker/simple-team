@@ -815,18 +815,25 @@ function getLabelMatch(
 }
 
 function findNextFreePosition(cards: RoomCardRow[]): { x: number; y: number } {
-  if (!cards.length) return { x: 100, y: 100 };
+  if (!cards.length) return { x: 0, y: 0 };
   const active = cards.filter((c) => !c.sticker_id);
   const base = active.length > 0 ? active : cards;
-  let maxX = -Infinity;
-  let avgY = 0;
+  let maxRight = -Infinity;
+  let rightmostCard: RoomCardRow | null = null;
   for (const c of base) {
     const right = (c.pos_x || 0) + (c.width || 240);
-    if (right > maxX) maxX = right;
-    avgY += c.pos_y || 0;
+    if (right > maxRight) {
+      maxRight = right;
+      rightmostCard = c;
+    }
   }
-  avgY = Math.round(avgY / base.length);
-  return { x: Math.round((Number.isFinite(maxX) ? maxX : 0) + 48), y: avgY };
+  if (!rightmostCard || !Number.isFinite(maxRight)) {
+    return { x: 0, y: 0 };
+  }
+  return {
+    x: Math.round(maxRight + 40),
+    y: Math.round(rightmostCard.pos_y || 0),
+  };
 }
 
 function isCardLockedBySticker(card: RoomCardRow, idx: CardIndex): boolean {

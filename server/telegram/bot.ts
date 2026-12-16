@@ -2694,7 +2694,8 @@ function registerHandlers(bot: Bot): void {
       });
     } catch (err: any) {
       console.error('Telegram DM agent error:', err?.message || err);
-      await ctx.reply(st(userLang, 'tg.dm_error_generic'));
+      await ctx.reply(st(userLang, 'tg.dm_error_generic')).catch(() => {});
+      throw err;
     }
   });
 
@@ -2782,8 +2783,8 @@ function registerHandlers(bot: Bot): void {
       }
     } catch (err: any) {
       console.error('Telegram non-text message error:', err?.message || err);
-      await ctx.reply(st(userLang, 'tg.dm_error_generic'));
-      return;
+      await ctx.reply(st(userLang, 'tg.dm_error_generic')).catch(() => {});
+      throw err;
     }
 
     const kb = new InlineKeyboard().text(st(userLang, 'tg.btn_change_tz'), 'tz:pick');
@@ -2841,12 +2842,55 @@ function createDirectReplyContext(bot: Bot, chatId: number, sampleMsg: any): Con
   return fakeCtx as Context;
 }
 
+async function recordTgUpdateError(
+  updateIds: Array<number | null | undefined>,
+  err: unknown
+): Promise<void> {
+  const validIds = Array.from(
+    new Set(updateIds.filter((id): id is number => typeof id === 'number' && Number.isFinite(id)))
+  );
+  if (validIds.length === 0) return;
+  try {
+    const supabase = getSupabaseAdmin();
+    const errMsg = String((err as any)?.error?.message || (err as any)?.message || err || 'Unknown error').slice(
+      0,
+      1000
+    );
+    const finishedAt = new Date().toISOString();
+    for (const updateId of validIds) {
+      try {
+        const tgUpdatesTable: any = supabase.from('tg_updates');
+        if (tgUpdatesTable && typeof tgUpdatesTable.update === 'function') {
+          await tgUpdatesTable
+            .update({
+              status: 'error',
+              error: errMsg,
+              finished_at: finishedAt,
+            })
+            .eq('update_id', updateId);
+        }
+      } catch {
+        // Ignore if minimal unit test mock does not implement tg_updates.update
+      }
+    }
+  } catch {
+    // Ignore logging errors
+  }
+}
+
 export async function processTelegramBufferedBatch(params: {
   kind: 'album' | 'forward';
   chatId: number;
   updates: any[];
+  updateIds?: number[];
 }): Promise<void> {
-  const { kind, chatId, updates } = params;
+  const { kind, chatId, updates, updateIds } = params;
+  const effectiveUpdateIds: number[] =
+    Array.isArray(updateIds) && updateIds.length > 0
+      ? updateIds
+      : (Array.isArray(updates) ? updates : [])
+          .map((u) => u?.update_id)
+          .filter((id): id is number => typeof id === 'number' && Number.isFinite(id));
   const messages = (Array.isArray(updates) ? updates : [])
     .map((u) => u?.message || u?.edited_message)
     .filter(Boolean)
@@ -2943,7 +2987,8 @@ export async function processTelegramBufferedBatch(params: {
     });
   } catch (err: any) {
     console.error('processTelegramBufferedBatch error:', err?.message || err);
-    await ctx.reply(st(userLang, 'tg.dm_error_generic'));
+    await recordTgUpdateError(effectiveUpdateIds, err);
+    await ctx.reply(st(userLang, 'tg.dm_error_generic')).catch(() => {});
   }
 }
 

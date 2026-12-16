@@ -9,6 +9,7 @@ import { logAiUsage, updateCardEmbedding } from '../gemini';
 import { ServerLang, st } from '../i18n';
 import {
   describeAttachmentWithTitle,
+  getNextRightmostCardPosition,
   maybeRenameCardFromAttachment,
   normalizeUploadMimeType,
   sanitizeFileName,
@@ -821,6 +822,7 @@ export async function handleTelegramMediaItems(params: {
 
     const baseName =
       item.desc.fileName.replace(/\.[^/.]+$/, '').trim() || st(lang, 'action.unnamed_card');
+    const nextPos = await getNextRightmostCardPosition(supabase, target.roomId);
     const { data: rpcRes, error: rpcErr } = await supabase.rpc('create_media_cards', {
       target_room_id: target.roomId,
       requesting_user_id: userId,
@@ -832,8 +834,8 @@ export async function handleTelegramMediaItems(params: {
           name: baseName,
         },
       ],
-      p_x: 0,
-      p_y: 0,
+      p_x: nextPos.x,
+      p_y: nextPos.y,
       p_sticker_id: null,
     });
 
@@ -847,72 +849,7 @@ export async function handleTelegramMediaItems(params: {
       throw new Error('create_media_cards returned no card id');
     }
 
-    const { data: attRow } = await supabase
-      .from('attachments')
-      .select('id')
-      .eq('card_id', newCardId)
-      .is('deleted_at', null)
-      .order('created_at', { ascending: false })
-      .limit(1)
-      .maybeSingle();
-    const attId: string | null = attRow?.id || null;
-
-    const aiRes = await describeAttachmentWithTitle(item.cleanBase64, item.desc.mimeType, {
-      userId,
-      roomId: target.roomId,
-      channel: 'telegram',
-      attachmentId: attId || undefined,
-      fileName: item.desc.fileName,
-      fileSize: item.buffer.length,
-      includeTitle: true,
-      userComment: combinedComment,
-      lang,
-    });
-
-    const aiDescription = aiRes?.description ?? null;
-    const aiTitle = aiRes?.title ?? null;
-
-    const finalDesc =
-      truncateDescriptionAt300(aiDescription || combinedComment, 300) || null;
-    if (attId && finalDesc) {
-      await supabase
-        .from('attachments')
-        .update({ description: finalDesc, is_processing: false })
-        .eq('id', attId);
-    } else if (attId) {
-      await supabase.from('attachments').update({ is_processing: false }).eq('id', attId);
-    }
-
-    const suggestedTitle =
-      aiTitle || (combinedComment ? cleanSmartCardTitle(combinedComment.slice(0, 60)) : null);
-    const renamed: unknown = await maybeRenameCardFromAttachment(
-      supabase,
-      newCardId,
-      baseName,
-      suggestedTitle
-    );
-    let finalTitle = baseName;
-    if (typeof renamed === 'string' && renamed.trim()) {
-      finalTitle = renamed.trim();
-    } else if (renamed === true) {
-      let dbTitle = '';
-      try {
-        const cardsTable: any = supabase.from('cards');
-        if (cardsTable && typeof cardsTable.select === 'function') {
-          const { data: freshCard } = await cardsTable
-            .select('title')
-            .eq('id', newCardId)
-            .maybeSingle();
-          if (typeof freshCard?.title === 'string') {
-            dbTitle = freshCard.title.trim();
-          }
-        }
-      } catch {
-        // Ignore if minimal mock does not implement cards.select
-      }
-      finalTitle = dbTitle || aiTitle || suggestedTitle || baseName;
-    }
-
+    // Apply card type/body immediately so any non-fatal AI/rename issue never leaves a task as note
     const cardPatch: Record<string, any> = {};
     if (intent.asTask) {
       cardPatch.type = 'task';
@@ -925,11 +862,101 @@ export async function handleTelegramMediaItems(params: {
       await supabase.from('cards').update(cardPatch).eq('id', newCardId);
     }
 
-    await updateCardEmbedding(newCardId, {
-      userId,
-      roomId: target.roomId,
-      channel: 'telegram',
-    });
+    let attId: string | null = null;
+    try {
+      const { data: attRow } = await supabase
+        .from('attachments')
+        .select('id')
+        .eq('card_id', newCardId)
+        .is('deleted_at', null)
+        .order('created_at', { ascending: false })
+        .limit(1)
+        .maybeSingle();
+      attId = attRow?.id || null;
+    } catch (attQueryErr: any) {
+      console.warn('Telegram createOneCardFromItem attachment lookup failed:', attQueryErr?.message || attQueryErr);
+    }
+
+    let aiDescription: string | null = null;
+    let aiTitle: string | null = null;
+    try {
+      const aiRes = await describeAttachmentWithTitle(item.cleanBase64, item.desc.mimeType, {
+        userId,
+        roomId: target.roomId,
+        channel: 'telegram',
+        attachmentId: attId || undefined,
+        fileName: item.desc.fileName,
+        fileSize: item.buffer.length,
+        includeTitle: true,
+        userComment: combinedComment,
+        lang,
+      });
+      aiDescription = aiRes?.description ?? null;
+      aiTitle = aiRes?.title ?? null;
+    } catch (aiErr: any) {
+      console.warn('Telegram createOneCardFromItem AI describe failed:', aiErr?.message || aiErr);
+    }
+
+    const finalDesc =
+      truncateDescriptionAt300(aiDescription || combinedComment, 300) || null;
+    if (attId) {
+      try {
+        if (finalDesc) {
+          await supabase
+            .from('attachments')
+            .update({ description: finalDesc, is_processing: false })
+            .eq('id', attId);
+        } else {
+          await supabase.from('attachments').update({ is_processing: false }).eq('id', attId);
+        }
+      } catch (attUpdErr: any) {
+        console.warn('Telegram createOneCardFromItem attachment update failed:', attUpdErr?.message || attUpdErr);
+      }
+    }
+
+    let finalTitle = baseName;
+    const suggestedTitle =
+      aiTitle || (combinedComment ? cleanSmartCardTitle(combinedComment.slice(0, 60)) : null);
+    try {
+      const renamed: unknown = await maybeRenameCardFromAttachment(
+        supabase,
+        newCardId,
+        baseName,
+        suggestedTitle
+      );
+      if (typeof renamed === 'string' && renamed.trim()) {
+        finalTitle = renamed.trim();
+      } else if (renamed === true) {
+        let dbTitle = '';
+        try {
+          const cardsTable: any = supabase.from('cards');
+          if (cardsTable && typeof cardsTable.select === 'function') {
+            const { data: freshCard } = await cardsTable
+              .select('title')
+              .eq('id', newCardId)
+              .maybeSingle();
+            if (typeof freshCard?.title === 'string') {
+              dbTitle = freshCard.title.trim();
+            }
+          }
+        } catch {
+          // Ignore if minimal mock does not implement cards.select
+        }
+        finalTitle = dbTitle || aiTitle || suggestedTitle || baseName;
+      }
+    } catch (renameErr: any) {
+      console.warn('Telegram createOneCardFromItem rename failed:', renameErr?.message || renameErr);
+    }
+
+    try {
+      await updateCardEmbedding(newCardId, {
+        userId,
+        roomId: target.roomId,
+        channel: 'telegram',
+      });
+    } catch (embErr: any) {
+      console.warn('Telegram createOneCardFromItem embedding failed:', embErr?.message || embErr);
+    }
 
     return {
       cardId: newCardId,
@@ -1112,14 +1139,15 @@ export async function executeForwardBatchPick(params: {
       desiredTitle = uniqTitle.trim();
     }
 
+    const nextPos = await getNextRightmostCardPosition(supabase, target.roomId);
     const { data: created, error } = await supabase
       .from('cards')
       .insert({
         room_id: target.roomId,
         title: desiredTitle,
         body: opts.body,
-        pos_x: 0,
-        pos_y: 0,
+        pos_x: nextPos.x,
+        pos_y: nextPos.y,
         width: 260,
         height: opts.type === 'task' ? 120 : 100,
         type: opts.type,

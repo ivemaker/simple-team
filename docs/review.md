@@ -1,6 +1,6 @@
-# SimpleTeam — архитектурный обзор (Этап 0–1, шаги 0.1–1.3, патч 0.19.4)
+# SimpleTeam — архитектурный обзор (Этап 0–1, шаги 0.1–1.3, патч 0.19.5)
 
-Актуальная версия клиента: `0.19.4` (`src/version.ts`).
+Актуальная версия клиента: `0.19.5` (`src/version.ts`).
 
 ## Стек
 
@@ -147,6 +147,10 @@
 - **`server/services/agentCore.ts`:** добавлены DM-инструменты `get_my_notifications` и `mark_notifications_read`.
 - **`server/__tests__/telegramNotificationsAndDigest.test.ts`:** тесты рендера уведомлений, склейки >3 и тихих часов в `flushTelegramOutbox`, reply-комментирования без вызова ИИ, проверки прав в `access_request`, дедупликации `due_soon`/`overdue`, таймзон утренней сводки и `PATCH /api/telegram/settings`.
 - **Патч `0.19.4` (живой тест Этапа 1):** в `routes.ts` добавлены `chat_id` в `tg_updates` и `tg_message_id` / `item_json` в `tg_media_buffer` (`r.item_json ?? r.payload` при захвате); в `media.ts` добавлена null-защита `aiRes?.description` / `aiRes?.title`, корректная обработка boolean-возврата `maybeRenameCardFromAttachment`, исправлено имя таблицы `action_log` и поддержано намерение `asTask` («Закинь в задачу») без ложного срабатывания `dmAgent` или поиска комнаты в `focus.ts`.
+- **Патч `0.19.5` (альбомы на вебхуке, наблюдаемость ошибок и размещение справа):**
+  - `POST /api/telegram/webhook` сразу сохраняет элементы альбомов (`media_group_id`) и пересылок в `tg_media_buffer`, переводит `tg_updates` в `'done'` и мгновенно возвращает `200 { ok: true, buffered: true }` без `sleep` и блокировки `tg_chat_locks`; сборка и обработка пачки перенесена в `flushTelegramMediaBuffer()` внутри `POST /api/telegram/flush` (окно `1600 мс` / `2000 мс` от `max(created_at)`, затем блокировка и атомарный захват);
+  - в `createOneCardFromItem` (`media.ts`) задача/тело карточки применяются сразу после `create_media_cards`, а AI-описание, переименование и эмбеддинг защищены `try/catch`; ошибки в `bot.ts` фиксируются в `tg_updates.status = 'error'` с текстом исключения;
+  - добавлен `getNextRightmostCardPosition` (`server/services/attachments.ts`), применённый для новых карточек из медиа, пересылок, ссылок и ИИ-агента (`max(pos_x + width) + 40`, `pos_y` самой правой карточки или `(0, 0)` для пустой комнаты).
 
 ## Сборка и проверка
 

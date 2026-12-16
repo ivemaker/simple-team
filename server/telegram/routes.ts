@@ -91,6 +91,141 @@ async function releaseChatLock(
   }
 }
 
+export async function flushTelegramMediaBuffer(): Promise<{ groups: number; processed: number }> {
+  let supabase: ReturnType<typeof getSupabaseAdmin>;
+  try {
+    supabase = getSupabaseAdmin();
+  } catch {
+    return { groups: 0, processed: 0 };
+  }
+
+  let rows: any[] = [];
+  try {
+    const bufTable: any = supabase.from('tg_media_buffer');
+    if (!bufTable || typeof bufTable.select !== 'function') {
+      return { groups: 0, processed: 0 };
+    }
+    const { data, error } = await bufTable
+      .select('*')
+      .is('processed_at', null)
+      .order('created_at', { ascending: true })
+      .limit(200);
+    if (error || !Array.isArray(data) || data.length === 0) {
+      return { groups: 0, processed: 0 };
+    }
+    rows = data;
+  } catch {
+    return { groups: 0, processed: 0 };
+  }
+
+  const parsedAlbumWait = Number(process.env.TELEGRAM_ALBUM_WAIT_MS);
+  const albumWaitMs =
+    Number.isFinite(parsedAlbumWait) && parsedAlbumWait >= 0 ? parsedAlbumWait : 1600;
+  const parsedFwdWait = Number(process.env.TELEGRAM_FORWARD_WAIT_MS);
+  const forwardWaitMs =
+    Number.isFinite(parsedFwdWait) && parsedFwdWait >= 0 ? parsedFwdWait : 2000;
+
+  const groups = new Map<string, any[]>();
+  for (const r of rows) {
+    const gk = typeof r?.group_key === 'string' ? r.group_key : '';
+    if (!gk) continue;
+    const list = groups.get(gk) || [];
+    list.push(r);
+    groups.set(gk, list);
+  }
+
+  let processed = 0;
+  for (const [groupKey, groupRows] of groups.entries()) {
+    const rawChatId =
+      groupRows[0]?.chat_id ??
+      groupRows[0]?.item_json?.message?.chat?.id ??
+      groupRows[0]?.payload?.message?.chat?.id ??
+      null;
+    const chatId = Number(rawChatId);
+    if (!Number.isFinite(chatId)) continue;
+
+    const kind: 'album' | 'forward' =
+      groupRows[0]?.kind === 'forward' || groupKey.startsWith('fwd:') ? 'forward' : 'album';
+    const waitTargetMs = kind === 'forward' ? forwardWaitMs : albumWaitMs;
+
+    let maxCreatedMs = 0;
+    for (const r of groupRows) {
+      const ts = r?.created_at ? Date.parse(r.created_at) : NaN;
+      if (Number.isFinite(ts) && ts > maxCreatedMs) {
+        maxCreatedMs = ts;
+      }
+    }
+    if (waitTargetMs > 0) {
+      if (maxCreatedMs > 0) {
+        const elapsed = Date.now() - maxCreatedMs;
+        if (elapsed < waitTargetMs) {
+          await sleep(waitTargetMs - elapsed);
+        }
+      } else {
+        await sleep(waitTargetMs);
+      }
+    }
+
+    const lockToken = crypto.randomUUID();
+    const lockAcquired = await acquireChatLock(supabase, chatId, lockToken);
+    if (!lockAcquired) {
+      continue;
+    }
+
+    try {
+      const { data: claimedRows, error: claimErr } = await supabase
+        .from('tg_media_buffer')
+        .update({ processed_at: new Date().toISOString() })
+        .eq('group_key', groupKey)
+        .is('processed_at', null)
+        .select('*');
+
+      if (claimErr) {
+        console.warn('flushTelegramMediaBuffer claim error:', claimErr.message);
+        continue;
+      }
+      if (!Array.isArray(claimedRows) || claimedRows.length === 0) {
+        continue;
+      }
+
+      const orderedRows = claimedRows
+        .slice()
+        .sort((a: any, b: any) => {
+          const aMsg = a?.item_json ?? a?.payload;
+          const bMsg = b?.item_json ?? b?.payload;
+          return (
+            (Number(a?.tg_message_id ?? aMsg?.message?.message_id) || 0) -
+            (Number(b?.tg_message_id ?? bMsg?.message?.message_id) || 0)
+          );
+        });
+
+      const orderedUpdates = orderedRows
+        .map((r: any) => r?.item_json ?? r?.payload)
+        .filter(Boolean);
+
+      const updateIds = orderedUpdates
+        .map((u: any) => u?.update_id)
+        .filter((id: any): id is number => typeof id === 'number' && Number.isFinite(id));
+
+      if (orderedUpdates.length > 0) {
+        await processTelegramBufferedBatch({
+          kind,
+          chatId,
+          updates: orderedUpdates,
+          updateIds,
+        });
+        processed++;
+      }
+    } catch (batchErr: any) {
+      console.error('flushTelegramMediaBuffer group error:', batchErr?.message || batchErr);
+    } finally {
+      await releaseChatLock(supabase, chatId, lockToken);
+    }
+  }
+
+  return { groups: groups.size, processed };
+}
+
 export function createTelegramRouter(): Router {
   const router = express.Router();
 
@@ -133,25 +268,22 @@ export function createTelegramRouter(): Router {
         return res.status(500).json({ ok: false, error: insertErr.message });
       }
 
-      // Cloud Run buffering for albums (media_group_id) and forwarded messages (forward_origin)
-      // Insert & wait OUTSIDE tg_chat_locks so concurrent updates in the group are never blocked
+      // Buffer albums (media_group_id) and forwarded messages (forward_origin) and return 200 OK IMMEDIATELY
+      // so Telegram does not serialize remaining items of the group behind a slow webhook response.
+      // pg_net / cron invokes POST /api/telegram/flush -> flushTelegramMediaBuffer().
       const incomingMsg = update?.message;
       const isPrivateMsg = incomingMsg?.chat?.type === 'private' && chatId !== null;
-      let bufferSpec: { kind: 'album' | 'forward'; groupKey: string; waitMs: number } | null = null;
+      let bufferSpec: { kind: 'album' | 'forward'; groupKey: string } | null = null;
       if (isPrivateMsg) {
         if (incomingMsg.media_group_id) {
-          const parsedAlbumWait = Number(process.env.TELEGRAM_ALBUM_WAIT_MS);
           bufferSpec = {
             kind: 'album',
             groupKey: `album:${chatId}:${String(incomingMsg.media_group_id)}`,
-            waitMs: Number.isFinite(parsedAlbumWait) && parsedAlbumWait >= 0 ? parsedAlbumWait : 1500,
           };
         } else if (isForwardedMessage(incomingMsg)) {
-          const parsedFwdWait = Number(process.env.TELEGRAM_FORWARD_WAIT_MS);
           bufferSpec = {
             kind: 'forward',
             groupKey: `fwd:${chatId}`,
-            waitMs: Number.isFinite(parsedFwdWait) && parsedFwdWait >= 0 ? parsedFwdWait : 2000,
           };
         }
       }
@@ -165,12 +297,17 @@ export function createTelegramRouter(): Router {
           item_json: update,
           payload: update,
         });
-        if (bufErr) {
-          console.warn('tg_media_buffer insert warning (falling back):', bufErr.message);
-          bufferSpec = null;
-        } else if (bufferSpec.waitMs > 0) {
-          await sleep(bufferSpec.waitMs);
+        if (!bufErr) {
+          await supabase
+            .from('tg_updates')
+            .update({
+              status: 'done',
+              finished_at: new Date().toISOString(),
+            })
+            .eq('update_id', updateId);
+          return res.status(200).json({ ok: true, buffered: true });
         }
+        console.warn('tg_media_buffer insert warning (falling back):', bufErr.message);
       }
 
       const lockToken = crypto.randomUUID();
@@ -185,50 +322,7 @@ export function createTelegramRouter(): Router {
       }
 
       try {
-        if (bufferSpec && chatId !== null) {
-          const { data: claimedRows, error: claimErr } = await supabase
-            .from('tg_media_buffer')
-            .update({ processed_at: new Date().toISOString() })
-            .eq('group_key', bufferSpec.groupKey)
-            .is('processed_at', null)
-            .select('*');
-
-          if (claimErr) {
-            console.warn('tg_media_buffer claim warning (falling back):', claimErr.message);
-            await processTelegramUpdate(update);
-          } else if (Array.isArray(claimedRows) && claimedRows.length > 0) {
-            const orderedUpdates = claimedRows
-              .slice()
-              .sort((a: any, b: any) => {
-                const aMsg = a?.item_json ?? a?.payload;
-                const bMsg = b?.item_json ?? b?.payload;
-                return (
-                  (Number(a?.tg_message_id ?? aMsg?.message?.message_id) || 0) -
-                  (Number(b?.tg_message_id ?? bMsg?.message?.message_id) || 0)
-                );
-              })
-              .map((r: any) => r.item_json ?? r.payload)
-              .filter(Boolean);
-
-            await processTelegramBufferedBatch({
-              kind: bufferSpec.kind,
-              chatId,
-              updates: orderedUpdates.length > 0 ? orderedUpdates : [update],
-            });
-          } else {
-            // Another concurrent webhook already claimed and processed this group
-            await supabase
-              .from('tg_updates')
-              .update({
-                status: 'done',
-                finished_at: new Date().toISOString(),
-              })
-              .eq('update_id', updateId);
-            return res.status(200).json({ ok: true, buffered: true });
-          }
-        } else {
-          await processTelegramUpdate(update);
-        }
+        await processTelegramUpdate(update);
 
         await supabase
           .from('tg_updates')
@@ -239,11 +333,14 @@ export function createTelegramRouter(): Router {
           .eq('update_id', updateId);
       } catch (procErr: any) {
         console.error('processTelegramUpdate error:', procErr);
+        const errMsg = String(
+          procErr?.error?.message || procErr?.message || procErr || 'Unknown error'
+        ).slice(0, 1000);
         await supabase
           .from('tg_updates')
           .update({
             status: 'error',
-            error: String(procErr?.message || procErr || 'Unknown error').slice(0, 1000),
+            error: errMsg,
             finished_at: new Date().toISOString(),
           })
           .eq('update_id', updateId);
@@ -279,6 +376,8 @@ export function createTelegramRouter(): Router {
         typeof req.body?.limit === 'number' && req.body.limit > 0 && req.body.limit <= 200
           ? Math.floor(req.body.limit)
           : 50;
+
+      await flushTelegramMediaBuffer();
 
       await maybeRunDueAndDigestTick({
         skip: req.query?.skip_digest === '1' || req.body?.skip_digest === true,

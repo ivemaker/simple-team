@@ -103,11 +103,12 @@ import {
   wrapUntrustedForwardText,
 } from '../telegram/media';
 import {
+  processTelegramBufferedBatch,
   processTelegramUpdate,
   resetTelegramBotForTests,
   setTelegramBotApiTransformerForTests,
 } from '../telegram/bot';
-import { createTelegramRouter } from '../telegram/routes';
+import { createTelegramRouter, flushTelegramMediaBuffer } from '../telegram/routes';
 
 const ROOM_INBOX_ID = '11111111-1111-4111-8111-111111111111';
 const ROOM_MKT_ID = '22222222-2222-4222-8222-222222222222';
@@ -291,6 +292,7 @@ describe('Telegram Stage 1.2: Voice, Media Albums, Links, Refresh, SSRF & Forwar
       tg_message_id: number;
       item_json: any;
       payload: any;
+      created_at: string;
       processed_at: string | null;
     }> = [];
     let lockHeld = false;
@@ -395,10 +397,21 @@ describe('Telegram Stage 1.2: Voice, Media Albums, Links, Refresh, SSRF & Forwar
                 tg_message_id: row.tg_message_id,
                 item_json: row.item_json,
                 payload: row.payload,
+                created_at: new Date().toISOString(),
                 processed_at: null,
               });
               return { error: null };
             },
+            select: () => ({
+              is: (_col: string, _val: null) => ({
+                order: () => ({
+                  limit: async () => ({
+                    data: bufferRows.filter((r) => r.processed_at === null),
+                    error: null,
+                  }),
+                }),
+              }),
+            }),
             update: (patch: { processed_at: string }) => ({
               eq: (_c1: string, groupKey: string) => ({
                 is: (_c2: string, _nullVal: null) => ({
@@ -490,7 +503,15 @@ describe('Telegram Stage 1.2: Voice, Media Albums, Links, Refresh, SSRF & Forwar
 
     for (const res of responses) {
       expect(res.status).toBe(200);
+      expect(res.body).toEqual({ ok: true, buffered: true });
     }
+
+    // Webhook returned immediately without acquiring tg_chat_locks
+    expect(timeline.indexOf('acquire_lock')).toBe(-1);
+
+    // Trigger background buffer flush (pg_net -> POST /api/telegram/flush)
+    const flushRes = await flushTelegramMediaBuffer();
+    expect(flushRes).toEqual({ groups: 1, processed: 1 });
 
     // All 5 buffer inserts MUST store tg_message_id & item_json and happen BEFORE tg_acquire_chat_lock
     expect(bufferRows).toHaveLength(5);
@@ -1141,9 +1162,24 @@ describe('Telegram Stage 1.2: Voice, Media Albums, Links, Refresh, SSRF & Forwar
         if (table === 'tg_media_buffer') {
           return {
             insert: async (row: any) => {
-              bufferRows.push({ ...row, id: `b-${bufferRows.length + 1}`, processed_at: null });
+              bufferRows.push({
+                ...row,
+                id: `b-${bufferRows.length + 1}`,
+                created_at: new Date().toISOString(),
+                processed_at: null,
+              });
               return { error: null };
             },
+            select: () => ({
+              is: () => ({
+                order: () => ({
+                  limit: async () => ({
+                    data: bufferRows.filter((r) => r.processed_at === null),
+                    error: null,
+                  }),
+                }),
+              }),
+            }),
             update: (patch: { processed_at: string }) => ({
               eq: (_c: string, key: string) => ({
                 is: () => ({
@@ -1244,7 +1280,10 @@ describe('Telegram Stage 1.2: Voice, Media Albums, Links, Refresh, SSRF & Forwar
 
     for (const res of responses) {
       expect(res.status).toBe(200);
+      expect(res.body).toEqual({ ok: true, buffered: true });
     }
+
+    await flushTelegramMediaBuffer();
 
     expect(createMediaCardsCount).toBe(1);
     expect(mockUploadCardAttachmentBuffer).toHaveBeenCalledTimes(2);
@@ -1337,9 +1376,24 @@ describe('Telegram Stage 1.2: Voice, Media Albums, Links, Refresh, SSRF & Forwar
         if (table === 'tg_media_buffer') {
           return {
             insert: async (row: any) => {
-              bufferRows.push({ ...row, id: `bt-${bufferRows.length + 1}`, processed_at: null });
+              bufferRows.push({
+                ...row,
+                id: `bt-${bufferRows.length + 1}`,
+                created_at: new Date().toISOString(),
+                processed_at: null,
+              });
               return { error: null };
             },
+            select: () => ({
+              is: () => ({
+                order: () => ({
+                  limit: async () => ({
+                    data: bufferRows.filter((r) => r.processed_at === null),
+                    error: null,
+                  }),
+                }),
+              }),
+            }),
             update: (patch: { processed_at: string }) => ({
               eq: (_c: string, key: string) => ({
                 is: () => ({
@@ -1430,7 +1484,10 @@ describe('Telegram Stage 1.2: Voice, Media Albums, Links, Refresh, SSRF & Forwar
 
     for (const res of responses) {
       expect(res.status).toBe(200);
+      expect(res.body).toEqual({ ok: true, buffered: true });
     }
+
+    await flushTelegramMediaBuffer();
 
     // Never invokes DM agent to create a duplicate card
     expect(mockRunRoomAgentTurn).not.toHaveBeenCalled();
@@ -1448,5 +1505,425 @@ describe('Telegram Stage 1.2: Voice, Media Albums, Links, Refresh, SSRF & Forwar
     expect(sends).toHaveLength(1);
     expect(sends[0].payload.text).toContain('Комната: Маркетинг');
     expect(sends[0].payload.text).toContain('3 файлов');
+  });
+
+  it('places new media cards to the right of rightmost active card (maxRight + 40, rightmost.pos_y) and handles empty rooms at (0, 0) (0.19.5)', async () => {
+    const rpcPositions: Array<{ p_x: number; p_y: number }> = [];
+    let existingCards: Array<{ pos_x: number; pos_y: number; width: number | null }> = [
+      { pos_x: 100, pos_y: 80, width: 240 },
+      { pos_x: 420, pos_y: 135, width: 300 },
+    ];
+
+    global.fetch = vi.fn(async (input: any) => {
+      const url = String(input);
+      if (url.includes('/getFile')) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              ok: true,
+              result: { file_id: 'pos-p-1', file_size: 500, file_path: 'photos/pos.jpg' },
+            }),
+        } as any;
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-length': '4' }),
+        arrayBuffer: async () => Uint8Array.from([0xff, 0xd8, 0xff, 0xd9]).buffer,
+      } as any;
+    }) as any;
+
+    mockDescribeAttachmentWithTitle.mockResolvedValue({ title: 'Макет', description: 'Описание' });
+    mockMaybeRenameCardFromAttachment.mockResolvedValue('Макет');
+
+    mockGetSupabaseAdmin.mockImplementation(() => ({
+      rpc: async (fn: string, args: any) => {
+        if (fn === 'tg_list_user_rooms') {
+          return {
+            data: [{ room_id: ROOM_MKT_ID, title: 'Маркетинг', path: 'Маркетинг', is_inbox: false }],
+            error: null,
+          };
+        }
+        if (fn === 'user_has_room_access') return { data: true, error: null };
+        if (fn === 'user_can_edit_room') return { data: true, error: null };
+        if (fn === 'create_media_cards') {
+          rpcPositions.push({ p_x: args.p_x, p_y: args.p_y });
+          return { data: [{ card_id: CARD_1_ID }], error: null };
+        }
+        return { data: null, error: null };
+      },
+      storage: {
+        from: () => ({
+          upload: async () => ({ error: null }),
+          getPublicUrl: (path: string) => ({ data: { publicUrl: `https://cdn.test/${path}` } }),
+        }),
+      },
+      from: (table: string) => {
+        if (table === 'tg_accounts') {
+          return {
+            select: () => ({
+              eq: () => ({
+                maybeSingle: async () => ({
+                  data: {
+                    user_id: 'user-pos-1',
+                    tg_user_id: 88012,
+                    blocked_at: null,
+                    focus_room_id: ROOM_MKT_ID,
+                    focus_set_at: new Date().toISOString(),
+                  },
+                  error: null,
+                }),
+              }),
+            }),
+          };
+        }
+        if (table === 'cards') {
+          return {
+            select: () => ({
+              eq: () => ({
+                is: async () => ({ data: existingCards, error: null }),
+                maybeSingle: async () => ({ data: { title: 'Макет' }, error: null }),
+              }),
+            }),
+            update: () => ({ eq: async () => ({ error: null }) }),
+          };
+        }
+        if (table === 'attachments') {
+          return {
+            select: () => ({
+              eq: () => ({
+                is: () => ({
+                  order: () => ({
+                    limit: () => ({
+                      maybeSingle: async () => ({ data: { id: 'att-pos-1' }, error: null }),
+                    }),
+                  }),
+                }),
+              }),
+            }),
+            update: () => ({ eq: async () => ({ error: null }) }),
+          };
+        }
+        if (table === 'action_log') {
+          return { update: () => ({ eq: () => ({ eq: () => ({ gte: async () => ({ error: null }) }) }) }) };
+        }
+        if (table === 'tg_message_map') {
+          return { upsert: async () => ({ error: null }) };
+        }
+        return {};
+      },
+    }));
+
+    // 1. Room with existing cards -> maxRight = 420 + 300 = 720 -> p_x = 760, p_y = 135
+    await processTelegramUpdate({
+      update_id: 6301,
+      message: {
+        message_id: 901,
+        date: 1700000000,
+        chat: { id: 88012, type: 'private' },
+        from: { id: 88012, is_bot: false, first_name: 'Tester', language_code: 'ru' },
+        photo: [{ file_id: 'pos-p-1', width: 800, height: 600, file_size: 500 }],
+      },
+    });
+    expect(rpcPositions[0]).toEqual({ p_x: 760, p_y: 135 });
+
+    // 2. Empty room -> p_x = 0, p_y = 0
+    existingCards = [];
+    await processTelegramUpdate({
+      update_id: 6302,
+      message: {
+        message_id: 902,
+        date: 1700000001,
+        chat: { id: 88012, type: 'private' },
+        from: { id: 88012, is_bot: false, first_name: 'Tester', language_code: 'ru' },
+        photo: [{ file_id: 'pos-p-1', width: 800, height: 600, file_size: 500 }],
+      },
+    });
+    expect(rpcPositions[1]).toEqual({ p_x: 0, p_y: 0 });
+  });
+
+  it('completes 3-photo "Закинь в задачу" album even when AI/rename/embedding reject, and records batch errors in tg_updates (0.19.5)', async () => {
+    const bufferRows: any[] = [];
+    const cardUpdates: any[] = [];
+    const attUpdates: any[] = [];
+    const tgUpdatesPatches: Array<{ update_id: number; patch: any }> = [];
+
+    global.fetch = vi.fn(async (input: any) => {
+      const url = String(input);
+      if (url.includes('/getFile')) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              ok: true,
+              result: { file_id: 'resilient-p', file_size: 1000, file_path: 'photos/resilient.jpg' },
+            }),
+        } as any;
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-length': '4' }),
+        arrayBuffer: async () => Uint8Array.from([0xff, 0xd8, 0xff, 0xd9]).buffer,
+      } as any;
+    }) as any;
+
+    mockDescribeAttachmentWithTitle.mockRejectedValueOnce(new Error('Gemini quota exceeded'));
+    mockMaybeRenameCardFromAttachment.mockRejectedValueOnce(new Error('Rename RPC hiccup'));
+    mockUpdateCardEmbedding.mockRejectedValueOnce(new Error('Embedding timeout'));
+    mockUploadCardAttachmentBuffer.mockResolvedValue({
+      payload: { id: 'att-extra-res', url: 'https://cdn.test/extra.jpg', storagePath: 'rooms/r/extra.jpg' },
+      backgroundPromise: Promise.resolve(),
+    });
+
+    mockGetSupabaseAdmin.mockImplementation(() => ({
+      rpc: async (fn: string) => {
+        if (fn === 'tg_acquire_chat_lock') return { data: true, error: null };
+        if (fn === 'tg_release_chat_lock') return { data: true, error: null };
+        if (fn === 'tg_list_user_rooms') {
+          return {
+            data: [{ room_id: ROOM_MKT_ID, title: 'Маркетинг', path: 'Маркетинг', is_inbox: false }],
+            error: null,
+          };
+        }
+        if (fn === 'user_has_room_access') return { data: true, error: null };
+        if (fn === 'user_can_edit_room') return { data: true, error: null };
+        if (fn === 'create_media_cards') {
+          return { data: [{ card_id: CARD_1_ID }], error: null };
+        }
+        return { data: null, error: null };
+      },
+      storage: {
+        from: () => ({
+          upload: async () => ({ error: null }),
+          getPublicUrl: (path: string) => ({ data: { publicUrl: `https://cdn.test/${path}` } }),
+        }),
+      },
+      from: (table: string) => {
+        if (table === 'tg_updates') {
+          return {
+            insert: async () => ({ error: null }),
+            update: (patch: any) => ({
+              eq: async (_c: string, val: number) => {
+                tgUpdatesPatches.push({ update_id: val, patch });
+                return { error: null };
+              },
+            }),
+            delete: () => ({ eq: async () => ({ error: null }) }),
+          };
+        }
+        if (table === 'tg_media_buffer') {
+          return {
+            insert: async (row: any) => {
+              bufferRows.push({
+                ...row,
+                id: `br-${bufferRows.length + 1}`,
+                created_at: new Date().toISOString(),
+                processed_at: null,
+              });
+              return { error: null };
+            },
+            select: () => ({
+              is: () => ({
+                order: () => ({
+                  limit: async () => ({
+                    data: bufferRows.filter((r) => r.processed_at === null),
+                    error: null,
+                  }),
+                }),
+              }),
+            }),
+            update: (patch: { processed_at: string }) => ({
+              eq: (_c: string, key: string) => ({
+                is: () => ({
+                  select: async () => {
+                    const claimed = bufferRows.filter((r) => r.group_key === key && r.processed_at === null);
+                    for (const r of claimed) r.processed_at = patch.processed_at;
+                    return { data: claimed, error: null };
+                  },
+                }),
+              }),
+            }),
+          };
+        }
+        if (table === 'tg_accounts') {
+          return {
+            select: () => ({
+              eq: () => ({
+                maybeSingle: async () => ({
+                  data: {
+                    user_id: 'user-resilient-1',
+                    tg_user_id: 88013,
+                    blocked_at: null,
+                    focus_room_id: ROOM_MKT_ID,
+                    focus_set_at: new Date().toISOString(),
+                  },
+                  error: null,
+                }),
+              }),
+            }),
+          };
+        }
+        if (table === 'attachments') {
+          return {
+            select: () => ({
+              eq: () => ({
+                is: () => ({
+                  order: () => ({
+                    limit: () => ({
+                      maybeSingle: async () => ({ data: { id: 'att-cover-res' }, error: null }),
+                    }),
+                  }),
+                }),
+              }),
+            }),
+            update: (patch: any) => ({
+              eq: async () => {
+                attUpdates.push(patch);
+                return { error: null };
+              },
+            }),
+          };
+        }
+        if (table === 'cards') {
+          return {
+            update: (patch: any) => ({
+              eq: async (_c: string, id: string) => {
+                cardUpdates.push({ id, patch });
+                return { error: null };
+              },
+            }),
+          };
+        }
+        if (table === 'action_log') {
+          return { update: () => ({ eq: () => ({ eq: () => ({ gte: async () => ({ error: null }) }) }) }) };
+        }
+        if (table === 'tg_message_map') {
+          return { upsert: async () => ({ error: null }) };
+        }
+        return {};
+      },
+    }));
+
+    const app = makeWebhookApp();
+    for (const idx of [1, 2, 3]) {
+      const r = await request(app)
+        .post('/api/telegram/webhook')
+        .set('X-Telegram-Bot-Api-Secret-Token', 'test-webhook-secret')
+        .send({
+          update_id: 6400 + idx,
+          message: {
+            message_id: 950 + idx,
+            media_group_id: 'album-resilient',
+            date: 1700000000,
+            chat: { id: 88013, type: 'private' },
+            from: { id: 88013, is_bot: false, first_name: 'Tester', language_code: 'ru' },
+            ...(idx === 1 ? { caption: 'Закинь в задачу' } : {}),
+            photo: [{ file_id: `res-p-${idx}`, width: 800, height: 600, file_size: 1000 }],
+          },
+        });
+      expect(r.status).toBe(200);
+      expect(r.body).toEqual({ ok: true, buffered: true });
+    }
+
+    await flushTelegramMediaBuffer();
+
+    expect(
+      cardUpdates.some(
+        (u) => u.id === CARD_1_ID && u.patch.type === 'task' && u.patch.status === 'todo'
+      )
+    ).toBe(true);
+    expect(attUpdates.some((u) => u.is_processing === false)).toBe(true);
+
+    const sends = sentBotCalls.filter((c) => c.method === 'sendMessage');
+    expect(sends).toHaveLength(1);
+    expect(sends[0].payload.text).toContain('3 файлов');
+
+    // Now simulate a fatal error inside processTelegramBufferedBatch (e.g. create_media_cards throws)
+    // and verify tg_updates gets status='error' with the exact error message.
+    mockGetSupabaseAdmin.mockImplementation(() => ({
+      rpc: async (fn: string) => {
+        if (fn === 'tg_list_user_rooms') {
+          return {
+            data: [{ room_id: ROOM_MKT_ID, title: 'Маркетинг', path: 'Маркетинг', is_inbox: false }],
+            error: null,
+          };
+        }
+        if (fn === 'user_has_room_access') return { data: true, error: null };
+        if (fn === 'user_can_edit_room') return { data: true, error: null };
+        if (fn === 'create_media_cards') {
+          return { data: null, error: { message: 'FATAL DB RPC failure' } };
+        }
+        return { data: null, error: null };
+      },
+      storage: {
+        from: () => ({
+          upload: async () => ({ error: null }),
+          getPublicUrl: (path: string) => ({ data: { publicUrl: `https://cdn.test/${path}` } }),
+        }),
+      },
+      from: (table: string) => {
+        if (table === 'tg_accounts') {
+          return {
+            select: () => ({
+              eq: () => ({
+                maybeSingle: async () => ({
+                  data: {
+                    user_id: 'user-resilient-1',
+                    tg_user_id: 88013,
+                    blocked_at: null,
+                    focus_room_id: ROOM_MKT_ID,
+                    focus_set_at: new Date().toISOString(),
+                  },
+                  error: null,
+                }),
+              }),
+            }),
+          };
+        }
+        if (table === 'tg_updates') {
+          return {
+            update: (patch: any) => ({
+              eq: async (_c: string, val: number) => {
+                tgUpdatesPatches.push({ update_id: val, patch });
+                return { error: null };
+              },
+            }),
+          };
+        }
+        return {};
+      },
+    }));
+
+    await processTelegramBufferedBatch({
+      kind: 'album',
+      chatId: 88013,
+      updateIds: [6499],
+      updates: [
+        {
+          update_id: 6499,
+          message: {
+            message_id: 999,
+            media_group_id: 'album-fatal',
+            date: 1700000000,
+            chat: { id: 88013, type: 'private' },
+            from: { id: 88013, is_bot: false, first_name: 'Tester', language_code: 'ru' },
+            photo: [{ file_id: 'res-p-fatal', width: 800, height: 600, file_size: 1000 }],
+          },
+        },
+      ],
+    });
+
+    expect(
+      tgUpdatesPatches.some(
+        (u) =>
+          u.update_id === 6499 &&
+          u.patch.status === 'error' &&
+          String(u.patch.error).includes('FATAL DB RPC failure')
+      )
+    ).toBe(true);
   });
 });

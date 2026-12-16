@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.19.5] — Фикс альбомов на вебхуке Telegram, диагностики ошибок и позиционирования карточек (Этап 1)
+
+### Патч 0.19.5
+- Поднята версия клиента в `src/version.ts` до `'0.19.5'`.
+- **Мгновенный `200 OK` для альбомов и пересылок на вебхуке (`server/telegram/routes.ts`):**
+  - `POST /api/telegram/webhook` при получении элемента альбома (`media_group_id`) или пересланного сообщения в ЛС сразу сохраняет его в `tg_media_buffer`, фиксирует `tg_updates.status = 'done'` и немедленно возвращает `200 OK { ok: true, buffered: true }` без `sleep` и блокировки `tg_chat_locks`, чтобы Telegram не задерживал доставку остальных фото альбома;
+  - добавлена функция `flushTelegramMediaBuffer()`, вызываемая в `POST /api/telegram/flush` перед `flushTelegramOutbox()`, которая дожидается окна сборки (`1600 мс` для альбома, `2000 мс` для пересылки от последнего элемента группы), захватывает `tg_chat_locks` и `processed_at IS NULL` и передаёт упорядоченную пачку в `processTelegramBufferedBatch`.
+- **Устойчивость создания карточек из медиа и наблюдаемость ошибок (`server/telegram/media.ts`, `server/telegram/bot.ts`, `server/telegram/routes.ts`):**
+  - в `createOneCardFromItem` обновление типа/статуса/текста задачи (`type: 'task', status: 'todo'`) выполняется сразу после `create_media_cards`, а AI-описание (`describeAttachmentWithTitle`), переименование (`maybeRenameCardFromAttachment`) и пересчёт эмбеддингов (`updateCardEmbedding`) изолированы в `try/catch`, чтобы временный сбой ИИ не срывал создание карточки и не оставлял `is_processing: true`;
+  - обработчики ошибок в `server/telegram/bot.ts` больше не скрывают текст исключения: `tg_updates` обновляется с `status = 'error'` и точным текстом `error` как на одиночном вебхуке, так и в `processTelegramBufferedBatch`.
+- **Позиционирование новых карточек справа (`server/services/attachments.ts`, `server/telegram/media.ts`, `server/telegram/links.ts`, `server/services/agentCore.ts`):**
+  - добавлен общий хелпер `getNextRightmostCardPosition(supabase, roomId)` (и выровнена `findNextFreePosition` в `agentCore.ts`): новая карточка размещается справа от самой правой активной карточки комнаты (`pos_x = max(pos_x + width) + 40`, `pos_y = rightmostCard.pos_y`) или в `{ x: 0, y: 0 }`, если комната пуста.
+- **Тесты и документация:** обновлены и расширены автотесты в `server/__tests__/telegramWebhook.test.ts` и `server/__tests__/telegramMediaAndLinks.test.ts`, обновлена документация `docs/review.md`.
+
+#### Для соцсетей / релиза
+- Фотоальбомы и пересылки в Telegram-боте SimpleTeam теперь обрабатываются без задержек и потерь: бот мгновенно принимает все фотографии пачки, надёжно создаёт карточку или задачу даже при сбоях нейросети и аккуратно ставит новые карточки на доске справа от существующих.
+
 ## [0.19.4] — Исправления после живого тестирования Telegram-бота (Этап 1)
 
 ### Патч 0.19.4
