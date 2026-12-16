@@ -1,6 +1,6 @@
-# SimpleTeam — архитектурный обзор (Этап 0–1, шаги 0.1–1.3, патч 0.19.6)
+# SimpleTeam — архитектурный обзор (Этап 0–1, шаги 0.1–1.3, патч 0.19.7)
 
-Актуальная версия клиента: `0.19.6` (`src/version.ts`).
+Актуальная версия клиента: `0.19.7` (`src/version.ts`).
 
 ## Стек
 
@@ -156,6 +156,11 @@
   - добавлен `extractCreateMediaCardsResult(rpcRes)` (`server/services/attachments.ts`) с поддержкой реального SQL-ответа `{ card_ids, attachment_ids }` и легаси-массивов `[{ card_id }]`, применённый в `media.ts`, `attachments.ts` и `server.ts`;
   - в `flushTelegramMediaBuffer()` реализовано скользящее окно ожидания альбома (`3000 мс` тишины от `max(created_at)`, до `12000 мс`) с перечитыванием `max(created_at)` перед захватом `tg_chat_locks`;
   - при командах к альбому/файлу в `runTelegramDmTurn` -> `runRoomAgentTurn` передаются `forcedCardId: primaryCardId` и `attachmentAlreadyInFocusedCard: true`, чтобы агент обновлял уже созданную карточку через `update_card` без создания дубля.
+
+- **Патч `0.19.7` (привязка `forcedCardId` в `agentCore.ts`, расширенный `asTask` и окно 4 с):**
+  - в `agentCore.ts` `focusedCardId` добавляется в `selectedCardIds` / `verifiedSelectedCards` и гарантируется в `combinedCards` (с дозагрузкой при отсутствии), формируется `selectionContextLine`, в `update_card` поддержан `use_selection: true`, а при `attachmentAlreadyInFocusedCard` системная подсказка передаёт точный `[Kn]` новой карточки;
+  - в `dmAgent.ts` `resolvedCardId` пробрасывается также в `selected_card_ids`;
+  - в `media.ts` (`parseMediaCaptionIntent`) расширен `asTask` на «Сделай из фоток/картинок/файла задачу ...», а в `routes.ts` окно альбома увеличено до `4000 мс` (максимум `15000 мс`).
 
 ## Сборка и проверка
 

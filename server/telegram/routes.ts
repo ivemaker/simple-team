@@ -120,10 +120,10 @@ export async function flushTelegramMediaBuffer(): Promise<{ groups: number; proc
 
   const parsedAlbumWait = Number(process.env.TELEGRAM_ALBUM_WAIT_MS);
   const albumWaitMs =
-    Number.isFinite(parsedAlbumWait) && parsedAlbumWait >= 0 ? parsedAlbumWait : 3000;
+    Number.isFinite(parsedAlbumWait) && parsedAlbumWait >= 0 ? parsedAlbumWait : 4000;
   const parsedAlbumMaxWait = Number(process.env.TELEGRAM_ALBUM_MAX_WAIT_MS);
   const albumMaxWaitMs =
-    Number.isFinite(parsedAlbumMaxWait) && parsedAlbumMaxWait >= 0 ? parsedAlbumMaxWait : 12000;
+    Number.isFinite(parsedAlbumMaxWait) && parsedAlbumMaxWait >= 0 ? parsedAlbumMaxWait : 15000;
   const parsedFwdWait = Number(process.env.TELEGRAM_FORWARD_WAIT_MS);
   const forwardWaitMs =
     Number.isFinite(parsedFwdWait) && parsedFwdWait >= 0 ? parsedFwdWait : 2000;

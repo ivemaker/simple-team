@@ -897,11 +897,19 @@ const AGENT_TOOLS = [
       },
       {
         name: 'update_card',
-        description: 'Update an existing card (title, body, type, status, assignee, dates, or label).',
+        description:
+          'Update an existing card (title, body, type, status, assignee, dates, or label). Use card_ref OR use_selection=true to target the currently selected/focused card.',
         parameters: {
           type: 'OBJECT',
           properties: {
-            card_ref: { type: 'STRING', description: 'Card ref (K1, K2...) or title.' },
+            card_ref: {
+              type: 'STRING',
+              description: 'Card ref (K1, K2...) or title. Optional when use_selection=true.',
+            },
+            use_selection: {
+              type: 'BOOLEAN',
+              description: 'When true, updates the currently selected/focused card automatically.',
+            },
             title: { type: 'STRING', description: 'New card title.' },
             body: { type: 'STRING', description: 'New markdown body.' },
             type: { type: 'STRING', enum: ['note', 'task'], description: 'New card type.' },
@@ -911,7 +919,6 @@ const AGENT_TOOLS = [
             due_at: { type: 'STRING', description: 'New due date YYYY-MM-DD / ISO, or "none" to clear.' },
             label_name: { type: 'STRING', description: 'Color label name, or "none" to clear.' },
           },
-          required: ['card_ref'],
         },
       },
       {
@@ -2213,8 +2220,38 @@ export async function runRoomAgentTurn(params: {
 
   const roomTitle = (roomRes.data?.title || '').trim() || st(userLang, 'format.current_room');
   const allRoomRows: RoomCardRow[] = (cardsRes.data || []) as RoomCardRow[];
-  const cardIdx = buildCardIndex(allRoomRows);
-  const selectedSet = new Set(Array.isArray(params.selected_card_ids) ? params.selected_card_ids : []);
+  const focusedIdClean = typeof params.focusedCardId === 'string' ? params.focusedCardId.trim() : '';
+  const combinedCards: RoomCardRow[] = allRoomRows.slice();
+  if (focusedIdClean && !combinedCards.some((c) => c.id === focusedIdClean)) {
+    try {
+      const { data: focusedRow } = await supabase
+        .from('cards')
+        .select(
+          'id, room_id, child_room_id, title, body, pos_x, pos_y, width, height, type, status, assignee_id, start_at, due_at, has_start_time, has_due_time, checklist, label_id, sticker_id, sticker_layout, sticker_locked, created_at'
+        )
+        .eq('id', focusedIdClean)
+        .is('deleted_at', null)
+        .maybeSingle();
+      if (focusedRow && focusedRow.id) {
+        combinedCards.push(focusedRow as RoomCardRow);
+      }
+    } catch {
+      // Ignore if minimal mock does not support focused card fallback query
+    }
+  }
+  const cardIdx = buildCardIndex(combinedCards);
+  const selectedCardIds = Array.from(
+    new Set(
+      [
+        ...(Array.isArray(params.selected_card_ids) ? params.selected_card_ids : []),
+        ...(focusedIdClean ? [focusedIdClean] : []),
+      ].filter(Boolean)
+    )
+  );
+  const selectedSet = new Set(selectedCardIds);
+  const verifiedSelectedCards = selectedCardIds
+    .map((id) => cardIdx.byId.get(id))
+    .filter((c): c is RoomCardRow => Boolean(c));
   const members: MemberInfo[] = Array.isArray(membersRes.data)
     ? membersRes.data.map((m: any) => ({
         user_id: m.id || m.user_id,
@@ -2320,9 +2357,20 @@ export async function runRoomAgentTurn(params: {
           .join('\n')
       : '';
 
+  const selectionContextLine =
+    verifiedSelectedCards.length > 0
+      ? `\nSELECTED CARDS (${verifiedSelectedCards.length}): ` +
+        verifiedSelectedCards
+          .map(
+            (c) =>
+              `[${cardIdx.refById.get(c.id)}] "${c.title || 'Untitled'}" (id: ${c.id})`
+          )
+          .join(', ')
+      : '';
+
   const focusedCardNote =
-    dmPersonalMode && params.focusedCardId && cardIdx.byId.has(params.focusedCardId)
-      ? `\nREFERENCED CARD IN CURRENT FOCUS: [${cardIdx.refById.get(params.focusedCardId)}] "${cardIdx.byId.get(params.focusedCardId)!.title}" (id: ${params.focusedCardId})`
+    dmPersonalMode && focusedIdClean && cardIdx.byId.has(focusedIdClean)
+      ? `\nREFERENCED CARD IN CURRENT FOCUS: [${cardIdx.refById.get(focusedIdClean)}] "${cardIdx.byId.get(focusedIdClean)!.title}" (id: ${focusedIdClean})`
       : '';
 
   const voiceRule = params.isVoiceInput
@@ -2353,13 +2401,17 @@ export async function runRoomAgentTurn(params: {
    - Keep replies crisp, structured, and Telegram-friendly.${voiceRule}${forwardedRule}`
     : `${voiceRule}${forwardedRule}`;
 
+  const focusedCardObj = focusedIdClean ? cardIdx.byId.get(focusedIdClean) : undefined;
+  const focusedCardRef = focusedIdClean ? cardIdx.refById.get(focusedIdClean) || '' : '';
+  const focusedCardTitleSafe = (focusedCardObj?.title || '').trim() || 'Untitled';
+
   const systemInstruction = `You are the built-in AI assistant inside SimpleTeam — a collaborative infinite spatial canvas workspace with rooms, note/task cards, checklists, stickers, file/media attachments, comments, and vector search.
 
 USER LANGUAGE: ${userLang === 'ru' ? 'Russian (respond in Russian unless user explicitly writes/asks in English)' : 'English (respond in English unless user explicitly writes/asks in Russian)'}.
 PERMISSIONS: ${canEditRoom ? 'User CAN edit this room.' : 'READ-ONLY access (user CANNOT modify cards/checklists/stickers; answer questions and search only).'}
 CURRENT LOCAL DATE/TIME (${localNow.timeZone}): ${localNow.localDateTime} (${localNow.weekday})
 CURRENT DATE/TIME (UTC): ${localNow.utcIso}
-CURRENT ROOM PATH: ${breadcrumbsStr} (roomId: ${roomId})${focusedCardNote}
+CURRENT ROOM PATH: ${breadcrumbsStr} (roomId: ${roomId})${selectionContextLine}${focusedCardNote}
 ROOM MEMBERS: ${membersStr || 'none'}
 AVAILABLE LABELS: ${labelsStr || 'none'}${accessibleRoomsBlock}
 
@@ -2373,20 +2425,18 @@ ${cardLines.join('\n') || '(empty room)'}
 ${memoryLines.length > 0 ? `LONG-TERM MEMORY SUMMARIES (use expand_memory_chunk if details needed):\n${memoryLines.join('\n')}\n` : ''}
 ${
   hasAttachment
-    ? params.attachmentAlreadyInFocusedCard && params.focusedCardId
+    ? params.attachmentAlreadyInFocusedCard && focusedIdClean
       ? `CURRENT CHAT TURN HAS ${
           typeof params.attachedFilesCount === 'number' && params.attachedFilesCount > 1
             ? `${params.attachedFilesCount} UPLOADED ATTACHMENTS`
             : 'AN UPLOADED ATTACHMENT'
         } ALREADY SAVED INSIDE CARD ${
-          cardIdx.byId.has(params.focusedCardId)
-            ? `[${cardIdx.refById.get(params.focusedCardId)}] "${cardIdx.byId.get(params.focusedCardId)!.title}" `
-            : ''
-        }(id: ${params.focusedCardId}):
+          focusedCardRef ? `[${focusedCardRef}] "${focusedCardTitleSafe}" ` : ''
+        }(id: ${focusedIdClean}):
 - URL: ${params.attachment_url}
 - Content-Type: ${params.attachment_content_type || 'unknown'}
 - Description/Transcript: ${params.attachment_description || '(none)'}
-IMPORTANT: All file(s) from this message/album are ALREADY uploaded inside that existing card (id: ${params.focusedCardId}). Do NOT call create_card and do NOT create a duplicate card! If the user asks to turn them into a task, rename, set due date, assign, or modify ("сделай из фоток задачу ...", "поставь дедлайн ..."), you MUST update that card via update_card (card_ref, title, type="task", status="todo", due_at, assignee, body).`
+IMPORTANT: Только что загруженная карточка с файлами имеет номер ${focusedCardRef ? `[${focusedCardRef}]` : ''} (id: ${focusedIdClean}, название: «${focusedCardTitleSafe}»). Для её обновления ВСЕГДА передавай card_ref: "${focusedCardRef || focusedIdClean}" или use_selection: true в update_card (title, type="task", status="todo", due_at, assignee, body), НЕ трогай другие карточки (например [K1]) и не создавай новую через create_card.`
       : `CURRENT CHAT TURN HAS AN UPLOADED ATTACHMENT:
 - URL: ${params.attachment_url}
 - Content-Type: ${params.attachment_content_type || 'unknown'}
@@ -2769,7 +2819,16 @@ OPERATING RULES:
       }
 
       case 'update_card': {
-        const res = resolveCardReference(args.card_ref, cardIdx, userLang);
+        let targetRefOrId: string | undefined | null = args.card_ref;
+        if (args.use_selection === true || (!targetRefOrId && verifiedSelectedCards.length === 1)) {
+          const preferred =
+            (focusedIdClean && verifiedSelectedCards.find((c) => c.id === focusedIdClean)) ||
+            (verifiedSelectedCards.length === 1 ? verifiedSelectedCards[0] : undefined);
+          if (preferred) {
+            targetRefOrId = preferred.id;
+          }
+        }
+        const res = resolveCardReference(targetRefOrId, cardIdx, userLang);
         if (res.error || !res.card) return { error: res.error || st(userLang, 'card.update_not_found') };
         const card = res.card;
         if (isCardLockedBySticker(card, cardIdx)) {

@@ -280,9 +280,13 @@ export function parseMediaCaptionIntent(rawCaption: string | null | undefined): 
   const separateCards = /(?:отдельными\s+карточками|разными\s+карточками|по\s+карточке\s+на\s+файл|каждый\s+отдельно|separate\s+cards|one\s+per\s+file)/i.test(
     withoutUrls
   );
-  const asTask = /(?:^|[\s,(])(?:закинь\s+в\s+задачу|добавь\s+в\s+задачу|поставь\s+в\s+задачу|положи\s+в\s+задачу|сохрани\s+(?:как|в)\s+задачу|сделай\s+(?:из\s+этого\s+)?задач(?:ей|у)|как\s+задачу|в\s+задач[уи]|make\s+(?:it\s+)?(?:a\s+)?task|as\s+(?:a\s+)?task|to\s+tasks?)(?=$|[\s.,!?;:)])/i.test(
-    withoutUrls
-  );
+  const asTaskPattern =
+    '(?:закинь\\s+в\\s+задачу|добавь\\s+в\\s+задачу|поставь\\s+в\\s+задачу|положи\\s+в\\s+задачу|сохрани\\s+(?:как|в)\\s+задачу|сделай\\s+(?:из\\s+(?:этого|фоток|фото|картинок|картинки|файла|файлов|скринов|скриншотов|видео|документов|аудио)\\s+)?задач(?:ей|у)|как\\s+задачу|в\\s+задач[уи]|make\\s+(?:it\\s+)?(?:a\\s+)?task|as\\s+(?:a\\s+)?task|to\\s+tasks?)';
+  const asTask = new RegExp(`(?:^|[\\s,(])${asTaskPattern}(?=$|[\\s.,!?;:)])`, 'i').test(withoutUrls);
+  const explicitTaskCreationVerb =
+    /(?:^|[\s,(])(?:сделай|создай|преврати|make|turn|convert)\s+(?:из\s+(?:этого|фоток|фото|картинок|картинки|файла|файлов|скринов|скриншотов|видео|документов|аудио)\s+)?задач(?:ей|у)(?=$|[\s.,!?;:)])/i.test(
+      withoutUrls
+    );
 
   let cardNameHint: string | null = null;
   const quotedCardMatch = withoutUrls.match(
@@ -298,7 +302,7 @@ export function parseMediaCaptionIntent(rawCaption: string | null | undefined): 
     .replace(/(?:отдельными\s+карточками|разными\s+карточками|по\s+карточке\s+на\s+файл|каждый\s+отдельно|separate\s+cards|one\s+per\s+file)/gi, ' ')
     .replace(/(?:на\s+обложку|сделай\s+обложкой|замени\s+обложку|обложкой|as\s+cover|replace\s+cover)/gi, ' ')
     .replace(/(?:во\s+внутрь|внутрь|внутри|inside)/gi, ' ')
-    .replace(/(?:закинь\s+в\s+задачу|добавь\s+в\s+задачу|поставь\s+в\s+задачу|положи\s+в\s+задачу|сохрани\s+(?:как|в)\s+задачу|сделай\s+(?:из\s+этого\s+)?задач(?:ей|у)|как\s+задачу|в\s+задач[уи]|make\s+(?:it\s+)?(?:a\s+)?task|as\s+(?:a\s+)?task|to\s+tasks?)/gi, ' ')
+    .replace(new RegExp(asTaskPattern, 'gi'), ' ')
     .replace(/(?:в|к)\s+карточк[уеа]\s*[«"'][^«»"'\n]{2,80}[»"']/gi, ' ')
     .replace(/(?:в|к)\s+карточк[уеа]\s+[a-zA-Zа-яА-ЯёЁ0-9_-]+(?:\s+[a-zA-Zа-яА-ЯёЁ0-9_-]+){0,3}/gi, ' ')
     .replace(/\s+/g, ' ')
@@ -322,6 +326,7 @@ export function parseMediaCaptionIntent(rawCaption: string | null | undefined): 
       withoutRoomOnly
     );
   const hasActionCommand =
+    explicitTaskCreationVerb ||
     /(?:^|[\s,(])(?:сделай|создай|добавь|составь|выпиши|перенеси|поставь|назначь|разбей|преврати|удали|переведи|задач[уи]|чек-?лист|create|make|add|turn|convert|assign|reschedule|translate)(?=$|[\s.,!?;:)])/i.test(
       withoutRoomOnly
     );

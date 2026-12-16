@@ -101,6 +101,7 @@ import {
   SsrfBlockedError,
 } from '../telegram/links';
 import {
+  parseMediaCaptionIntent,
   wrapUntrustedForwardText,
 } from '../telegram/media';
 import {
@@ -114,6 +115,7 @@ import { createTelegramRouter, flushTelegramMediaBuffer } from '../telegram/rout
 const ROOM_INBOX_ID = '11111111-1111-4111-8111-111111111111';
 const ROOM_MKT_ID = '22222222-2222-4222-8222-222222222222';
 const CARD_1_ID = '33333333-3333-4333-8333-333333333333';
+const CARD_2_ID = '44444444-4444-4444-8444-444444444444';
 
 function makeWebhookApp() {
   const app = express();
@@ -2264,10 +2266,11 @@ describe('Telegram Stage 1.2: Voice, Media Albums, Links, Refresh, SSRF & Forwar
       expect(call[0].cardId).toBe(CARD_1_ID);
     }
 
-    // Agent received forcedCardId = CARD_1_ID and explicit instruction not to duplicate
+    // Agent received forcedCardId = CARD_1_ID, selected_card_ids = [CARD_1_ID], and explicit instruction not to duplicate
     expect(mockRunRoomAgentTurn).toHaveBeenCalledTimes(1);
     const agentCallArg = (mockRunRoomAgentTurn as any).mock.calls[0][0];
     expect(agentCallArg.focusedCardId).toBe(CARD_1_ID);
+    expect(agentCallArg.selected_card_ids).toEqual([CARD_1_ID]);
     expect(agentCallArg.attachmentAlreadyInFocusedCard).toBe(true);
     expect(agentCallArg.attachedFilesCount).toBe(4);
     expect(agentCallArg.message).toContain('смоделировать персонажа до понедельника');
@@ -2277,5 +2280,223 @@ describe('Telegram Stage 1.2: Voice, Media Albums, Links, Refresh, SSRF & Forwar
     expect(sends[0].payload.text).toContain('Смоделировать персонажа');
 
     delete process.env.TELEGRAM_ALBUM_MAX_WAIT_MS;
+  });
+
+  it('binds forcedCardId (K2) into verifiedSelectedCards/combinedCards/selectionContextLine with exact card_ref and supports update_card(use_selection=true) without touching K1 (0.19.7)', async () => {
+    const parsedIntent = parseMediaCaptionIntent(
+      'Сделай из фоток задачу смоделировать персонажа до понедельника'
+    );
+    expect(parsedIntent.asTask).toBe(true);
+    expect(parsedIntent.hasAgentQuestionOrCommand).toBe(true);
+
+    const updateCardsCalls: Array<{ card_ids: string[]; patch: Record<string, any> }> = [];
+    const oldCard = {
+      id: CARD_1_ID,
+      room_id: ROOM_MKT_ID,
+      title: 'Старая заметка',
+      body: 'Архивный макет',
+      type: 'note',
+      status: null,
+      pos_x: 0,
+      pos_y: 0,
+      width: 300,
+      height: 180,
+      created_at: '2026-12-01T10:00:00.000Z',
+    };
+    const newFocusedCard = {
+      id: CARD_2_ID,
+      room_id: ROOM_MKT_ID,
+      title: 'Референс персонажа',
+      body: null,
+      type: 'task',
+      status: 'todo',
+      pos_x: 340,
+      pos_y: 0,
+      width: 300,
+      height: 180,
+      created_at: '2026-12-16T05:30:00.000Z',
+    };
+
+    mockGetSupabaseAdmin.mockImplementation(() => ({
+      rpc: async (fn: string, args: any) => {
+        if (fn === 'user_has_room_access') return { data: true, error: null };
+        if (fn === 'user_can_edit_room') return { data: true, error: null };
+        if (fn === 'get_room_members') return { data: [], error: null };
+        if (fn === 'next_available_card_title') {
+          return { data: args.desired_title, error: null };
+        }
+        if (fn === 'update_cards_fields') {
+          updateCardsCalls.push({ card_ids: args.card_ids, patch: args.patch });
+          return { error: null };
+        }
+        return { data: null, error: null };
+      },
+      from: (table: string) => {
+        if (table === 'rooms') {
+          return {
+            select: () => ({
+              eq: () => ({
+                maybeSingle: async () => ({
+                  data: { id: ROOM_MKT_ID, title: 'Маркетинг', parent_card_id: null },
+                  error: null,
+                }),
+              }),
+            }),
+          };
+        }
+        if (table === 'cards') {
+          return {
+            select: () => ({
+              eq: (_col: string, val: string) => ({
+                is: () => ({
+                  // Simulate initial room list only returning old K1; focused K2 is loaded via combinedCards fallback
+                  order: async () => ({
+                    data: val === ROOM_MKT_ID ? [oldCard] : [],
+                    error: null,
+                  }),
+                  maybeSingle: async () => ({
+                    data: val === CARD_2_ID ? newFocusedCard : null,
+                    error: null,
+                  }),
+                }),
+                maybeSingle: async () => ({
+                  data: { title: 'Маркетинг', parent_card_id: null },
+                  error: null,
+                }),
+              }),
+            }),
+          };
+        }
+        if (table === 'attachments') {
+          return {
+            select: () => ({
+              in: () => ({
+                is: async () => ({
+                  data: [
+                    {
+                      id: 'att-k2-1',
+                      card_id: CARD_2_ID,
+                      content_type: 'image/jpeg',
+                      description: 'Концепт 3D-персонажа',
+                      url: 'https://cdn.test/char-1.jpg',
+                      table_snapshot: null,
+                    },
+                  ],
+                  error: null,
+                }),
+              }),
+            }),
+          };
+        }
+        if (table === 'labels' || table === 'room_labels') {
+          return {
+            select: () => ({
+              or: () => ({ order: async () => ({ data: [], error: null }) }),
+            }),
+          };
+        }
+        if (table === 'app_knowledge') {
+          return { select: () => ({ order: async () => ({ data: [], error: null }) }) };
+        }
+        if (table === 'action_log') {
+          return {
+            update: () => ({
+              eq: () => ({ eq: () => ({ gte: async () => ({ error: null }) }) }),
+            }),
+          };
+        }
+        return {
+          select: () => ({
+            eq: () => ({
+              is: () => ({ order: async () => ({ data: [], error: null }) }),
+              order: async () => ({ data: [], error: null }),
+            }),
+          }),
+        };
+      },
+    }));
+
+    const actualAgentCore = await vi.importActual<typeof import('../services/agentCore')>(
+      '../services/agentCore'
+    );
+    mockGenerateAgentReply
+      .mockResolvedValueOnce({
+        text: null,
+        functionCalls: [
+          {
+            name: 'update_card',
+            args: {
+              use_selection: true,
+              title: 'Смоделировать персонажа',
+              type: 'task',
+              status: 'todo',
+            },
+          },
+        ],
+        rawCandidate: {
+          role: 'model',
+          parts: [
+            {
+              functionCall: {
+                name: 'update_card',
+                args: {
+                  use_selection: true,
+                  title: 'Смоделировать персонажа',
+                  type: 'task',
+                  status: 'todo',
+                },
+              },
+            },
+          ],
+        },
+        usageMetadata: null,
+      })
+      .mockResolvedValueOnce({
+        text: 'Обновил карточку «Смоделировать персонажа»!',
+        functionCalls: [],
+        rawCandidate: {
+          role: 'model',
+          parts: [{ text: 'Обновил карточку «Смоделировать персонажа»!' }],
+        },
+        usageMetadata: null,
+      });
+
+    const outcome = await actualAgentCore.runRoomAgentTurn({
+      user: { id: 'user-focus-k2' },
+      roomId: ROOM_MKT_ID,
+      message: 'Сделай из фоток задачу смоделировать персонажа до понедельника',
+      attachment_url: 'https://cdn.test/char-1.jpg',
+      attachment_content_type: 'image/jpeg',
+      attachment_description: 'Концепт 3D-персонажа',
+      channel: 'telegram',
+      dmPersonalMode: true,
+      skipAgentMessagesPersistence: true,
+      dmHistoryOverride: [],
+      userTimezone: 'Europe/Moscow',
+      focusedCardId: CARD_2_ID,
+      attachmentAlreadyInFocusedCard: true,
+      attachedFilesCount: 4,
+    });
+
+    expect(mockGenerateAgentReply).toHaveBeenCalled();
+    const systemPrompt = String(mockGenerateAgentReply.mock.calls[0][0]);
+    expect(systemPrompt).toContain(`SELECTED CARDS (1): [K2] "Референс персонажа" (id: ${CARD_2_ID})`);
+    expect(systemPrompt).toContain(`REFERENCED CARD IN CURRENT FOCUS: [K2] "Референс персонажа" (id: ${CARD_2_ID})`);
+    expect(systemPrompt).toContain('[K2] "Референс персонажа" (SELECTED,');
+    expect(systemPrompt).toContain('attachments=[image/jpeg: Концепт 3D-персонажа]');
+    expect(systemPrompt).toContain(
+      `Только что загруженная карточка с файлами имеет номер [K2] (id: ${CARD_2_ID}, название: «Референс персонажа»). Для её обновления ВСЕГДА передавай card_ref: "K2" или use_selection: true в update_card`
+    );
+
+    expect(updateCardsCalls).toHaveLength(1);
+    expect(updateCardsCalls[0].card_ids).toEqual([CARD_2_ID]);
+    expect(updateCardsCalls[0].card_ids).not.toContain(CARD_1_ID);
+    expect(updateCardsCalls[0].patch).toMatchObject({
+      title: 'Смоделировать персонажа',
+      type: 'task',
+      status: 'todo',
+    });
+    expect(outcome.payload.cardUpdated).toBe(true);
+    expect(outcome.payload.targetCardId).toBe(CARD_2_ID);
   });
 });

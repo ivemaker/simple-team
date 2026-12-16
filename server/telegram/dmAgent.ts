@@ -297,6 +297,7 @@ export async function runTelegramDmTurn(params: {
     dmHistoryOverride: dmHistory,
     accessibleRooms,
     userTimezone,
+    selected_card_ids: resolvedCardId ? [resolvedCardId] : undefined,
     focusedCardId: resolvedCardId,
     attachmentAlreadyInFocusedCard: Boolean(attachmentAlreadyInFocusedCard),
     attachedFilesCount: typeof attachedFilesCount === 'number' ? attachedFilesCount : undefined,
