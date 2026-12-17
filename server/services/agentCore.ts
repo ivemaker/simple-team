@@ -892,6 +892,21 @@ const AGENT_TOOLS = [
             label_name: { type: 'STRING', description: 'Color label name.' },
             sticker_title: { type: 'STRING', description: 'Optional sticker title or S# ref to place card inside.' },
             attach_pending_file: { type: 'BOOLEAN', description: 'Attach uploaded chat file to this new card.' },
+            checklist_title: { type: 'STRING', description: 'Optional checklist title when passing checklist items.' },
+            checklist: {
+              type: 'ARRAY',
+              description:
+                'Optional checklist items to add immediately upon card creation (strings or { text, done?, is_task? } objects).',
+              items: {
+                type: 'OBJECT',
+                properties: {
+                  text: { type: 'STRING' },
+                  done: { type: 'BOOLEAN' },
+                  is_task: { type: 'BOOLEAN' },
+                },
+                required: ['text'],
+              },
+            },
           },
           required: ['title'],
         },
@@ -1825,55 +1840,29 @@ async function executeConfirmedAction(params: {
     case 'create_checklists': {
       const targetCardId = p.card_id;
       const targetCardTitle = p.card_title || '';
-      const lists: Array<{ title?: string; items?: string[]; is_task?: boolean }> = Array.isArray(p.lists)
+      const rawLists: Array<{ title?: string; items?: any[]; is_task?: boolean }> = Array.isArray(p.lists)
         ? p.lists
         : [];
-      if (!targetCardId || lists.length === 0) {
+      const normalizedLists = normalizeChecklistListSpecs(rawLists, st(lang, 'format.checklist_1'));
+      if (!targetCardId || normalizedLists.length === 0) {
         return st(lang, 'checklist.no_items_specified');
       }
-      let listsCreated = 0;
-      let itemsCreated = 0;
-      for (const listSpec of lists) {
-        const listId = randomUUID();
-        const { error: listErr } = await supabase.rpc('add_checklist_list', {
-          p_card: targetCardId,
-          requesting_user_id: userId,
-          p_list_id: listId,
-          p_title: listSpec.title || null,
-          p_log_room: roomId,
-        });
-        if (listErr) {
-          return st(lang, 'checklist.create_list_failed', {
-            title: listSpec.title || '',
-            message: translateServerDbError(listErr, lang),
-          });
-        }
-        listsCreated++;
-        for (const rawText of listSpec.items || []) {
-          const text = String(rawText || '').trim();
-          if (!text) continue;
-          const { error: itemErr } = await supabase.rpc('add_checklist_item', {
-            p_card: targetCardId,
-            requesting_user_id: userId,
-            p_list_id: listId,
-            p_text: text,
-            p_position: null,
-            p_is_task: Boolean(listSpec.is_task),
-            p_log_room: roomId,
-          });
-          if (itemErr) {
-            return st(lang, 'checklist.item_add_failed', {
-              message: translateServerDbError(itemErr, lang),
-            });
-          }
-          itemsCreated++;
-        }
+      const bulkRes = await addChecklistListsBulkWithFallback({
+        supabase,
+        cardId: targetCardId,
+        userId,
+        roomId,
+        lists: normalizedLists,
+        lang,
+      });
+      if (!bulkRes.ok) {
+        return bulkRes.error || st(lang, 'checklist.create_list_failed', { title: '', message: '' });
       }
       flags.cardUpdated = true;
       flags.targetCardId = targetCardId;
       return st(lang, 'checklist.bulk_create_success', {
-        itemsCount: itemsCreated,
-        listsCount: listsCreated,
+        itemsCount: bulkRes.itemsCreated,
+        listsCount: bulkRes.listsCreated,
         title: targetCardTitle,
       });
     }
@@ -1950,6 +1939,186 @@ export async function executeConfirmedAgentAction(params: {
     mutated,
     ...flags,
   };
+}
+
+interface ChecklistInputItemSpec {
+  text: string;
+  done: boolean;
+  is_task: boolean;
+}
+
+interface ChecklistInputListSpec {
+  title: string;
+  items: ChecklistInputItemSpec[];
+}
+
+function normalizeChecklistItemEntries(rawItems: any[], defaultIsTask = false): ChecklistInputItemSpec[] {
+  const normalized: ChecklistInputItemSpec[] = [];
+  for (const rawItem of rawItems || []) {
+    if (typeof rawItem === 'string') {
+      const text = rawItem.trim();
+      if (text) normalized.push({ text, done: false, is_task: defaultIsTask });
+    } else if (rawItem && typeof rawItem === 'object') {
+      const text = String(rawItem.text ?? rawItem.title ?? rawItem.label ?? '').trim();
+      if (text) {
+        normalized.push({
+          text,
+          done: Boolean(rawItem.done),
+          is_task: rawItem.is_task !== undefined ? Boolean(rawItem.is_task) : defaultIsTask,
+        });
+      }
+    }
+  }
+  return normalized;
+}
+
+function normalizeChecklistListSpecs(rawLists: any[], defaultListTitle: string): ChecklistInputListSpec[] {
+  const result: ChecklistInputListSpec[] = [];
+  for (const listSpec of rawLists || []) {
+    if (!listSpec || typeof listSpec !== 'object') continue;
+    const rawItems = Array.isArray(listSpec.items) ? listSpec.items : [];
+    const normalizedItems = normalizeChecklistItemEntries(rawItems, Boolean(listSpec.is_task));
+    const title =
+      typeof listSpec.title === 'string' && listSpec.title.trim()
+        ? listSpec.title.trim()
+        : defaultListTitle;
+    if (normalizedItems.length > 0 || (typeof listSpec.title === 'string' && listSpec.title.trim())) {
+      result.push({ title, items: normalizedItems });
+    }
+  }
+  return result;
+}
+
+async function addChecklistListsBulkWithFallback(params: {
+  supabase: SupabaseAdminClient;
+  cardId: string;
+  userId: string;
+  roomId: string;
+  lists: ChecklistInputListSpec[];
+  lang: ServerLang;
+}): Promise<{
+  ok: boolean;
+  listsCreated: number;
+  itemsCreated: number;
+  checklist?: any;
+  error?: string;
+}> {
+  const { supabase, cardId, userId, roomId, lists, lang } = params;
+  const nonEmptyLists = lists.filter((l) => l.items.length > 0 || Boolean(l.title));
+  if (nonEmptyLists.length === 0) {
+    return { ok: true, listsCreated: 0, itemsCreated: 0 };
+  }
+
+  const totalItemsPlanned = nonEmptyLists.reduce((acc, l) => acc + l.items.length, 0);
+  let shouldFallback = false;
+
+  try {
+    const bulkRes = await supabase.rpc('add_checklist_lists_bulk', {
+      p_card: cardId,
+      requesting_user_id: userId,
+      p_lists: nonEmptyLists,
+      p_log_room: roomId,
+    });
+
+    if (!bulkRes?.error) {
+      return {
+        ok: true,
+        listsCreated:
+          typeof bulkRes?.data?.lists_created === 'number'
+            ? bulkRes.data.lists_created
+            : nonEmptyLists.length,
+        itemsCreated:
+          typeof bulkRes?.data?.items_created === 'number'
+            ? bulkRes.data.items_created
+            : totalItemsPlanned,
+        checklist: bulkRes?.data?.checklist,
+      };
+    }
+
+    const errCode = String(bulkRes.error?.code || '');
+    const errMsg = String(bulkRes.error?.message || '');
+    if (
+      errCode === 'PGRST202' ||
+      /could not find|does not exist|not found|unknown function|unknown rpc|not implemented/i.test(errMsg)
+    ) {
+      shouldFallback = true;
+    } else {
+      return {
+        ok: false,
+        listsCreated: 0,
+        itemsCreated: 0,
+        error: translateServerDbError(bulkRes.error, lang),
+      };
+    }
+  } catch (err: any) {
+    const errMsg = String(err?.message || err || '');
+    if (
+      err?.code === 'PGRST202' ||
+      /could not find|does not exist|not found|unknown function|unknown rpc|not implemented/i.test(errMsg)
+    ) {
+      shouldFallback = true;
+    } else {
+      return {
+        ok: false,
+        listsCreated: 0,
+        itemsCreated: 0,
+        error: errMsg || st(lang, 'checklist.create_list_failed', { title: '', message: '' }),
+      };
+    }
+  }
+
+  if (!shouldFallback) {
+    return { ok: true, listsCreated: nonEmptyLists.length, itemsCreated: totalItemsPlanned };
+  }
+
+  let listsCreated = 0;
+  let itemsCreated = 0;
+  for (const listSpec of nonEmptyLists) {
+    const listId = randomUUID();
+    const { error: listErr } = await supabase.rpc('add_checklist_list', {
+      p_card: cardId,
+      requesting_user_id: userId,
+      p_list_id: listId,
+      p_title: listSpec.title || null,
+      p_log_room: roomId,
+    });
+    if (listErr) {
+      return {
+        ok: false,
+        listsCreated,
+        itemsCreated,
+        error: st(lang, 'checklist.create_list_failed', {
+          title: listSpec.title || '',
+          message: translateServerDbError(listErr, lang),
+        }),
+      };
+    }
+    listsCreated++;
+    for (const item of listSpec.items) {
+      const { error: itemErr } = await supabase.rpc('add_checklist_item', {
+        p_card: cardId,
+        requesting_user_id: userId,
+        p_list_id: listId,
+        p_text: item.text,
+        p_position: null,
+        p_is_task: Boolean(item.is_task),
+        p_log_room: roomId,
+      });
+      if (itemErr) {
+        return {
+          ok: false,
+          listsCreated,
+          itemsCreated,
+          error: st(lang, 'checklist.item_add_failed', {
+            message: translateServerDbError(itemErr, lang),
+          }),
+        };
+      }
+      itemsCreated++;
+    }
+  }
+
+  return { ok: true, listsCreated, itemsCreated };
 }
 
 // ---------------------------------------------------------------------------
@@ -2264,7 +2433,44 @@ export async function runRoomAgentTurn(params: {
       // Ignore if minimal mock does not support focused card fallback query
     }
   }
-  const cardIdx = buildCardIndex(combinedCards);
+  let cardIdx = buildCardIndex(combinedCards);
+  const registerCreatedCardInContext = (
+    partialRow: Partial<RoomCardRow> & { id: string }
+  ): string => {
+    const fullRow: RoomCardRow = {
+      id: partialRow.id,
+      room_id: partialRow.room_id || roomId,
+      child_room_id: partialRow.child_room_id ?? null,
+      title: partialRow.title || st(userLang, 'action.unnamed_card'),
+      body: partialRow.body ?? '',
+      pos_x: typeof partialRow.pos_x === 'number' ? partialRow.pos_x : 0,
+      pos_y: typeof partialRow.pos_y === 'number' ? partialRow.pos_y : 0,
+      width: typeof partialRow.width === 'number' ? partialRow.width : 240,
+      height: typeof partialRow.height === 'number' ? partialRow.height : 80,
+      type: partialRow.type || 'note',
+      status: partialRow.status ?? null,
+      assignee_id: partialRow.assignee_id ?? null,
+      start_at: partialRow.start_at ?? null,
+      due_at: partialRow.due_at ?? null,
+      has_start_time: Boolean(partialRow.has_start_time),
+      has_due_time: Boolean(partialRow.has_due_time),
+      checklist: partialRow.checklist ?? null,
+      label_id: partialRow.label_id ?? null,
+      sticker_id: partialRow.sticker_id ?? null,
+      sticker_layout: partialRow.sticker_layout ?? null,
+      sticker_locked: Boolean(partialRow.sticker_locked),
+      created_at: partialRow.created_at ?? new Date().toISOString(),
+    };
+
+    if (!allRoomRows.some((c) => c.id === fullRow.id)) {
+      allRoomRows.push(fullRow);
+    }
+    if (!combinedCards.some((c) => c.id === fullRow.id)) {
+      combinedCards.push(fullRow);
+    }
+    cardIdx = buildCardIndex(combinedCards);
+    return cardIdx.refById.get(fullRow.id) || '';
+  };
   const selectedCardIds = Array.from(
     new Set(
       [
@@ -2766,28 +2972,29 @@ OPERATING RULES:
         const startParsed = parseAgentDateInput(args.start_at, userTimezone);
         const dueParsed = parseAgentDateInput(args.due_at, userTimezone);
         const pos = findNextFreePosition(allRoomRows);
+        const cardInsertRow = {
+          room_id: roomId,
+          title: finalTitle,
+          body: typeof args.body === 'string' ? args.body : '',
+          pos_x: pos.x,
+          pos_y: pos.y,
+          width: 240,
+          height: cardType === 'task' ? 110 : 80,
+          type: cardType as 'note' | 'task',
+          status: cardType === 'task' ? (args.status || 'todo') : null,
+          assignee_id: cardType === 'task' ? assigneeId : null,
+          start_at: cardType === 'task' && startParsed ? startParsed.iso : null,
+          due_at: cardType === 'task' && dueParsed ? dueParsed.iso : null,
+          has_start_time: cardType === 'task' && startParsed ? startParsed.hasTime : false,
+          has_due_time: cardType === 'task' && dueParsed ? dueParsed.hasTime : false,
+          label_id: labelMatch?.id || null,
+          sticker_id: stickerId,
+          created_by: userId,
+        };
 
         const { data: created, error: insErr } = await supabase
           .from('cards')
-          .insert({
-            room_id: roomId,
-            title: finalTitle,
-            body: typeof args.body === 'string' ? args.body : '',
-            pos_x: pos.x,
-            pos_y: pos.y,
-            width: 240,
-            height: cardType === 'task' ? 110 : 80,
-            type: cardType,
-            status: cardType === 'task' ? (args.status || 'todo') : null,
-            assignee_id: cardType === 'task' ? assigneeId : null,
-            start_at: cardType === 'task' && startParsed ? startParsed.iso : null,
-            due_at: cardType === 'task' && dueParsed ? dueParsed.iso : null,
-            has_start_time: cardType === 'task' && startParsed ? startParsed.hasTime : false,
-            has_due_time: cardType === 'task' && dueParsed ? dueParsed.hasTime : false,
-            label_id: labelMatch?.id || null,
-            sticker_id: stickerId,
-            created_by: userId,
-          })
+          .insert(cardInsertRow)
           .select('id, room_id, title')
           .single();
 
@@ -2825,6 +3032,53 @@ OPERATING RULES:
           responseFlags.cardAttached = true;
         }
 
+        const inlineChecklistItems = Array.isArray(args.checklist)
+          ? normalizeChecklistItemEntries(args.checklist)
+          : [];
+        let createdChecklistSnapshot: any = null;
+        let inlineChecklistNote = '';
+        if (inlineChecklistItems.length > 0) {
+          const checklistTitle =
+            typeof args.checklist_title === 'string' && args.checklist_title.trim()
+              ? args.checklist_title.trim()
+              : st(userLang, 'format.checklist_1');
+          const bulkRes = await addChecklistListsBulkWithFallback({
+            supabase,
+            cardId: created.id,
+            userId,
+            roomId,
+            lists: [{ title: checklistTitle, items: inlineChecklistItems }],
+            lang: userLang,
+          });
+          if (bulkRes.ok) {
+            createdChecklistSnapshot =
+              bulkRes.checklist ??
+              [
+                {
+                  id: 'inline-list',
+                  title: checklistTitle,
+                  items: inlineChecklistItems.map((it, i) => ({
+                    id: `inline-item-${i}`,
+                    text: it.text,
+                    done: it.done,
+                  })),
+                },
+              ];
+            inlineChecklistNote = ` ${st(userLang, 'checklist.bulk_create_success', {
+              itemsCount: bulkRes.itemsCreated,
+              listsCount: bulkRes.listsCreated,
+              title: finalTitle,
+            })}`;
+          }
+        }
+
+        const createdRef = registerCreatedCardInContext({
+          ...cardInsertRow,
+          id: created.id,
+          title: created.title || finalTitle,
+          checklist: createdChecklistSnapshot,
+        });
+
         void updateCardEmbedding(created.id, { userId, roomId, channel });
         responseFlags.cardCreated = true;
         responseFlags.newCardId = created.id;
@@ -2833,13 +3087,15 @@ OPERATING RULES:
         const labelNote = labelMatch ? ` (${labelMatch.name})` : '';
         if (finalTitle !== desiredTitle) {
           return {
-            message: st(userLang, 'card.created_name_taken', { title: finalTitle, desiredTitle }),
+            message: `${st(userLang, 'card.created_name_taken', { title: finalTitle, desiredTitle })}${inlineChecklistNote}`,
             card_id: created.id,
+            card_ref: createdRef,
           };
         }
         return {
-          message: st(userLang, 'card.created', { title: finalTitle, label: labelNote }),
+          message: `${st(userLang, 'card.created', { title: finalTitle, label: labelNote })}${inlineChecklistNote}`,
           card_id: created.id,
+          card_ref: createdRef,
         };
       }
 
@@ -3218,6 +3474,19 @@ OPERATING RULES:
         if (error) return { error: st(userLang, 'card.duplicate_failed', { message: translateServerDbError(error, userLang) }) };
         responseFlags.cardCreated = true;
         const newIds: string[] = Array.isArray(data?.new_card_ids) ? data.new_card_ids : [];
+        for (let i = 0; i < newIds.length; i++) {
+          const dupId = newIds[i];
+          const src = cards[i] || cards[0];
+          const nextPos = findNextFreePosition(allRoomRows);
+          registerCreatedCardInContext({
+            ...(src || {}),
+            id: dupId,
+            room_id: roomId,
+            title: src?.title ? `${src.title}` : st(userLang, 'action.unnamed_card'),
+            pos_x: nextPos.x,
+            pos_y: nextPos.y,
+          });
+        }
         if (newIds[0]) responseFlags.newCardId = newIds[0];
         if (cards.length === 1) {
           return { message: st(userLang, 'card.duplicate_success_single', { title: `«${cards[0].title}»` }) };
@@ -3485,7 +3754,20 @@ OPERATING RULES:
           });
         }
         responseFlags.cardCreated = true;
-        if (stickerId) responseFlags.newCardId = stickerId;
+        if (stickerId) {
+          responseFlags.newCardId = stickerId;
+          registerCreatedCardInContext({
+            id: stickerId,
+            room_id: roomId,
+            title,
+            pos_x: pos.x,
+            pos_y: pos.y,
+            width: 480,
+            height: 320,
+            type: 'sticker',
+            sticker_layout: args.layout === 'column' ? 'column' : 'free',
+          });
+        }
         const countStr = cards.length > 0 ? st(userLang, 'sticker.cards_count', { count: cards.length }) : '';
         return {
           message: st(userLang, args.layout === 'column' ? 'sticker.created_column' : 'sticker.created', {
@@ -3655,22 +3937,24 @@ OPERATING RULES:
           const cRes = resolveCardReference(args.card_ref, cardIdx, userLang);
           if (cRes.error || !cRes.card) return { error: cRes.error };
           card = cRes.card;
+        } else if (responseFlags.newCardId) {
+          card = cardIdx.byId.get(responseFlags.newCardId);
         } else if (selectedSet.size === 1) {
           card = cardIdx.byId.get(Array.from(selectedSet)[0]);
         }
         if (!card) return { error: st(userLang, 'checklist.specify_card_for_create') };
-        if (!Array.isArray(args.lists) || args.lists.length === 0) {
+        const normalizedLists = Array.isArray(args.lists)
+          ? normalizeChecklistListSpecs(args.lists, st(userLang, 'format.checklist_1'))
+          : [];
+        if (normalizedLists.length === 0) {
           return { error: st(userLang, 'checklist.no_items_specified') };
         }
 
-        const totalPlannedItems = args.lists.reduce(
-          (acc: number, l: any) => acc + (Array.isArray(l?.items) ? l.items.length : 0),
-          0
-        );
+        const totalPlannedItems = normalizedLists.reduce((acc, l) => acc + l.items.length, 0);
         if (dmPersonalMode && totalPlannedItems > 50) {
           const summary = st(userLang, 'confirm.create_checklists', {
             itemsCount: totalPlannedItems,
-            listsCount: args.lists.length,
+            listsCount: normalizedLists.length,
             title: card.title,
           });
           return requestConfirmation({
@@ -3686,50 +3970,46 @@ OPERATING RULES:
           });
         }
 
-        let listsCreated = 0;
-        let itemsCreated = 0;
-        for (const listSpec of args.lists) {
-          const listId = randomUUID();
-          const { error: listErr } = await supabase.rpc('add_checklist_list', {
-            p_card: card.id,
-            requesting_user_id: userId,
-            p_list_id: listId,
-            p_title: listSpec.title || null,
-            p_log_room: roomId,
-          });
-          if (listErr) {
-            return {
-              error: st(userLang, 'checklist.create_list_failed', {
-                title: listSpec.title || '',
-                message: listErr.message,
-              }),
-            };
-          }
-          listsCreated++;
-          for (const rawText of listSpec.items || []) {
-            const text = String(rawText || '').trim();
-            if (!text) continue;
-            const { error: itemErr } = await supabase.rpc('add_checklist_item', {
-              p_card: card.id,
-              requesting_user_id: userId,
-              p_list_id: listId,
-              p_text: text,
-              p_position: null,
-              p_is_task: Boolean(listSpec.is_task),
-              p_log_room: roomId,
-            });
-            if (itemErr) {
-              return { error: st(userLang, 'checklist.item_add_failed', { message: itemErr.message }) };
-            }
-            itemsCreated++;
-          }
+        const bulkRes = await addChecklistListsBulkWithFallback({
+          supabase,
+          cardId: card.id,
+          userId,
+          roomId,
+          lists: normalizedLists,
+          lang: userLang,
+        });
+        if (!bulkRes.ok) {
+          return {
+            error:
+              bulkRes.error ||
+              st(userLang, 'checklist.create_list_failed', { title: '', message: '' }),
+          };
         }
+
+        if (bulkRes.checklist) {
+          card.checklist = bulkRes.checklist;
+        } else {
+          const existingGroups = Array.isArray(card.checklist) ? card.checklist.slice() : [];
+          card.checklist = [
+            ...existingGroups,
+            ...normalizedLists.map((l, idx) => ({
+              id: `bulk-list-${idx}-${Date.now()}`,
+              title: l.title,
+              items: l.items.map((it, j) => ({
+                id: `bulk-item-${idx}-${j}`,
+                text: it.text,
+                done: it.done,
+              })),
+            })),
+          ];
+        }
+
         responseFlags.cardUpdated = true;
         responseFlags.targetCardId = card.id;
         return {
           message: st(userLang, 'checklist.bulk_create_success', {
-            itemsCount: itemsCreated,
-            listsCount: listsCreated,
+            itemsCount: bulkRes.itemsCreated,
+            listsCount: bulkRes.listsCreated,
             title: card.title,
           }),
         };
@@ -4096,7 +4376,20 @@ OPERATING RULES:
         if (error) return { error: st(userLang, 'checklist.to_card_failed', { message: error.message }) };
         responseFlags.cardCreated = true;
         responseFlags.cardUpdated = true;
-        if (data?.new_card_id) responseFlags.newCardId = data.new_card_id;
+        if (data?.new_card_id) {
+          responseFlags.newCardId = data.new_card_id;
+          registerCreatedCardInContext({
+            id: data.new_card_id,
+            room_id: roomId,
+            title: fRes.resolved.text,
+            pos_x: pos.x,
+            pos_y: pos.y,
+            width: 240,
+            height: 110,
+            type: 'task',
+            status: 'todo',
+          });
+        }
         return {
           message: st(
             userLang,
@@ -4196,7 +4489,19 @@ OPERATING RULES:
           responseFlags.targetCardId = cardIdForLink;
         } else {
           responseFlags.cardCreated = true;
-          if (linkRes.card_ids[0]) responseFlags.newCardId = linkRes.card_ids[0];
+          if (linkRes.card_ids[0]) {
+            responseFlags.newCardId = linkRes.card_ids[0];
+            registerCreatedCardInContext({
+              id: linkRes.card_ids[0],
+              room_id: roomId,
+              title: linkRes.title,
+              pos_x: pos.x,
+              pos_y: pos.y,
+              width: 240,
+              height: 100,
+              type: 'note',
+            });
+          }
         }
         return {
           message: cardIdForLink
@@ -5193,6 +5498,25 @@ OPERATING RULES:
       role: 'user',
       parts: functionResponses,
     });
+  }
+
+  if (finalReplyText === null) {
+    try {
+      const wrapUpRes = await generateAgentReply(systemInstruction, contents);
+      logAiUsage({
+        userId,
+        roomId,
+        channel,
+        actionType: 'chat',
+        model: 'gemini-3.5-flash-lite',
+        usageMetadata: wrapUpRes.usageMetadata,
+      });
+      if (wrapUpRes.text && wrapUpRes.text.trim()) {
+        finalReplyText = wrapUpRes.text.trim();
+      }
+    } catch (wrapUpErr: any) {
+      console.warn('Final wrap-up generateAgentReply failed:', wrapUpErr?.message || wrapUpErr);
+    }
   }
 
   return finalizeReply(finalReplyText || st(userLang, 'action.done'));

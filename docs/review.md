@@ -1,6 +1,6 @@
-# SimpleTeam — архитектурный обзор (Этап 0–1, шаги 0.1–1.3, патч 0.19.9)
+# SimpleTeam — архитектурный обзор (Этап 0–1, шаги 0.1–1.3, патч 0.19.10)
 
-Актуальная версия клиента: `0.19.9` (`src/version.ts`).
+Актуальная версия клиента: `0.19.10` (`src/version.ts`).
 
 ## Стек
 
@@ -173,6 +173,11 @@
   - создан модуль `server/telegram/progress.ts` (`TelegramProgressTracker`, `createTelegramProgressTracker`, `buildProgressBar`, `formatProgressHtmlMessage`) с поддержкой `start`, `startDelayed` (не создаёт статус-сообщение для быстрых операций), throttled `editMessageText` (~900 мс внутри шага, немедленно при смене шага или на финале), дедупликацией HTML, обновлением `sendChatAction('typing')` и безопасной очисткой в `cleanup()`;
   - добавлены локализованные тексты этапов `tg.progress_*` в `server/i18n/{types,ru,en}.ts` и коллбэк `onProgress` (`'thinking' | 'searching' | 'updating' | 'files'`) в `runRoomAgentTurn` (`server/services/agentCore.ts`) и `runTelegramDmTurn` (`server/telegram/dmAgent.ts`);
   - трекер интегрирован в `handleTelegramMediaItems`, `handleTelegramVoiceOrVideoNote` (`server/telegram/media.ts`), `processTelegramLinks` (`server/telegram/links.ts`) и обработчики `bot.ts` с гарантированным удалением временного сообщения в `finally` и покрыт тестами `server/__tests__/telegramProgress.test.ts`.
+
+- **Патч `0.19.10` (создание карточки сразу с чек-листом и актуализация `cardIdx` в цикле агента):**
+  - в `server/services/agentCore.ts` контекстный индекс (`cardIdx`) и списки карточек комнаты (`allRoomRows`, `combinedCards`) сделаны обновляемыми прямо в цикле инструментов через `registerCreatedCardInContext` (применяется в `create_card`, `duplicate_card`, `create_sticker`, `checklist_item_to_card`, `attach_google_link`);
+  - в схему и обработчик `create_card` добавлены необязательные `checklist` и `checklist_title`, а для записи используется единый хелпер `addChecklistListsBulkWithFallback` (`add_checklist_lists_bulk` с fallback на `add_checklist_list` + `add_checklist_item` при `PGRST202`), унифицированный также с `create_checklists` и возвратом `{ message, card_id, card_ref }`;
+  - добавлен гарантированный финальный текстовый довызов `generateAgentReply` без `tools`, если все 6 раундов цикла завершились вызовами инструментов (`finalReplyText === null`); добавлены модульные тесты `server/__tests__/agentCore.test.ts`.
 
 ## Сборка и проверка
 
