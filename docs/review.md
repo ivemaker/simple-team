@@ -1,6 +1,6 @@
-# SimpleTeam — архитектурный обзор (Этап 0–1, шаги 0.1–1.3, патч 0.19.8)
+# SimpleTeam — архитектурный обзор (Этап 0–1, шаги 0.1–1.3, патч 0.19.9)
 
-Актуальная версия клиента: `0.19.8` (`src/version.ts`).
+Актуальная версия клиента: `0.19.9` (`src/version.ts`).
 
 ## Стек
 
@@ -168,6 +168,11 @@
   - `move_cards_to_sticker` использует `move_cards` с расчётом неперекрывающихся координат;
   - `update_checklist_item` использует `update_checklist_items` (плюс прямое обновление `cards.title` + `callLogActionRpc` для `new_text`);
   - `rename_checklist` обновляет `cards` (`title` / `checklist`) напрямую + `callLogActionRpc`.
+
+- **Патч `0.19.9` (`TelegramProgressTracker` и пошаговый прогресс длительных операций):**
+  - создан модуль `server/telegram/progress.ts` (`TelegramProgressTracker`, `createTelegramProgressTracker`, `buildProgressBar`, `formatProgressHtmlMessage`) с поддержкой `start`, `startDelayed` (не создаёт статус-сообщение для быстрых операций), throttled `editMessageText` (~900 мс внутри шага, немедленно при смене шага или на финале), дедупликацией HTML, обновлением `sendChatAction('typing')` и безопасной очисткой в `cleanup()`;
+  - добавлены локализованные тексты этапов `tg.progress_*` в `server/i18n/{types,ru,en}.ts` и коллбэк `onProgress` (`'thinking' | 'searching' | 'updating' | 'files'`) в `runRoomAgentTurn` (`server/services/agentCore.ts`) и `runTelegramDmTurn` (`server/telegram/dmAgent.ts`);
+  - трекер интегрирован в `handleTelegramMediaItems`, `handleTelegramVoiceOrVideoNote` (`server/telegram/media.ts`), `processTelegramLinks` (`server/telegram/links.ts`) и обработчики `bot.ts` с гарантированным удалением временного сообщения в `finally` и покрыт тестами `server/__tests__/telegramProgress.test.ts`.
 
 ## Сборка и проверка
 

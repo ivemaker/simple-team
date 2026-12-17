@@ -29,8 +29,14 @@ import {
 } from './focus';
 import { extractMessageUrls, stripUrlsFromText } from './links';
 import {
+  createTelegramProgressTracker,
+  TelegramProgressApi,
+  TelegramProgressTracker,
+} from './progress';
+import {
   downloadTelegramFile,
   escapeTelegramHtml,
+  MAX_TELEGRAM_DOWNLOAD_BYTES,
   TelegramFileTooLargeError,
 } from './rawApi';
 
@@ -450,6 +456,7 @@ export async function handleTelegramVoiceOrVideoNote(params: {
   lang: ServerLang;
   isForwarded?: boolean;
   forwardAttribution?: string | null;
+  progress?: TelegramProgressTracker | null;
 }): Promise<TelegramMediaActionOutcome> {
   const { ctx, tgAccount, userId, chatId, msg, desc, lang, isForwarded, forwardAttribution } = params;
 
@@ -462,43 +469,11 @@ export async function handleTelegramVoiceOrVideoNote(params: {
     lang,
   });
 
-  // Send immediate acknowledgement so the user knows the bot heard them
-  await ctx.reply(st(lang, 'tg.voice_transcribing')).catch(() => {});
-
-  let downloaded;
-  try {
-    downloaded = await downloadTelegramFile(desc.fileId, {
-      knownFileSize: desc.fileSize,
-    });
-  } catch (err: any) {
-    if (err instanceof TelegramFileTooLargeError) {
-      return {
-        ok: false,
-        kind: 'too_large',
-        reply: st(lang, 'tg.file_too_large'),
-        roomId: target.roomId,
-        roomPath: target.roomPath,
-        isInbox: target.isInbox,
-        cardId: target.cardId,
-        mutated: false,
-      };
-    }
-    throw err;
-  }
-
-  const cleanBase64 = downloaded.buffer.toString('base64');
-  const transcript = await transcribeVoiceMessage(cleanBase64, desc.mimeType, {
-    durationSec: desc.durationSec,
-    userId,
-    roomId: target.roomId,
-    channel: 'telegram',
-  });
-
-  if (!transcript || !transcript.trim()) {
+  if (typeof desc.fileSize === 'number' && desc.fileSize > MAX_TELEGRAM_DOWNLOAD_BYTES) {
     return {
       ok: false,
-      kind: 'empty_voice',
-      reply: st(lang, 'tg.voice_empty'),
+      kind: 'too_large',
+      reply: st(lang, 'tg.file_too_large'),
       roomId: target.roomId,
       roomPath: target.roomPath,
       isInbox: target.isInbox,
@@ -507,63 +482,123 @@ export async function handleTelegramVoiceOrVideoNote(params: {
     };
   }
 
-  const cleanTranscript = transcript.trim();
-  const messageForAgent = isForwarded
-    ? wrapUntrustedForwardText({
-        attribution: forwardAttribution || st(lang, 'tg.forward_unknown_author'),
-        text: cleanTranscript,
-      })
-    : cleanTranscript;
+  const tracker =
+    params.progress ??
+    createTelegramProgressTracker({
+      api: ctx.api,
+      chatId,
+      lang,
+      initialSteps: 3,
+    });
 
-  const dmTurnResult = await runTelegramDmTurn({
-    tgAccount,
-    userId,
-    chatId,
-    messageText: messageForAgent,
-    userMessageId: msg?.message_id ?? null,
-    replyToMessageId: msg?.reply_to_message?.message_id ?? null,
-    isVoiceInput: !isForwarded,
-    forwardedUntrusted: Boolean(isForwarded),
-    lang,
-  });
+  try {
+    await tracker.start(1, st(lang, 'tg.progress_voice_download'));
 
-  // If the agent created a new card (e.g. voice note / thought out loud / dictated task),
-  // attach the original audio / video_note to that card with pre-populated transcript
-  const createdCardId = dmTurnResult.cardCreated ? dmTurnResult.newCardId : null;
-  if (createdCardId) {
+    let downloaded;
     try {
-      await uploadCardAttachmentBuffer({
-        userId,
-        lang,
-        channel: 'telegram',
-        cardId: createdCardId,
-        buffer: downloaded.buffer,
-        cleanBase64,
-        fileName: desc.fileName,
-        contentType: desc.mimeType,
-        initialDescription: cleanTranscript,
-        durationSec: desc.durationSec,
+      downloaded = await downloadTelegramFile(desc.fileId, {
+        knownFileSize: desc.fileSize,
       });
-    } catch (attachErr: any) {
-      console.warn('Attach voice recording to created card failed:', attachErr?.message || attachErr);
+    } catch (err: any) {
+      if (err instanceof TelegramFileTooLargeError) {
+        return {
+          ok: false,
+          kind: 'too_large',
+          reply: st(lang, 'tg.file_too_large'),
+          roomId: target.roomId,
+          roomPath: target.roomPath,
+          isInbox: target.isInbox,
+          cardId: target.cardId,
+          mutated: false,
+        };
+      }
+      throw err;
     }
+
+    await tracker.update(2, 3, st(lang, 'tg.progress_voice_transcribe'));
+    const cleanBase64 = downloaded.buffer.toString('base64');
+    const transcript = await transcribeVoiceMessage(cleanBase64, desc.mimeType, {
+      durationSec: desc.durationSec,
+      userId,
+      roomId: target.roomId,
+      channel: 'telegram',
+    });
+
+    if (!transcript || !transcript.trim()) {
+      return {
+        ok: false,
+        kind: 'empty_voice',
+        reply: st(lang, 'tg.voice_empty'),
+        roomId: target.roomId,
+        roomPath: target.roomPath,
+        isInbox: target.isInbox,
+        cardId: target.cardId,
+        mutated: false,
+      };
+    }
+
+    const cleanTranscript = transcript.trim();
+    const messageForAgent = isForwarded
+      ? wrapUntrustedForwardText({
+          attribution: forwardAttribution || st(lang, 'tg.forward_unknown_author'),
+          text: cleanTranscript,
+        })
+      : cleanTranscript;
+
+    await tracker.update(3, 3, st(lang, 'tg.progress_voice_agent'));
+    const dmTurnResult = await runTelegramDmTurn({
+      tgAccount,
+      userId,
+      chatId,
+      messageText: messageForAgent,
+      userMessageId: msg?.message_id ?? null,
+      replyToMessageId: msg?.reply_to_message?.message_id ?? null,
+      isVoiceInput: !isForwarded,
+      forwardedUntrusted: Boolean(isForwarded),
+      lang,
+    });
+
+    // If the agent created a new card (e.g. voice note / thought out loud / dictated task),
+    // attach the original audio / video_note to that card with pre-populated transcript
+    const createdCardId = dmTurnResult.cardCreated ? dmTurnResult.newCardId : null;
+    if (createdCardId) {
+      await tracker.update(3, 3, st(lang, 'tg.progress_voice_attach'), null, { force: true });
+      try {
+        await uploadCardAttachmentBuffer({
+          userId,
+          lang,
+          channel: 'telegram',
+          cardId: createdCardId,
+          buffer: downloaded.buffer,
+          cleanBase64,
+          fileName: desc.fileName,
+          contentType: desc.mimeType,
+          initialDescription: cleanTranscript,
+          durationSec: desc.durationSec,
+        });
+      } catch (attachErr: any) {
+        console.warn('Attach voice recording to created card failed:', attachErr?.message || attachErr);
+      }
+    }
+
+    const transcriptHtml = `<blockquote expandable>🎙 ${escapeTelegramHtml(cleanTranscript)}</blockquote>`;
+
+    return {
+      ok: true,
+      kind: 'dm_turn',
+      reply: dmTurnResult.reply,
+      roomId: dmTurnResult.effectiveRoomId,
+      roomPath: dmTurnResult.effectiveRoomPath,
+      isInbox: dmTurnResult.isInbox,
+      cardId: dmTurnResult.effectiveCardId,
+      mutated: dmTurnResult.mutated,
+      transcriptHtml,
+      dmTurnResult,
+      originalText: cleanTranscript,
+    };
+  } finally {
+    await tracker.cleanup();
   }
-
-  const transcriptHtml = `<blockquote expandable>🎙 ${escapeTelegramHtml(cleanTranscript)}</blockquote>`;
-
-  return {
-    ok: true,
-    kind: 'dm_turn',
-    reply: dmTurnResult.reply,
-    roomId: dmTurnResult.effectiveRoomId,
-    roomPath: dmTurnResult.effectiveRoomPath,
-    isInbox: dmTurnResult.isInbox,
-    cardId: dmTurnResult.effectiveCardId,
-    mutated: dmTurnResult.mutated,
-    transcriptHtml,
-    dmTurnResult,
-    originalText: cleanTranscript,
-  };
 }
 
 async function uploadBufferToRoomStorage(params: {
@@ -614,6 +649,8 @@ export async function handleTelegramMediaItems(params: {
   messages: any[];
   lang: ServerLang;
   forwardAttribution?: string | null;
+  api?: TelegramProgressApi | null;
+  progress?: TelegramProgressTracker | null;
 }): Promise<TelegramMediaActionOutcome> {
   const { tgAccount, userId, chatId, messages, lang, forwardAttribution } = params;
   const supabase = getSupabaseAdmin();
@@ -657,44 +694,11 @@ export async function handleTelegramMediaItems(params: {
     };
   }
 
-  // Extract descriptors & download every file
-  const items: Array<{
-    desc: TelegramMediaDescriptor;
-    buffer: Buffer;
-    cleanBase64: string;
-  }> = [];
+  const msgDescriptors = messages
+    .map((m) => extractTelegramMediaDescriptor(m))
+    .filter((d): d is TelegramMediaDescriptor => Boolean(d));
 
-  for (const msg of messages) {
-    const desc = extractTelegramMediaDescriptor(msg);
-    if (!desc) continue;
-
-    try {
-      const downloaded = await downloadTelegramFile(desc.fileId, {
-        knownFileSize: desc.fileSize,
-      });
-      items.push({
-        desc,
-        buffer: downloaded.buffer,
-        cleanBase64: downloaded.buffer.toString('base64'),
-      });
-    } catch (err: any) {
-      if (err instanceof TelegramFileTooLargeError) {
-        return {
-          ok: false,
-          kind: 'too_large',
-          reply: st(lang, 'tg.file_too_large'),
-          roomId: target.roomId,
-          roomPath: target.roomPath,
-          isInbox: target.isInbox,
-          cardId: target.cardId,
-          mutated: false,
-        };
-      }
-      throw err;
-    }
-  }
-
-  if (items.length === 0) {
+  if (msgDescriptors.length === 0) {
     return {
       ok: false,
       kind: 'reply',
@@ -707,60 +711,498 @@ export async function handleTelegramMediaItems(params: {
     };
   }
 
-  let primaryCardId: string | null = target.cardId;
-  let primaryAttachmentUrl: string | null = null;
-  let primaryAttachmentMime: string | null = null;
-  let primaryAttachmentDesc: string | null = null;
-  let primaryAttachmentPath: string | null = null;
-  let createdCardTitle = '';
+  if (
+    msgDescriptors.some(
+      (d) => typeof d.fileSize === 'number' && d.fileSize > MAX_TELEGRAM_DOWNLOAD_BYTES
+    )
+  ) {
+    return {
+      ok: false,
+      kind: 'too_large',
+      reply: st(lang, 'tg.file_too_large'),
+      roomId: target.roomId,
+      roomPath: target.roomPath,
+      isInbox: target.isInbox,
+      cardId: target.cardId,
+      mutated: false,
+    };
+  }
 
-  // Case A: Attach to existing target card (from caption hint, SimpleTeam card link, or reply_to_message)
-  if (target.cardId) {
-    const { data: cardInfo } = await supabase
-      .from('cards')
-      .select('id, title, room_id')
-      .eq('id', target.cardId)
-      .maybeSingle();
-    createdCardTitle = (cardInfo?.title || '').trim() || st(lang, 'action.unnamed_card');
+  const hasAgentStep = Boolean(intent.hasAgentQuestionOrCommand && !forwardAttribution);
+  const totalSteps = hasAgentStep ? 4 : 3;
+  const tracker =
+    params.progress ??
+    (params.api
+      ? createTelegramProgressTracker({
+          api: params.api,
+          chatId,
+          lang,
+          initialSteps: totalSteps,
+        })
+      : null);
 
-    for (let idx = 0; idx < items.length; idx++) {
-      const item = items[idx];
+  try {
+    // Download every file
+    const items: Array<{
+      desc: TelegramMediaDescriptor;
+      buffer: Buffer;
+      cleanBase64: string;
+    }> = [];
+
+    for (let idx = 0; idx < msgDescriptors.length; idx++) {
+      const desc = msgDescriptors[idx];
+      if (tracker) {
+        const dlLabel =
+          msgDescriptors.length > 1
+            ? st(lang, 'tg.progress_media_download_count', {
+                current: idx + 1,
+                total: msgDescriptors.length,
+              })
+            : st(lang, 'tg.progress_media_download');
+        if (idx === 0) {
+          await tracker.start(1, dlLabel);
+        } else {
+          await tracker.update(1, totalSteps, dlLabel);
+        }
+      }
+
+      try {
+        const downloaded = await downloadTelegramFile(desc.fileId, {
+          knownFileSize: desc.fileSize,
+        });
+        items.push({
+          desc,
+          buffer: downloaded.buffer,
+          cleanBase64: downloaded.buffer.toString('base64'),
+        });
+      } catch (err: any) {
+        if (err instanceof TelegramFileTooLargeError) {
+          return {
+            ok: false,
+            kind: 'too_large',
+            reply: st(lang, 'tg.file_too_large'),
+            roomId: target.roomId,
+            roomPath: target.roomPath,
+            isInbox: target.isInbox,
+            cardId: target.cardId,
+            mutated: false,
+          };
+        }
+        throw err;
+      }
+    }
+
+    if (items.length === 0) {
+      return {
+        ok: false,
+        kind: 'reply',
+        reply: st(lang, 'tg.media_download_failed'),
+        roomId: target.roomId,
+        roomPath: target.roomPath,
+        isInbox: target.isInbox,
+        cardId: target.cardId,
+        mutated: false,
+      };
+    }
+
+    let primaryCardId: string | null = target.cardId;
+    let primaryAttachmentUrl: string | null = null;
+    let primaryAttachmentMime: string | null = null;
+    let primaryAttachmentDesc: string | null = null;
+    let primaryAttachmentPath: string | null = null;
+    let createdCardTitle = '';
+
+    // Case A: Attach to existing target card (from caption hint, SimpleTeam card link, or reply_to_message)
+    if (target.cardId) {
+      const { data: cardInfo } = await supabase
+        .from('cards')
+        .select('id, title, room_id')
+        .eq('id', target.cardId)
+        .maybeSingle();
+      createdCardTitle = (cardInfo?.title || '').trim() || st(lang, 'action.unnamed_card');
+
+      for (let idx = 0; idx < items.length; idx++) {
+        const item = items[idx];
+        if (tracker) {
+          const upLabel =
+            items.length > 1
+              ? st(lang, 'tg.progress_media_upload_existing_count', {
+                  current: idx + 1,
+                  total: items.length,
+                })
+              : st(lang, 'tg.progress_media_upload_existing');
+          await tracker.update(2, totalSteps, upLabel);
+        }
+        const upRes = await uploadCardAttachmentBuffer({
+          userId,
+          supabase,
+          lang,
+          channel: 'telegram',
+          cardId: target.cardId,
+          buffer: item.buffer,
+          cleanBase64: item.cleanBase64,
+          fileName: item.desc.fileName,
+          contentType: item.desc.mimeType,
+          replaceCover: idx === 0 && intent.replaceCover,
+          forceInside: idx === 0 && intent.forceInside,
+          userComment: combinedComment,
+          durationSec: item.desc.durationSec,
+        });
+        if (tracker && idx === items.length - 1) {
+          await tracker.update(3, totalSteps, st(lang, 'tg.progress_media_analyze'));
+        }
+        if (upRes.backgroundPromise) {
+          await upRes.backgroundPromise;
+        }
+        if (idx === 0) {
+          primaryAttachmentUrl = upRes.payload.url || null;
+          primaryAttachmentMime = item.desc.mimeType;
+          primaryAttachmentPath = upRes.payload.storagePath || null;
+          if (upRes.payload.id) {
+            const { data: freshAtt } = await supabase
+              .from('attachments')
+              .select('description')
+              .eq('id', upRes.payload.id)
+              .maybeSingle();
+            primaryAttachmentDesc = freshAtt?.description || combinedComment;
+          }
+        }
+      }
+
+      await markTelegramLogSource(userId, target.roomId, startedIso);
+
+      if (hasAgentStep) {
+        if (tracker) {
+          await tracker.update(4, totalSteps, st(lang, 'tg.progress_media_agent'));
+        }
+        const dmRes = await runTelegramDmTurn({
+          tgAccount,
+          userId,
+          chatId,
+          messageText: intent.cleanInstructionText,
+          userMessageId: messages[0]?.message_id ?? null,
+          forcedRoomId: target.roomId,
+          forcedCardId: target.cardId,
+          attachmentUrl: primaryAttachmentUrl,
+          attachmentContentType: primaryAttachmentMime,
+          attachmentDescription: primaryAttachmentDesc,
+          attachmentStoragePath: primaryAttachmentPath,
+          attachmentAlreadyInFocusedCard: true,
+          attachedFilesCount: items.length,
+          lang,
+        });
+
+        return {
+          ok: true,
+          kind: 'dm_turn',
+          reply: dmRes.reply,
+          roomId: dmRes.effectiveRoomId,
+          roomPath: dmRes.effectiveRoomPath,
+          isInbox: dmRes.isInbox,
+          cardId: dmRes.effectiveCardId,
+          mutated: true,
+          dmTurnResult: dmRes,
+          originalText: intent.cleanInstructionText,
+        };
+      }
+
+      const reply =
+        items.length > 1
+          ? st(lang, 'tg.album_attached_single', { count: items.length, title: createdCardTitle })
+          : st(lang, 'tg.media_attached_single', { title: createdCardTitle });
+
+      return {
+        ok: true,
+        kind: 'reply',
+        reply,
+        roomId: target.roomId,
+        roomPath: target.roomPath,
+        isInbox: target.isInbox,
+        cardId: target.cardId,
+        mutated: true,
+      };
+    }
+
+    // Case B: Create new card(s) in target.roomId
+    const createOneCardFromItem = async (
+      item: { desc: TelegramMediaDescriptor; buffer: Buffer; cleanBase64: string },
+      extraBodyText?: string | null,
+      onBeforeAnalyze?: () => Promise<void> | void
+    ): Promise<{
+      cardId: string;
+      title: string;
+      attachmentId: string | null;
+      url: string;
+      storagePath: string;
+      description: string | null;
+    }> => {
+      const uploaded = await uploadBufferToRoomStorage({
+        roomId: target.roomId,
+        buffer: item.buffer,
+        fileName: item.desc.fileName,
+        mimeType: item.desc.mimeType,
+      });
+
+      const baseName =
+        item.desc.fileName.replace(/\.[^/.]+$/, '').trim() || st(lang, 'action.unnamed_card');
+      const nextPos = await getNextRightmostCardPosition(supabase, target.roomId);
+      const { data: rpcRes, error: rpcErr } = await supabase.rpc('create_media_cards', {
+        target_room_id: target.roomId,
+        requesting_user_id: userId,
+        files: [
+          {
+            url: uploaded.publicUrl,
+            storage_path: uploaded.storagePath,
+            content_type: item.desc.mimeType,
+            name: baseName,
+          },
+        ],
+        p_x: nextPos.x,
+        p_y: nextPos.y,
+        p_sticker_id: null,
+      });
+
+      if (rpcErr) {
+        throw new Error(rpcErr.message);
+      }
+
+      const extracted = extractCreateMediaCardsResult(rpcRes);
+      const newCardId: string = extracted.firstCardId;
+      if (!newCardId) {
+        throw new Error('create_media_cards returned no card id');
+      }
+
+      // Apply card type/body immediately so any non-fatal AI/rename issue never leaves a task as note
+      const cardPatch: Record<string, any> = {};
+      if (intent.asTask) {
+        cardPatch.type = 'task';
+        cardPatch.status = 'todo';
+      }
+      if (extraBodyText && extraBodyText.trim()) {
+        cardPatch.body = extraBodyText.trim();
+      }
+      if (Object.keys(cardPatch).length > 0) {
+        await supabase.from('cards').update(cardPatch).eq('id', newCardId);
+      }
+
+      let attId: string | null = extracted.firstAttachmentId;
+      if (!attId) {
+        try {
+          const { data: attRow } = await supabase
+            .from('attachments')
+            .select('id')
+            .eq('card_id', newCardId)
+            .is('deleted_at', null)
+            .order('created_at', { ascending: false })
+            .limit(1)
+            .maybeSingle();
+          attId = attRow?.id || null;
+        } catch (attQueryErr: any) {
+          console.warn(
+            'Telegram createOneCardFromItem attachment lookup failed:',
+            attQueryErr?.message || attQueryErr
+          );
+        }
+      }
+
+      if (onBeforeAnalyze) {
+        await onBeforeAnalyze();
+      }
+
+      let aiDescription: string | null = null;
+      let aiTitle: string | null = null;
+      try {
+        const aiRes = await describeAttachmentWithTitle(item.cleanBase64, item.desc.mimeType, {
+          userId,
+          roomId: target.roomId,
+          channel: 'telegram',
+          attachmentId: attId || undefined,
+          fileName: item.desc.fileName,
+          fileSize: item.buffer.length,
+          includeTitle: true,
+          userComment: combinedComment,
+          lang,
+        });
+        aiDescription = aiRes?.description ?? null;
+        aiTitle = aiRes?.title ?? null;
+      } catch (aiErr: any) {
+        console.warn('Telegram createOneCardFromItem AI describe failed:', aiErr?.message || aiErr);
+      }
+
+      const finalDesc =
+        truncateDescriptionAt300(aiDescription || combinedComment, 300) || null;
+      if (attId) {
+        try {
+          if (finalDesc) {
+            await supabase
+              .from('attachments')
+              .update({ description: finalDesc, is_processing: false })
+              .eq('id', attId);
+          } else {
+            await supabase.from('attachments').update({ is_processing: false }).eq('id', attId);
+          }
+        } catch (attUpdErr: any) {
+          console.warn(
+            'Telegram createOneCardFromItem attachment update failed:',
+            attUpdErr?.message || attUpdErr
+          );
+        }
+      }
+
+      let finalTitle = baseName;
+      const suggestedTitle =
+        aiTitle || (combinedComment ? cleanSmartCardTitle(combinedComment.slice(0, 60)) : null);
+      try {
+        const renamed: unknown = await maybeRenameCardFromAttachment(
+          supabase,
+          newCardId,
+          baseName,
+          suggestedTitle
+        );
+        if (typeof renamed === 'string' && renamed.trim()) {
+          finalTitle = renamed.trim();
+        } else if (renamed === true) {
+          let dbTitle = '';
+          try {
+            const cardsTable: any = supabase.from('cards');
+            if (cardsTable && typeof cardsTable.select === 'function') {
+              const { data: freshCard } = await cardsTable
+                .select('title')
+                .eq('id', newCardId)
+                .maybeSingle();
+              if (typeof freshCard?.title === 'string') {
+                dbTitle = freshCard.title.trim();
+              }
+            }
+          } catch {
+            // Ignore if minimal mock does not implement cards.select
+          }
+          finalTitle = dbTitle || aiTitle || suggestedTitle || baseName;
+        }
+      } catch (renameErr: any) {
+        console.warn('Telegram createOneCardFromItem rename failed:', renameErr?.message || renameErr);
+      }
+
+      try {
+        await updateCardEmbedding(newCardId, {
+          userId,
+          roomId: target.roomId,
+          channel: 'telegram',
+        });
+      } catch (embErr: any) {
+        console.warn('Telegram createOneCardFromItem embedding failed:', embErr?.message || embErr);
+      }
+
+      return {
+        cardId: newCardId,
+        title: finalTitle,
+        attachmentId: attId,
+        url: uploaded.publicUrl,
+        storagePath: uploaded.storagePath,
+        description: finalDesc,
+      };
+    };
+
+    if (intent.separateCards && items.length > 1) {
+      const createdCards: Array<{ cardId: string; title: string }> = [];
+      for (let idx = 0; idx < items.length; idx++) {
+        const item = items[idx];
+        if (tracker) {
+          await tracker.update(
+            2,
+            totalSteps,
+            st(lang, 'tg.progress_media_upload_count', {
+              current: idx + 1,
+              total: items.length,
+            })
+          );
+        }
+        const created = await createOneCardFromItem(
+          item,
+          combinedComment,
+          idx === items.length - 1 && tracker
+            ? () => tracker.update(3, totalSteps, st(lang, 'tg.progress_media_analyze'))
+            : undefined
+        );
+        createdCards.push({ cardId: created.cardId, title: created.title });
+      }
+      await markTelegramLogSource(userId, target.roomId, startedIso);
+      return {
+        ok: true,
+        kind: 'reply',
+        reply: st(lang, 'tg.album_created_separate', { count: createdCards.length }),
+        roomId: target.roomId,
+        roomPath: target.roomPath,
+        isInbox: target.isInbox,
+        cardId: createdCards[0]?.cardId || null,
+        mutated: true,
+      };
+    }
+
+    // Single file OR default album (1 card: item 0 is cover, items 1..N inside)
+    if (tracker) {
+      const firstUploadLabel =
+        items.length > 1
+          ? st(lang, 'tg.progress_media_upload_count', { current: 1, total: items.length })
+          : st(lang, 'tg.progress_media_upload');
+      await tracker.update(2, totalSteps, firstUploadLabel);
+    }
+
+    const firstCreated = await createOneCardFromItem(
+      items[0],
+      combinedComment,
+      items.length === 1 && tracker
+        ? () => tracker.update(3, totalSteps, st(lang, 'tg.progress_media_analyze'))
+        : undefined
+    );
+    primaryCardId = firstCreated.cardId;
+    createdCardTitle = firstCreated.title;
+    primaryAttachmentUrl = firstCreated.url;
+    primaryAttachmentMime = items[0].desc.mimeType;
+    primaryAttachmentDesc = firstCreated.description;
+    primaryAttachmentPath = firstCreated.storagePath;
+
+    for (let idx = 1; idx < items.length; idx++) {
+      const extraItem = items[idx];
+      if (tracker) {
+        await tracker.update(
+          2,
+          totalSteps,
+          st(lang, 'tg.progress_media_upload_count', {
+            current: idx + 1,
+            total: items.length,
+          })
+        );
+      }
       const upRes = await uploadCardAttachmentBuffer({
         userId,
         supabase,
         lang,
         channel: 'telegram',
-        cardId: target.cardId,
-        buffer: item.buffer,
-        cleanBase64: item.cleanBase64,
-        fileName: item.desc.fileName,
-        contentType: item.desc.mimeType,
-        replaceCover: idx === 0 && intent.replaceCover,
-        forceInside: idx === 0 && intent.forceInside,
+        cardId: primaryCardId,
+        buffer: extraItem.buffer,
+        cleanBase64: extraItem.cleanBase64,
+        fileName: extraItem.desc.fileName,
+        contentType: extraItem.desc.mimeType,
+        replaceCover: false,
+        forceInside: false,
         userComment: combinedComment,
-        durationSec: item.desc.durationSec,
+        durationSec: extraItem.desc.durationSec,
       });
+      if (tracker && idx === items.length - 1) {
+        await tracker.update(3, totalSteps, st(lang, 'tg.progress_media_analyze'));
+      }
       if (upRes.backgroundPromise) {
         await upRes.backgroundPromise;
-      }
-      if (idx === 0) {
-        primaryAttachmentUrl = upRes.payload.url || null;
-        primaryAttachmentMime = item.desc.mimeType;
-        primaryAttachmentPath = upRes.payload.storagePath || null;
-        if (upRes.payload.id) {
-          const { data: freshAtt } = await supabase
-            .from('attachments')
-            .select('description')
-            .eq('id', upRes.payload.id)
-            .maybeSingle();
-          primaryAttachmentDesc = freshAtt?.description || combinedComment;
-        }
       }
     }
 
     await markTelegramLogSource(userId, target.roomId, startedIso);
 
-    if (intent.hasAgentQuestionOrCommand && !forwardAttribution) {
+    if (hasAgentStep) {
+      if (tracker) {
+        await tracker.update(4, totalSteps, st(lang, 'tg.progress_media_agent'));
+      }
       const dmRes = await runTelegramDmTurn({
         tgAccount,
         userId,
@@ -768,7 +1210,7 @@ export async function handleTelegramMediaItems(params: {
         messageText: intent.cleanInstructionText,
         userMessageId: messages[0]?.message_id ?? null,
         forcedRoomId: target.roomId,
-        forcedCardId: target.cardId,
+        forcedCardId: primaryCardId,
         attachmentUrl: primaryAttachmentUrl,
         attachmentContentType: primaryAttachmentMime,
         attachmentDescription: primaryAttachmentDesc,
@@ -794,8 +1236,8 @@ export async function handleTelegramMediaItems(params: {
 
     const reply =
       items.length > 1
-        ? st(lang, 'tg.album_attached_single', { count: items.length, title: createdCardTitle })
-        : st(lang, 'tg.media_attached_single', { title: createdCardTitle });
+        ? st(lang, 'tg.album_created_single', { count: items.length, title: createdCardTitle })
+        : st(lang, 'tg.media_created_single', { title: createdCardTitle });
 
     return {
       ok: true,
@@ -804,279 +1246,12 @@ export async function handleTelegramMediaItems(params: {
       roomId: target.roomId,
       roomPath: target.roomPath,
       isInbox: target.isInbox,
-      cardId: target.cardId,
-      mutated: true,
-    };
-  }
-
-  // Case B: Create new card(s) in target.roomId
-  const createOneCardFromItem = async (
-    item: { desc: TelegramMediaDescriptor; buffer: Buffer; cleanBase64: string },
-    extraBodyText?: string | null
-  ): Promise<{
-    cardId: string;
-    title: string;
-    attachmentId: string | null;
-    url: string;
-    storagePath: string;
-    description: string | null;
-  }> => {
-    const uploaded = await uploadBufferToRoomStorage({
-      roomId: target.roomId,
-      buffer: item.buffer,
-      fileName: item.desc.fileName,
-      mimeType: item.desc.mimeType,
-    });
-
-    const baseName =
-      item.desc.fileName.replace(/\.[^/.]+$/, '').trim() || st(lang, 'action.unnamed_card');
-    const nextPos = await getNextRightmostCardPosition(supabase, target.roomId);
-    const { data: rpcRes, error: rpcErr } = await supabase.rpc('create_media_cards', {
-      target_room_id: target.roomId,
-      requesting_user_id: userId,
-      files: [
-        {
-          url: uploaded.publicUrl,
-          storage_path: uploaded.storagePath,
-          content_type: item.desc.mimeType,
-          name: baseName,
-        },
-      ],
-      p_x: nextPos.x,
-      p_y: nextPos.y,
-      p_sticker_id: null,
-    });
-
-    if (rpcErr) {
-      throw new Error(rpcErr.message);
-    }
-
-    const extracted = extractCreateMediaCardsResult(rpcRes);
-    const newCardId: string = extracted.firstCardId;
-    if (!newCardId) {
-      throw new Error('create_media_cards returned no card id');
-    }
-
-    // Apply card type/body immediately so any non-fatal AI/rename issue never leaves a task as note
-    const cardPatch: Record<string, any> = {};
-    if (intent.asTask) {
-      cardPatch.type = 'task';
-      cardPatch.status = 'todo';
-    }
-    if (extraBodyText && extraBodyText.trim()) {
-      cardPatch.body = extraBodyText.trim();
-    }
-    if (Object.keys(cardPatch).length > 0) {
-      await supabase.from('cards').update(cardPatch).eq('id', newCardId);
-    }
-
-    let attId: string | null = extracted.firstAttachmentId;
-    if (!attId) {
-      try {
-        const { data: attRow } = await supabase
-          .from('attachments')
-          .select('id')
-          .eq('card_id', newCardId)
-          .is('deleted_at', null)
-          .order('created_at', { ascending: false })
-          .limit(1)
-          .maybeSingle();
-        attId = attRow?.id || null;
-      } catch (attQueryErr: any) {
-        console.warn('Telegram createOneCardFromItem attachment lookup failed:', attQueryErr?.message || attQueryErr);
-      }
-    }
-
-    let aiDescription: string | null = null;
-    let aiTitle: string | null = null;
-    try {
-      const aiRes = await describeAttachmentWithTitle(item.cleanBase64, item.desc.mimeType, {
-        userId,
-        roomId: target.roomId,
-        channel: 'telegram',
-        attachmentId: attId || undefined,
-        fileName: item.desc.fileName,
-        fileSize: item.buffer.length,
-        includeTitle: true,
-        userComment: combinedComment,
-        lang,
-      });
-      aiDescription = aiRes?.description ?? null;
-      aiTitle = aiRes?.title ?? null;
-    } catch (aiErr: any) {
-      console.warn('Telegram createOneCardFromItem AI describe failed:', aiErr?.message || aiErr);
-    }
-
-    const finalDesc =
-      truncateDescriptionAt300(aiDescription || combinedComment, 300) || null;
-    if (attId) {
-      try {
-        if (finalDesc) {
-          await supabase
-            .from('attachments')
-            .update({ description: finalDesc, is_processing: false })
-            .eq('id', attId);
-        } else {
-          await supabase.from('attachments').update({ is_processing: false }).eq('id', attId);
-        }
-      } catch (attUpdErr: any) {
-        console.warn('Telegram createOneCardFromItem attachment update failed:', attUpdErr?.message || attUpdErr);
-      }
-    }
-
-    let finalTitle = baseName;
-    const suggestedTitle =
-      aiTitle || (combinedComment ? cleanSmartCardTitle(combinedComment.slice(0, 60)) : null);
-    try {
-      const renamed: unknown = await maybeRenameCardFromAttachment(
-        supabase,
-        newCardId,
-        baseName,
-        suggestedTitle
-      );
-      if (typeof renamed === 'string' && renamed.trim()) {
-        finalTitle = renamed.trim();
-      } else if (renamed === true) {
-        let dbTitle = '';
-        try {
-          const cardsTable: any = supabase.from('cards');
-          if (cardsTable && typeof cardsTable.select === 'function') {
-            const { data: freshCard } = await cardsTable
-              .select('title')
-              .eq('id', newCardId)
-              .maybeSingle();
-            if (typeof freshCard?.title === 'string') {
-              dbTitle = freshCard.title.trim();
-            }
-          }
-        } catch {
-          // Ignore if minimal mock does not implement cards.select
-        }
-        finalTitle = dbTitle || aiTitle || suggestedTitle || baseName;
-      }
-    } catch (renameErr: any) {
-      console.warn('Telegram createOneCardFromItem rename failed:', renameErr?.message || renameErr);
-    }
-
-    try {
-      await updateCardEmbedding(newCardId, {
-        userId,
-        roomId: target.roomId,
-        channel: 'telegram',
-      });
-    } catch (embErr: any) {
-      console.warn('Telegram createOneCardFromItem embedding failed:', embErr?.message || embErr);
-    }
-
-    return {
-      cardId: newCardId,
-      title: finalTitle,
-      attachmentId: attId,
-      url: uploaded.publicUrl,
-      storagePath: uploaded.storagePath,
-      description: finalDesc,
-    };
-  };
-
-  if (intent.separateCards && items.length > 1) {
-    const createdCards: Array<{ cardId: string; title: string }> = [];
-    for (const item of items) {
-      const created = await createOneCardFromItem(item, combinedComment);
-      createdCards.push({ cardId: created.cardId, title: created.title });
-    }
-    await markTelegramLogSource(userId, target.roomId, startedIso);
-    return {
-      ok: true,
-      kind: 'reply',
-      reply: st(lang, 'tg.album_created_separate', { count: createdCards.length }),
-      roomId: target.roomId,
-      roomPath: target.roomPath,
-      isInbox: target.isInbox,
-      cardId: createdCards[0]?.cardId || null,
-      mutated: true,
-    };
-  }
-
-  // Single file OR default album (1 card: item 0 is cover, items 1..N inside)
-  const firstCreated = await createOneCardFromItem(items[0], combinedComment);
-  primaryCardId = firstCreated.cardId;
-  createdCardTitle = firstCreated.title;
-  primaryAttachmentUrl = firstCreated.url;
-  primaryAttachmentMime = items[0].desc.mimeType;
-  primaryAttachmentDesc = firstCreated.description;
-  primaryAttachmentPath = firstCreated.storagePath;
-
-  for (let idx = 1; idx < items.length; idx++) {
-    const extraItem = items[idx];
-    const upRes = await uploadCardAttachmentBuffer({
-      userId,
-      supabase,
-      lang,
-      channel: 'telegram',
       cardId: primaryCardId,
-      buffer: extraItem.buffer,
-      cleanBase64: extraItem.cleanBase64,
-      fileName: extraItem.desc.fileName,
-      contentType: extraItem.desc.mimeType,
-      replaceCover: false,
-      forceInside: false,
-      userComment: combinedComment,
-      durationSec: extraItem.desc.durationSec,
-    });
-    if (upRes.backgroundPromise) {
-      await upRes.backgroundPromise;
-    }
-  }
-
-  await markTelegramLogSource(userId, target.roomId, startedIso);
-
-  if (intent.hasAgentQuestionOrCommand && !forwardAttribution) {
-    const dmRes = await runTelegramDmTurn({
-      tgAccount,
-      userId,
-      chatId,
-      messageText: intent.cleanInstructionText,
-      userMessageId: messages[0]?.message_id ?? null,
-      forcedRoomId: target.roomId,
-      forcedCardId: primaryCardId,
-      attachmentUrl: primaryAttachmentUrl,
-      attachmentContentType: primaryAttachmentMime,
-      attachmentDescription: primaryAttachmentDesc,
-      attachmentStoragePath: primaryAttachmentPath,
-      attachmentAlreadyInFocusedCard: true,
-      attachedFilesCount: items.length,
-      lang,
-    });
-
-    return {
-      ok: true,
-      kind: 'dm_turn',
-      reply: dmRes.reply,
-      roomId: dmRes.effectiveRoomId,
-      roomPath: dmRes.effectiveRoomPath,
-      isInbox: dmRes.isInbox,
-      cardId: dmRes.effectiveCardId,
       mutated: true,
-      dmTurnResult: dmRes,
-      originalText: intent.cleanInstructionText,
     };
+  } finally {
+    await tracker?.cleanup();
   }
-
-  const reply =
-    items.length > 1
-      ? st(lang, 'tg.album_created_single', { count: items.length, title: createdCardTitle })
-      : st(lang, 'tg.media_created_single', { title: createdCardTitle });
-
-  return {
-    ok: true,
-    kind: 'reply',
-    reply,
-    roomId: target.roomId,
-    roomPath: target.roomPath,
-    isInbox: target.isInbox,
-    cardId: primaryCardId,
-    mutated: true,
-  };
 }
 
 export function buildForwardBatchPayloadItems(

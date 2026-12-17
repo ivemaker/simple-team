@@ -700,6 +700,28 @@ export const en: TranslationDict = {
   'tg.kind_access_request': 'Access requests',
   'tg.kind_access_granted': 'Access granted to me',
   'tg.kind_digest': 'Morning digest',
+
+  // Telegram Bot (Patch 0.19.9 — progress tracker)
+  'tg.progress_step': 'Step {{step}}/{{total}}',
+  'tg.progress_media_download': 'Downloading file from Telegram…',
+  'tg.progress_media_download_count': 'Downloading files from Telegram ({{current}}/{{total}})…',
+  'tg.progress_media_upload': 'Creating card and uploading file…',
+  'tg.progress_media_upload_count': 'Creating card and uploading files ({{current}}/{{total}})…',
+  'tg.progress_media_upload_existing': 'Uploading file to card…',
+  'tg.progress_media_upload_existing_count': 'Uploading files to card ({{current}}/{{total}})…',
+  'tg.progress_media_analyze': 'Analyzing content and picking a title…',
+  'tg.progress_media_agent': 'Running agent command…',
+  'tg.progress_voice_download': 'Downloading voice/video note…',
+  'tg.progress_voice_transcribe': 'Transcribing speech…',
+  'tg.progress_voice_agent': 'Running command…',
+  'tg.progress_voice_attach': 'Saving recording to card…',
+  'tg.progress_agent_thinking': 'Thinking…',
+  'tg.progress_agent_searching': 'Searching rooms and files…',
+  'tg.progress_agent_updating': 'Applying changes…',
+  'tg.progress_agent_files': 'Processing files…',
+  'tg.progress_links_fetch': 'Loading and parsing link…',
+  'tg.progress_links_fetch_count': 'Loading and parsing links ({{current}}/{{total}})…',
+  'tg.progress_links_save': 'Saving card with links…',
 };
 
 

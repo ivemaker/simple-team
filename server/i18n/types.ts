@@ -1,5 +1,7 @@
 export type ServerLang = 'en' | 'ru';
 
+export type AgentProgressStage = 'thinking' | 'searching' | 'updating' | 'files';
+
 export type PluralForms = {
   one: string;
   few: string;

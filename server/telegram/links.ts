@@ -8,6 +8,7 @@ import { sanitizeUserComment, truncateDescriptionAt300 } from '../attachmentTitl
 import { parseGoogleLink } from '../../src/utils/googleLinks';
 import { getGoogleDefaultTitle } from '../../src/utils/googleLinksServer';
 import { extractSimpleTeamLinkFromText } from './focus';
+import { TelegramProgressTracker } from './progress';
 
 const LINK_FETCH_TIMEOUT_MS = 5000;
 const LINK_FETCH_MAX_BYTES = 256 * 1024; // 256 KB max HTML read
@@ -511,197 +512,233 @@ export async function processTelegramLinks(params: {
   userComment?: string | null;
   mode: 'single' | 'separate';
   lang: ServerLang;
+  progress?: TelegramProgressTracker | null;
 }): Promise<TelegramLinkProcessOutcome> {
-  const { userId, targetRoomId, targetCardId, links, userComment, mode, lang } = params;
+  const { userId, targetRoomId, targetCardId, links, userComment, mode, lang, progress } = params;
   const cleanComment = sanitizeUserComment(userComment);
   const supabase = getSupabaseAdmin();
 
-  // Single link OR separate card per link
-  if (links.length === 1 || mode === 'separate') {
-    let lastCardId: string | null = targetCardId || null;
-    const summaries: string[] = [];
-    let privateAttachment: TelegramLinkProcessOutcome['privateGoogleAttachment'];
-    let anyMutated = false;
-
-    for (const item of links) {
-      if (item.kind === 'google') {
-        const effectiveCardId = links.length === 1 ? targetCardId || null : null;
-        const nextPos = effectiveCardId
-          ? null
-          : await getNextRightmostCardPosition(supabase, targetRoomId);
-        const gRes = await attachGoogleLinkForUser({
-          userId,
-          supabase,
-          lang,
-          channel: 'telegram',
-          url: item.url,
-          card_id: effectiveCardId,
-          room_id: targetRoomId,
-          ...(nextPos ? { pos_x: nextPos.x, pos_y: nextPos.y } : {}),
-          userComment: cleanComment,
-        });
-        anyMutated = true;
-        lastCardId = gRes.card_ids[0] || targetCardId || lastCardId;
-        const kindLabel = getGoogleDefaultTitle(gRes.kind, lang);
-        if (gRes.is_private || gRes.not_public) {
-          if (!privateAttachment && gRes.attachment_id && lastCardId) {
-            privateAttachment = {
-              attachmentId: gRes.attachment_id,
-              cardId: lastCardId,
-              roomId: targetRoomId,
-              url: gRes.url,
-              title: gRes.title,
-            };
-          }
-          summaries.push(st(lang, 'tg.google_private_hint', { title: gRes.title }));
-        } else {
-          summaries.push(st(lang, 'tg.google_attached_ok', { kind: kindLabel, title: gRes.title }));
-        }
-      } else if (item.kind === 'telegram') {
-        const cardTitle = cleanComment
-          ? cleanComment.slice(0, 80)
-          : buildUrlFallbackTitle(item.url);
-        const bodyLines = [
-          st(lang, 'tg.tg_link_source', { url: item.url }),
-          cleanComment && cleanComment !== cardTitle ? cleanComment : null,
-        ].filter(Boolean);
-        const created = await createNoteCardInRoom({
-          userId,
-          roomId: targetRoomId,
-          title: cardTitle,
-          body: bodyLines.join('\n\n'),
-          lang,
-        });
-        anyMutated = true;
-        lastCardId = created.cardId;
-        summaries.push(st(lang, 'tg.web_link_saved', { title: created.title }));
-      } else {
-        let meta: FetchedLinkMetadata;
-        try {
-          meta = await fetchLinkMetadata(item.url);
-        } catch (err: any) {
-          if (err instanceof SsrfBlockedError) {
-            summaries.push(st(lang, 'tg.web_link_ssrf_blocked'));
-            continue;
-          }
-          meta = { url: item.url, finalUrl: item.url, title: null, description: null };
-        }
-        const cardTitle = meta.title || buildUrlFallbackTitle(item.url);
-        const bodyParts = [
-          meta.description || null,
-          cleanComment || null,
-          meta.finalUrl || item.url,
-        ].filter(Boolean);
-        const created = await createNoteCardInRoom({
-          userId,
-          roomId: targetRoomId,
-          title: cardTitle,
-          body: bodyParts.join('\n\n'),
-          lang,
-        });
-        anyMutated = true;
-        lastCardId = created.cardId;
-        summaries.push(st(lang, 'tg.web_link_saved', { title: created.title }));
+  try {
+    if (progress) {
+      if (links.length > 1) {
+        await progress.start(
+          1,
+          st(lang, 'tg.progress_links_fetch_count', { current: 1, total: links.length })
+        );
+      } else if (links.length === 1) {
+        progress.startDelayed(1500, 1, st(lang, 'tg.progress_links_fetch'));
       }
     }
 
-    const reply =
-      links.length > 1 && mode === 'separate'
-        ? `${st(lang, 'tg.multi_link_saved_separate', { count: links.length })}\n${summaries.join('\n')}`
-        : summaries.join('\n\n');
+    // Single link OR separate card per link
+    if (links.length === 1 || mode === 'separate') {
+      let lastCardId: string | null = targetCardId || null;
+      const summaries: string[] = [];
+      let privateAttachment: TelegramLinkProcessOutcome['privateGoogleAttachment'];
+      let anyMutated = false;
 
-    return {
-      ok: anyMutated || summaries.length > 0,
-      reply,
-      roomId: targetRoomId,
-      cardId: lastCardId,
-      mutated: anyMutated,
-      privateGoogleAttachment: privateAttachment,
-    };
-  }
+      for (let idx = 0; idx < links.length; idx++) {
+        const item = links[idx];
+        if (progress && links.length > 1 && idx > 0) {
+          await progress.update(
+            1,
+            2,
+            st(lang, 'tg.progress_links_fetch_count', { current: idx + 1, total: links.length })
+          );
+        }
 
-  // Multiple links in ONE card ('single' mode)
-  const nonGoogleSummaries: string[] = [];
-  let firstTitle: string | null = cleanComment ? cleanComment.slice(0, 80) : null;
-  const googleItems: ClassifiedUrl[] = [];
-  let ssrfBlockedCount = 0;
-
-  for (const item of links) {
-    if (item.kind === 'google') {
-      googleItems.push(item);
-    } else if (item.kind === 'telegram') {
-      if (!firstTitle) firstTitle = buildUrlFallbackTitle(item.url);
-      nonGoogleSummaries.push(`• ${st(lang, 'tg.tg_link_source', { url: item.url })}`);
-    } else {
-      try {
-        const meta = await fetchLinkMetadata(item.url);
-        if (!firstTitle) firstTitle = meta.title || buildUrlFallbackTitle(item.url);
-        const descPart = meta.description ? ` — ${meta.description}` : '';
-        nonGoogleSummaries.push(`• ${meta.title || meta.url}${descPart}\n  ${meta.finalUrl}`);
-      } catch (err: any) {
-        if (err instanceof SsrfBlockedError) {
-          ssrfBlockedCount++;
+        if (item.kind === 'google') {
+          const effectiveCardId = links.length === 1 ? targetCardId || null : null;
+          const nextPos = effectiveCardId
+            ? null
+            : await getNextRightmostCardPosition(supabase, targetRoomId);
+          const gRes = await attachGoogleLinkForUser({
+            userId,
+            supabase,
+            lang,
+            channel: 'telegram',
+            url: item.url,
+            card_id: effectiveCardId,
+            room_id: targetRoomId,
+            ...(nextPos ? { pos_x: nextPos.x, pos_y: nextPos.y } : {}),
+            userComment: cleanComment,
+          });
+          anyMutated = true;
+          lastCardId = gRes.card_ids[0] || targetCardId || lastCardId;
+          const kindLabel = getGoogleDefaultTitle(gRes.kind, lang);
+          if (gRes.is_private || gRes.not_public) {
+            if (!privateAttachment && gRes.attachment_id && lastCardId) {
+              privateAttachment = {
+                attachmentId: gRes.attachment_id,
+                cardId: lastCardId,
+                roomId: targetRoomId,
+                url: gRes.url,
+                title: gRes.title,
+              };
+            }
+            summaries.push(st(lang, 'tg.google_private_hint', { title: gRes.title }));
+          } else {
+            summaries.push(st(lang, 'tg.google_attached_ok', { kind: kindLabel, title: gRes.title }));
+          }
+        } else if (item.kind === 'telegram') {
+          const cardTitle = cleanComment
+            ? cleanComment.slice(0, 80)
+            : buildUrlFallbackTitle(item.url);
+          const bodyLines = [
+            st(lang, 'tg.tg_link_source', { url: item.url }),
+            cleanComment && cleanComment !== cardTitle ? cleanComment : null,
+          ].filter(Boolean);
+          const created = await createNoteCardInRoom({
+            userId,
+            roomId: targetRoomId,
+            title: cardTitle,
+            body: bodyLines.join('\n\n'),
+            lang,
+          });
+          anyMutated = true;
+          lastCardId = created.cardId;
+          summaries.push(st(lang, 'tg.web_link_saved', { title: created.title }));
         } else {
-          nonGoogleSummaries.push(`• ${item.url}`);
+          let meta: FetchedLinkMetadata;
+          try {
+            meta = await fetchLinkMetadata(item.url);
+          } catch (err: any) {
+            if (err instanceof SsrfBlockedError) {
+              summaries.push(st(lang, 'tg.web_link_ssrf_blocked'));
+              continue;
+            }
+            meta = { url: item.url, finalUrl: item.url, title: null, description: null };
+          }
+          const cardTitle = meta.title || buildUrlFallbackTitle(item.url);
+          const bodyParts = [
+            meta.description || null,
+            cleanComment || null,
+            meta.finalUrl || item.url,
+          ].filter(Boolean);
+          const created = await createNoteCardInRoom({
+            userId,
+            roomId: targetRoomId,
+            title: cardTitle,
+            body: bodyParts.join('\n\n'),
+            lang,
+          });
+          anyMutated = true;
+          lastCardId = created.cardId;
+          summaries.push(st(lang, 'tg.web_link_saved', { title: created.title }));
         }
       }
-    }
-  }
 
-  const cardBodyParts = [
-    cleanComment || null,
-    nonGoogleSummaries.length > 0 ? nonGoogleSummaries.join('\n') : null,
-  ].filter(Boolean);
+      const reply =
+        links.length > 1 && mode === 'separate'
+          ? `${st(lang, 'tg.multi_link_saved_separate', { count: links.length })}\n${summaries.join('\n')}`
+          : summaries.join('\n\n');
 
-  const combinedCard = await createNoteCardInRoom({
-    userId,
-    roomId: targetRoomId,
-    title: firstTitle || buildUrlFallbackTitle(links[0].url),
-    body: cardBodyParts.join('\n\n'),
-    lang,
-  });
-
-  let privateAttachment: TelegramLinkProcessOutcome['privateGoogleAttachment'];
-  for (const gItem of googleItems) {
-    const gRes = await attachGoogleLinkForUser({
-      userId,
-      supabase,
-      lang,
-      channel: 'telegram',
-      url: gItem.url,
-      card_id: combinedCard.cardId,
-      room_id: targetRoomId,
-    });
-    if ((gRes.is_private || gRes.not_public) && !privateAttachment && gRes.attachment_id) {
-      privateAttachment = {
-        attachmentId: gRes.attachment_id,
-        cardId: combinedCard.cardId,
+      return {
+        ok: anyMutated || summaries.length > 0,
+        reply,
         roomId: targetRoomId,
-        url: gRes.url,
-        title: gRes.title,
+        cardId: lastCardId,
+        mutated: anyMutated,
+        privateGoogleAttachment: privateAttachment,
       };
     }
-  }
 
-  const replyLines = [
-    st(lang, 'tg.multi_link_saved_one', {
-      count: links.length - ssrfBlockedCount,
-      title: combinedCard.title,
-    }),
-  ];
-  if (ssrfBlockedCount > 0) {
-    replyLines.push(st(lang, 'tg.web_link_ssrf_blocked'));
-  }
-  if (privateAttachment) {
-    replyLines.push(st(lang, 'tg.google_private_hint', { title: privateAttachment.title }));
-  }
+    // Multiple links in ONE card ('single' mode)
+    const nonGoogleSummaries: string[] = [];
+    let firstTitle: string | null = cleanComment ? cleanComment.slice(0, 80) : null;
+    const googleItems: ClassifiedUrl[] = [];
+    let ssrfBlockedCount = 0;
 
-  return {
-    ok: true,
-    reply: replyLines.join('\n\n'),
-    roomId: targetRoomId,
-    cardId: combinedCard.cardId,
-    mutated: true,
-    privateGoogleAttachment: privateAttachment,
-  };
+    for (let idx = 0; idx < links.length; idx++) {
+      const item = links[idx];
+      if (progress && idx > 0) {
+        await progress.update(
+          1,
+          2,
+          st(lang, 'tg.progress_links_fetch_count', { current: idx + 1, total: links.length })
+        );
+      }
+
+      if (item.kind === 'google') {
+        googleItems.push(item);
+      } else if (item.kind === 'telegram') {
+        if (!firstTitle) firstTitle = buildUrlFallbackTitle(item.url);
+        nonGoogleSummaries.push(`• ${st(lang, 'tg.tg_link_source', { url: item.url })}`);
+      } else {
+        try {
+          const meta = await fetchLinkMetadata(item.url);
+          if (!firstTitle) firstTitle = meta.title || buildUrlFallbackTitle(item.url);
+          const descPart = meta.description ? ` — ${meta.description}` : '';
+          nonGoogleSummaries.push(`• ${meta.title || meta.url}${descPart}\n  ${meta.finalUrl}`);
+        } catch (err: any) {
+          if (err instanceof SsrfBlockedError) {
+            ssrfBlockedCount++;
+          } else {
+            nonGoogleSummaries.push(`• ${item.url}`);
+          }
+        }
+      }
+    }
+
+    await progress?.update(2, 2, st(lang, 'tg.progress_links_save'));
+
+    const cardBodyParts = [
+      cleanComment || null,
+      nonGoogleSummaries.length > 0 ? nonGoogleSummaries.join('\n') : null,
+    ].filter(Boolean);
+
+    const combinedCard = await createNoteCardInRoom({
+      userId,
+      roomId: targetRoomId,
+      title: firstTitle || buildUrlFallbackTitle(links[0].url),
+      body: cardBodyParts.join('\n\n'),
+      lang,
+    });
+
+    let privateAttachment: TelegramLinkProcessOutcome['privateGoogleAttachment'];
+    for (const gItem of googleItems) {
+      const gRes = await attachGoogleLinkForUser({
+        userId,
+        supabase,
+        lang,
+        channel: 'telegram',
+        url: gItem.url,
+        card_id: combinedCard.cardId,
+        room_id: targetRoomId,
+      });
+      if ((gRes.is_private || gRes.not_public) && !privateAttachment && gRes.attachment_id) {
+        privateAttachment = {
+          attachmentId: gRes.attachment_id,
+          cardId: combinedCard.cardId,
+          roomId: targetRoomId,
+          url: gRes.url,
+          title: gRes.title,
+        };
+      }
+    }
+
+    const replyLines = [
+      st(lang, 'tg.multi_link_saved_one', {
+        count: links.length - ssrfBlockedCount,
+        title: combinedCard.title,
+      }),
+    ];
+    if (ssrfBlockedCount > 0) {
+      replyLines.push(st(lang, 'tg.web_link_ssrf_blocked'));
+    }
+    if (privateAttachment) {
+      replyLines.push(st(lang, 'tg.google_private_hint', { title: privateAttachment.title }));
+    }
+
+    return {
+      ok: true,
+      reply: replyLines.join('\n\n'),
+      roomId: targetRoomId,
+      cardId: combinedCard.cardId,
+      mutated: true,
+      privateGoogleAttachment: privateAttachment,
+    };
+  } finally {
+    await progress?.cleanup();
+  }
 }

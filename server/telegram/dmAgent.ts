@@ -1,5 +1,5 @@
 import { translateServerDbError } from '../dbErrorTranslator';
-import { ServerLang, st } from '../i18n';
+import { AgentProgressStage, ServerLang, st } from '../i18n';
 import { updateCardEmbedding } from '../gemini';
 import {
   DmActionableTask,
@@ -169,6 +169,7 @@ export async function runTelegramDmTurn(params: {
   attachmentAlreadyInFocusedCard?: boolean;
   attachedFilesCount?: number;
   lang: ServerLang;
+  onProgress?: (stage: AgentProgressStage) => void | Promise<void>;
 }): Promise<TelegramDmTurnResult> {
   const {
     tgAccount,
@@ -189,6 +190,7 @@ export async function runTelegramDmTurn(params: {
     attachmentAlreadyInFocusedCard,
     attachedFilesCount,
     lang,
+    onProgress,
   } = params;
 
   const isRateLimited = await checkDmRateLimit(userId);
@@ -303,6 +305,7 @@ export async function runTelegramDmTurn(params: {
     attachedFilesCount: typeof attachedFilesCount === 'number' ? attachedFilesCount : undefined,
     isVoiceInput: Boolean(isVoiceInput),
     forwardedUntrusted: Boolean(forwardedUntrusted),
+    onProgress,
   });
 
   const payload = agentRes.payload;

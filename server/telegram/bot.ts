@@ -1,5 +1,5 @@
 import { Bot, Context, InlineKeyboard, Transformer } from 'grammy';
-import { ServerLang, st } from '../i18n';
+import { AgentProgressStage, ServerLang, st } from '../i18n';
 import { DmActionableTask, DmAmbiguousChoice, DmPendingConfirmationPayload } from '../services/agentCore';
 import { refreshGoogleAttachmentForUser } from '../services/attachments';
 import { getSupabaseAdmin, getUserLang } from '../supabase';
@@ -46,6 +46,10 @@ import {
   TelegramMediaActionOutcome,
   wrapUntrustedForwardText,
 } from './media';
+import {
+  createTelegramProgressTracker,
+  TelegramProgressTracker,
+} from './progress';
 import {
   escapeTelegramHtml,
   getBotInfoCached,
@@ -914,6 +918,23 @@ async function deliverMediaOutcome(params: {
   }
 }
 
+function buildAgentProgressHandler(
+  progress: TelegramProgressTracker,
+  lang: ServerLang
+): (stage: AgentProgressStage) => void {
+  return (stage) => {
+    if (stage === 'thinking') {
+      void progress.update(1, 3, st(lang, 'tg.progress_agent_thinking'));
+    } else if (stage === 'searching') {
+      void progress.update(2, 3, st(lang, 'tg.progress_agent_searching'));
+    } else if (stage === 'files') {
+      void progress.update(2, 3, st(lang, 'tg.progress_agent_files'));
+    } else if (stage === 'updating') {
+      void progress.update(3, 3, st(lang, 'tg.progress_agent_updating'));
+    }
+  };
+}
+
 async function handleSingleForwardedMessage(params: {
   ctx: Context;
   acc: TgAccountRow;
@@ -964,6 +985,7 @@ async function handleSingleForwardedMessage(params: {
       messages: [msg],
       lang: userLang,
       forwardAttribution: attribution,
+      api: ctx.api,
     });
     await deliverMediaOutcome({
       ctx,
@@ -984,16 +1006,29 @@ async function handleSingleForwardedMessage(params: {
 
   await ctx.replyWithChatAction('typing').catch(() => {});
   const wrappedText = wrapUntrustedForwardText({ attribution, text: rawText });
-  const turnResult = await runTelegramDmTurn({
-    tgAccount: acc,
-    userId,
+  const progress = createTelegramProgressTracker({
+    api: ctx.api,
     chatId,
-    messageText: wrappedText,
-    userMessageId: msg?.message_id ?? null,
-    replyToMessageId: msg?.reply_to_message?.message_id ?? null,
-    forwardedUntrusted: true,
     lang: userLang,
+    initialSteps: 3,
   });
+  progress.startDelayed(1800, 1, st(userLang, 'tg.progress_agent_thinking'));
+  let turnResult: TelegramDmTurnResult;
+  try {
+    turnResult = await runTelegramDmTurn({
+      tgAccount: acc,
+      userId,
+      chatId,
+      messageText: wrappedText,
+      userMessageId: msg?.message_id ?? null,
+      replyToMessageId: msg?.reply_to_message?.message_id ?? null,
+      forwardedUntrusted: true,
+      lang: userLang,
+      onProgress: buildAgentProgressHandler(progress, userLang),
+    });
+  } finally {
+    await progress.cleanup();
+  }
 
   await deliverDmTurnResult({
     ctx,
@@ -2016,15 +2051,28 @@ function registerHandlers(bot: Bot): void {
       lang: userLang,
     });
 
-    const turnResult = await runTelegramDmTurn({
-      tgAccount: acc,
-      userId: acc.user_id,
+    const progress = createTelegramProgressTracker({
+      api: ctx.api,
       chatId,
-      messageText: newText,
-      forcedRoomId: roomId,
-      forcedCardId: cardId,
       lang: userLang,
+      initialSteps: 3,
     });
+    progress.startDelayed(1800, 1, st(userLang, 'tg.progress_agent_thinking'));
+    let turnResult: TelegramDmTurnResult;
+    try {
+      turnResult = await runTelegramDmTurn({
+        tgAccount: acc,
+        userId: acc.user_id,
+        chatId,
+        messageText: newText,
+        forcedRoomId: roomId,
+        forcedCardId: cardId,
+        lang: userLang,
+        onProgress: buildAgentProgressHandler(progress, userLang),
+      });
+    } finally {
+      await progress.cleanup();
+    }
 
     await deliverDmTurnResult({
       ctx,
@@ -2200,6 +2248,12 @@ function registerHandlers(bot: Bot): void {
     await ctx.answerCallbackQuery();
     const payload = mapRow.payload || {};
     const links: ClassifiedUrl[] = Array.isArray(payload.links) ? payload.links : [];
+    const linkProgress = createTelegramProgressTracker({
+      api: ctx.api,
+      chatId,
+      lang: userLang,
+      initialSteps: 2,
+    });
     const outcome = await processTelegramLinks({
       userId: acc.user_id,
       targetRoomId: String(payload.targetRoomId || mapRow.room_id || ''),
@@ -2208,6 +2262,7 @@ function registerHandlers(bot: Bot): void {
       userComment: payload.userComment || null,
       mode: pick === 'one' ? 'single' : 'separate',
       lang: userLang,
+      progress: linkProgress,
     });
 
     await deliverLinkOutcome({
@@ -2649,6 +2704,12 @@ function registerHandlers(bot: Bot): void {
             return;
           }
 
+          const linkProgress = createTelegramProgressTracker({
+            api: ctx.api,
+            chatId,
+            lang: userLang,
+            initialSteps: 2,
+          });
           const outcome = await processTelegramLinks({
             userId: acc.user_id,
             targetRoomId: targetRes.roomId,
@@ -2657,6 +2718,7 @@ function registerHandlers(bot: Bot): void {
             userComment,
             mode: explicitSeparate ? 'separate' : 'single',
             lang: userLang,
+            progress: linkProgress,
           });
           await deliverLinkOutcome({
             ctx,
@@ -2672,15 +2734,28 @@ function registerHandlers(bot: Bot): void {
       }
 
       await ctx.replyWithChatAction('typing').catch(() => {});
-      const turnResult = await runTelegramDmTurn({
-        tgAccount: acc,
-        userId: acc.user_id,
+      const progress = createTelegramProgressTracker({
+        api: ctx.api,
         chatId,
-        messageText: text,
-        userMessageId: ctx.message.message_id,
-        replyToMessageId: ctx.message.reply_to_message?.message_id ?? null,
         lang: userLang,
+        initialSteps: 3,
       });
+      progress.startDelayed(1800, 1, st(userLang, 'tg.progress_agent_thinking'));
+      let turnResult: TelegramDmTurnResult;
+      try {
+        turnResult = await runTelegramDmTurn({
+          tgAccount: acc,
+          userId: acc.user_id,
+          chatId,
+          messageText: text,
+          userMessageId: ctx.message.message_id,
+          replyToMessageId: ctx.message.reply_to_message?.message_id ?? null,
+          lang: userLang,
+          onProgress: buildAgentProgressHandler(progress, userLang),
+        });
+      } finally {
+        await progress.cleanup();
+      }
 
       await deliverDmTurnResult({
         ctx,
@@ -2770,6 +2845,7 @@ function registerHandlers(bot: Bot): void {
           chatId,
           messages: [ctx.message],
           lang: userLang,
+          api: ctx.api,
         });
         await deliverMediaOutcome({
           ctx,
@@ -2933,6 +3009,7 @@ export async function processTelegramBufferedBatch(params: {
         messages,
         lang: userLang,
         forwardAttribution,
+        api: ctx.api,
       });
 
       await deliverMediaOutcome({

@@ -540,8 +540,11 @@ describe('Telegram Stage 1.2: Voice, Media Albums, Links, Refresh, SSRF & Forwar
     }
 
     const sends = sentBotCalls.filter((c) => c.method === 'sendMessage');
-    expect(sends).toHaveLength(1);
-    expect(sends[0].payload.text).toContain('5 файлов');
+    const deletes = sentBotCalls.filter((c) => c.method === 'deleteMessage');
+    expect(sends).toHaveLength(2);
+    expect(sends[0].payload.text).toContain('⏳');
+    expect(deletes).toHaveLength(1);
+    expect(sends[1].payload.text).toContain('5 файлов');
   });
 
   it('transcribes voice note, executes DM command, attaches audio to created card, and replies with expandable quote', async () => {
@@ -658,8 +661,15 @@ describe('Telegram Stage 1.2: Voice, Media Albums, Links, Refresh, SSRF & Forwar
     });
 
     const sends = sentBotCalls.filter((c) => c.method === 'sendMessage');
+    const edits = sentBotCalls.filter((c) => c.method === 'editMessageText');
+    const deletes = sentBotCalls.filter((c) => c.method === 'deleteMessage');
     expect(sends).toHaveLength(2);
-    expect(sends[0].payload.text).toBe('🎙 Расшифровываю…');
+    expect(sends[0].payload.text).toContain('Шаг 1/3');
+    expect(sends[0].payload.text).toContain('Скачиваю аудио/кружок');
+    expect(edits.some((e) => String(e.payload.text).includes('Шаг 2/3'))).toBe(true);
+    expect(edits.some((e) => String(e.payload.text).includes('Шаг 3/3'))).toBe(true);
+    expect(edits.some((e) => String(e.payload.text).includes('Сохраняю запись в карточку'))).toBe(true);
+    expect(deletes).toHaveLength(1);
     expect(sends[1].payload.parse_mode).toBe('HTML');
     expect(sends[1].payload.text).toContain(
       '<blockquote expandable>🎙 Идея для релиза: добавить тёмную тему в профиль</blockquote>'
@@ -1295,10 +1305,13 @@ describe('Telegram Stage 1.2: Voice, Media Albums, Links, Refresh, SSRF & Forwar
     ).toBe(true);
 
     const sends = sentBotCalls.filter((c) => c.method === 'sendMessage');
-    expect(sends).toHaveLength(1);
-    expect(sends[0].payload.text).toContain('3 файлов');
-    expect(sends[0].payload.text).toContain('Скриншоты UI');
-    expect(sends[0].payload.text).not.toContain('true');
+    const deletes = sentBotCalls.filter((c) => c.method === 'deleteMessage');
+    expect(sends).toHaveLength(2);
+    expect(sends[0].payload.text).toContain('⏳');
+    expect(deletes).toHaveLength(1);
+    expect(sends[1].payload.text).toContain('3 файлов');
+    expect(sends[1].payload.text).toContain('Скриншоты UI');
+    expect(sends[1].payload.text).not.toContain('true');
   });
 
   it('caption "Закинь в задачу" on 3-photo album creates 1 task (type=task) in focus without room disambiguation or dmAgent duplicate (0.19.4)', async () => {
@@ -1505,9 +1518,12 @@ describe('Telegram Stage 1.2: Voice, Media Albums, Links, Refresh, SSRF & Forwar
     ).toBe(true);
 
     const sends = sentBotCalls.filter((c) => c.method === 'sendMessage');
-    expect(sends).toHaveLength(1);
-    expect(sends[0].payload.text).toContain('Комната: Маркетинг');
-    expect(sends[0].payload.text).toContain('3 файлов');
+    const deletes = sentBotCalls.filter((c) => c.method === 'deleteMessage');
+    expect(sends).toHaveLength(2);
+    expect(sends[0].payload.text).toContain('⏳');
+    expect(deletes).toHaveLength(1);
+    expect(sends[1].payload.text).toContain('Комната: Маркетинг');
+    expect(sends[1].payload.text).toContain('3 файлов');
   });
 
   it('places new media cards to the right of rightmost active card (maxRight + 40, rightmost.pos_y) and handles empty rooms at (0, 0) (0.19.5)', async () => {
@@ -1843,8 +1859,11 @@ describe('Telegram Stage 1.2: Voice, Media Albums, Links, Refresh, SSRF & Forwar
     expect(attUpdates.some((u) => u.is_processing === false)).toBe(true);
 
     const sends = sentBotCalls.filter((c) => c.method === 'sendMessage');
-    expect(sends).toHaveLength(1);
-    expect(sends[0].payload.text).toContain('3 файлов');
+    const deletes = sentBotCalls.filter((c) => c.method === 'deleteMessage');
+    expect(sends).toHaveLength(2);
+    expect(sends[0].payload.text).toContain('⏳');
+    expect(deletes).toHaveLength(1);
+    expect(sends[1].payload.text).toContain('3 файлов');
 
     // Now simulate a fatal error inside processTelegramBufferedBatch (e.g. create_media_cards throws)
     // and verify tg_updates gets status='error' with the exact error message.
@@ -2276,8 +2295,11 @@ describe('Telegram Stage 1.2: Voice, Media Albums, Links, Refresh, SSRF & Forwar
     expect(agentCallArg.message).toContain('смоделировать персонажа до понедельника');
 
     const sends = sentBotCalls.filter((c) => c.method === 'sendMessage');
-    expect(sends).toHaveLength(1);
-    expect(sends[0].payload.text).toContain('Смоделировать персонажа');
+    const deletes = sentBotCalls.filter((c) => c.method === 'deleteMessage');
+    expect(sends).toHaveLength(2);
+    expect(sends[0].payload.text).toContain('⏳');
+    expect(deletes).toHaveLength(1);
+    expect(sends[1].payload.text).toContain('Смоделировать персонажа');
 
     delete process.env.TELEGRAM_ALBUM_MAX_WAIT_MS;
   });

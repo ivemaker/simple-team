@@ -700,6 +700,28 @@ export const ru: TranslationDict = {
   'tg.kind_access_request': 'Запросы доступа',
   'tg.kind_access_granted': 'Выдача доступа мне',
   'tg.kind_digest': 'Утренняя сводка',
+
+  // Telegram Bot (Patch 0.19.9 — progress tracker)
+  'tg.progress_step': 'Шаг {{step}}/{{total}}',
+  'tg.progress_media_download': 'Скачиваю файл из Telegram…',
+  'tg.progress_media_download_count': 'Скачиваю файлы из Telegram ({{current}}/{{total}})…',
+  'tg.progress_media_upload': 'Создаю карточку и загружаю файл…',
+  'tg.progress_media_upload_count': 'Создаю карточку и загружаю файлы ({{current}}/{{total}})…',
+  'tg.progress_media_upload_existing': 'Загружаю файл в карточку…',
+  'tg.progress_media_upload_existing_count': 'Загружаю файлы в карточку ({{current}}/{{total}})…',
+  'tg.progress_media_analyze': 'Анализирую содержимое и подбираю название…',
+  'tg.progress_media_agent': 'Выполняю команду агента…',
+  'tg.progress_voice_download': 'Скачиваю аудио/кружок…',
+  'tg.progress_voice_transcribe': 'Расшифровываю речь…',
+  'tg.progress_voice_agent': 'Выполняю команду…',
+  'tg.progress_voice_attach': 'Сохраняю запись в карточку…',
+  'tg.progress_agent_thinking': 'Думаю над ответом…',
+  'tg.progress_agent_searching': 'Ищу в комнатах и файлах…',
+  'tg.progress_agent_updating': 'Вношу изменения…',
+  'tg.progress_agent_files': 'Обрабатываю файлы…',
+  'tg.progress_links_fetch': 'Загружаю и разбираю ссылку…',
+  'tg.progress_links_fetch_count': 'Загружаю и разбираю ссылки ({{current}}/{{total}})…',
+  'tg.progress_links_save': 'Сохраняю карточку со ссылками…',
 };
 
 

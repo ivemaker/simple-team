@@ -8,7 +8,8 @@ import {
   logAiUsage,
   updateCardEmbedding,
 } from '../gemini';
-import { ServerLang, st } from '../i18n';
+import { AgentProgressStage, ServerLang, st } from '../i18n';
+export type { AgentProgressStage };
 import {
   formatDueDateForUser,
   formatLocalNowForPrompt,
@@ -1955,6 +1956,29 @@ export async function executeConfirmedAgentAction(params: {
 // Main Room Agent Turn
 // ---------------------------------------------------------------------------
 
+const SEARCH_PROGRESS_TOOLS = new Set([
+  'search_all_rooms',
+  'query_cards',
+  'get_my_tasks',
+  'get_room_tasks_summary',
+  'read_file',
+  'read_table',
+  'list_comments',
+  'expand_memory_chunk',
+  'get_my_notifications',
+]);
+
+const FILE_PROGRESS_TOOLS = new Set([
+  'attach_file_to_card',
+  'attach_google_link',
+]);
+
+export function getAgentToolProgressStage(toolName: string): AgentProgressStage {
+  if (SEARCH_PROGRESS_TOOLS.has(toolName)) return 'searching';
+  if (FILE_PROGRESS_TOOLS.has(toolName)) return 'files';
+  return 'updating';
+}
+
 export async function runRoomAgentTurn(params: {
   user: AgentTurnUser;
   supabase?: SupabaseAdminClient;
@@ -1981,6 +2005,7 @@ export async function runRoomAgentTurn(params: {
   attachedFilesCount?: number;
   isVoiceInput?: boolean;
   forwardedUntrusted?: boolean;
+  onProgress?: (stage: AgentProgressStage) => void | Promise<void>;
 }): Promise<AgentTurnResult> {
   const supabase = params.supabase || getSupabaseAdmin();
   const userId = params.user.id;
@@ -5106,10 +5131,22 @@ OPERATING RULES:
     }
   };
 
+  const safeEmitProgress = async (stage: AgentProgressStage) => {
+    if (typeof params.onProgress !== 'function') return;
+    try {
+      await params.onProgress(stage);
+    } catch {
+      // Never abort agent turn if progress reporting fails
+    }
+  };
+
   // 5. Gemini multi-turn function-calling loop (up to 6 rounds)
   const activeTools = dmPersonalMode ? DM_PERSONAL_TOOLS : AGENT_TOOLS;
   let finalReplyText: string | null = null;
   for (let round = 0; round < 6; round++) {
+    if (round === 0) {
+      await safeEmitProgress('thinking');
+    }
     const modelRes = await generateAgentReply(systemInstruction, contents, activeTools);
 
     logAiUsage({
@@ -5132,6 +5169,7 @@ OPERATING RULES:
 
     const functionResponses: any[] = [];
     for (const fc of modelRes.functionCalls) {
+      await safeEmitProgress(getAgentToolProgressStage(fc.name));
       let toolResult: Record<string, any>;
       try {
         toolResult = await runToolCall(fc.name, fc.args || {});
