@@ -261,7 +261,7 @@ const CARD_TYPE_MENTION_STOP_WORDS = new Set([
   'cards',
 ]);
 
-function extractRoomMentionCandidates(text: string): string[] {
+export function extractRoomMentionCandidates(text: string): string[] {
   const candidates: string[] = [];
   const seen = new Set<string>();
 

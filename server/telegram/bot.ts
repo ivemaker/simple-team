@@ -51,11 +51,23 @@ import {
   TelegramProgressTracker,
 } from './progress';
 import {
+  deleteEphemeralMessageSafe,
+  editEphemeralMessageTextSafe,
   escapeTelegramHtml,
   getBotInfoCached,
   markdownToTelegramHtml,
+  sendGroupPrivateReply,
   sendMessageDraftSafe,
 } from './rawApi';
+import {
+  handleGroupAccessRequestCallback,
+  handleGroupLinkCallback,
+  handleGroupLinkCommand,
+  handleGroupMessage,
+  handleGroupUnlinkCommand,
+  handleMyChatMemberUpdate,
+  isGroupChatType,
+} from './groups';
 import {
   DIGEST_TIME_OPTIONS,
   handleNotifAccessRequestCallback,
@@ -1047,6 +1059,10 @@ function registerHandlers(bot: Bot): void {
     console.error('Telegram bot error:', err.error || err);
   });
 
+  bot.on('my_chat_member', async (ctx) => {
+    await handleMyChatMemberUpdate(ctx);
+  });
+
   // /start command (both DM and group)
   bot.command('start', async (ctx) => {
     const guessLang = guessTelegramLang(ctx);
@@ -1153,8 +1169,19 @@ function registerHandlers(bot: Bot): void {
     });
   });
 
+  // /link command (groups/forums)
+  bot.command('link', async (ctx) => {
+    if (isGroupChatType(ctx.chat?.type)) {
+      await handleGroupLinkCommand(ctx);
+    }
+  });
+
   // /help command
   bot.command('help', async (ctx) => {
+    if (isGroupChatType(ctx.chat?.type)) {
+      await handleGroupMessage(ctx);
+      return;
+    }
     if (ctx.chat?.type !== 'private') return;
     const tgUserId = ctx.from?.id;
     let lang = guessTelegramLang(ctx);
@@ -1170,6 +1197,10 @@ function registerHandlers(bot: Bot): void {
 
   // /unlink command
   bot.command('unlink', async (ctx) => {
+    if (isGroupChatType(ctx.chat?.type)) {
+      await handleGroupUnlinkCommand(ctx);
+      return;
+    }
     if (ctx.chat?.type !== 'private') return;
     const tgUserId = ctx.from?.id;
     const chatId = ctx.chat?.id;
@@ -1289,6 +1320,10 @@ function registerHandlers(bot: Bot): void {
 
   // /tasks & /today commands
   const handleTasksCommand = async (ctx: Context, filter: 'all' | 'today') => {
+    if (isGroupChatType(ctx.chat?.type)) {
+      await handleGroupMessage(ctx);
+      return;
+    }
     if (ctx.chat?.type !== 'private') return;
     const tgUserId = ctx.from?.id;
     const chatId = ctx.chat?.id;
@@ -1327,9 +1362,20 @@ function registerHandlers(bot: Bot): void {
 
   bot.command('tasks', (ctx) => handleTasksCommand(ctx, 'all'));
   bot.command('today', (ctx) => handleTasksCommand(ctx, 'today'));
+  bot.command('task', async (ctx, next) => {
+    if (isGroupChatType(ctx.chat?.type)) {
+      await handleGroupMessage(ctx);
+      return;
+    }
+    await next();
+  });
 
   // /undo & /redo commands
   bot.command('undo', async (ctx) => {
+    if (isGroupChatType(ctx.chat?.type)) {
+      await handleGroupMessage(ctx);
+      return;
+    }
     if (ctx.chat?.type !== 'private') return;
     const tgUserId = ctx.from?.id;
     const guessLang = guessTelegramLang(ctx);
@@ -1350,6 +1396,10 @@ function registerHandlers(bot: Bot): void {
   });
 
   bot.command('redo', async (ctx) => {
+    if (isGroupChatType(ctx.chat?.type)) {
+      await handleGroupMessage(ctx);
+      return;
+    }
     if (ctx.chat?.type !== 'private') return;
     const tgUserId = ctx.from?.id;
     const guessLang = guessTelegramLang(ctx);
@@ -1708,11 +1758,26 @@ function registerHandlers(bot: Bot): void {
     await ctx.reply(st(userLang, 'tg.focus_switched', { path }));
   });
 
+  // Group linking & group access request callbacks
+  bot.callbackQuery(/^glink_pick:(\d+)$/, async (ctx) => {
+    await handleGroupLinkCallback(ctx, 'pick', Number(ctx.match[1]));
+  });
+
+  bot.callbackQuery(/^glink_(confirm|cancel)$/, async (ctx) => {
+    await handleGroupLinkCallback(ctx, ctx.match[1] as 'confirm' | 'cancel');
+  });
+
+  bot.callbackQuery(/^greq_acc:(.+)$/, async (ctx) => {
+    await handleGroupAccessRequestCallback(ctx, ctx.match[1]);
+  });
+
   // Confirmation Yes / No callback (stored in tg_message_map)
   bot.callbackQuery(/^confirm:(yes|no)$/, async (ctx) => {
     const tgUserId = ctx.from?.id;
-    const chatId = ctx.chat?.id;
-    const msgId = ctx.callbackQuery?.message?.message_id;
+    const cbMsg: any = ctx.callbackQuery?.message;
+    const chatId = cbMsg?.chat?.id ?? ctx.chat?.id ?? tgUserId;
+    const msgId = cbMsg?.message_id ?? (ctx.callbackQuery as any)?.ephemeral_message_id ?? 0;
+    const isEphemeral = Boolean(cbMsg?.is_ephemeral || (ctx.callbackQuery as any)?.ephemeral_message_id);
     const guessLang = guessTelegramLang(ctx);
     if (!tgUserId || !chatId || !msgId) {
       await ctx.answerCallbackQuery();
@@ -1729,21 +1794,43 @@ function registerHandlers(bot: Bot): void {
 
     if (!mapRow || mapRow.entity_type !== 'confirm' || isMapExpired(mapRow)) {
       await ctx.answerCallbackQuery({ text: st(userLang, 'tg.confirm_expired'), show_alert: true });
-      try {
-        await ctx.editMessageReplyMarkup({ reply_markup: undefined });
-      } catch {}
+      if (!isEphemeral) {
+        try {
+          await ctx.editMessageReplyMarkup({ reply_markup: undefined });
+        } catch {}
+      }
       return;
     }
 
+    if (mapRow.user_id && mapRow.user_id !== acc.user_id) {
+      await ctx.answerCallbackQuery({ text: st(userLang, 'tg.group_link_forbidden_other_user'), show_alert: true });
+      return;
+    }
+
+    const payloadMeta = (mapRow.payload && typeof mapRow.payload === 'object' ? mapRow.payload : {}) as Record<string, any>;
+    const fromGroupChatId = typeof payloadMeta.fromGroupChatId === 'number' ? payloadMeta.fromGroupChatId : null;
+    const fromGroupThreadId = typeof payloadMeta.fromGroupThreadId === 'number' ? payloadMeta.fromGroupThreadId : null;
+    const payloadEphemeral = isEphemeral || Boolean(payloadMeta.isEphemeral);
+
     const decision = ctx.match[1];
     await deleteTelegramMessageMap(chatId, msgId);
-    try {
-      await ctx.editMessageReplyMarkup({ reply_markup: undefined });
-    } catch {}
+    if (payloadEphemeral) {
+      await deleteEphemeralMessageSafe({
+        chatId,
+        receiverUserId: tgUserId,
+        ephemeralMessageId: msgId,
+      });
+    } else {
+      try {
+        await ctx.editMessageReplyMarkup({ reply_markup: undefined });
+      } catch {}
+    }
 
     if (decision === 'no') {
-      await ctx.answerCallbackQuery();
-      await ctx.reply(st(userLang, 'tg.confirm_canceled'));
+      await ctx.answerCallbackQuery({ text: st(userLang, 'tg.confirm_canceled') });
+      if (!fromGroupChatId && !payloadEphemeral) {
+        await ctx.reply(st(userLang, 'tg.confirm_canceled'));
+      }
       return;
     }
 
@@ -1764,6 +1851,40 @@ function registerHandlers(bot: Bot): void {
       mutated: execRes.mutated,
       lang: userLang,
     });
+
+    if (fromGroupChatId) {
+      const htmlBody = markdownToTelegramHtml(execRes.message);
+      const htmlFooter = footerLine ? `\n\n<i>${escapeTelegramHtml(footerLine)}</i>` : '';
+      const fullHtml = `${htmlBody}${htmlFooter}`.slice(0, 4096);
+      const sent = await ctx.api
+        .sendMessage(fromGroupChatId, fullHtml, {
+          parse_mode: 'HTML',
+          ...(typeof fromGroupThreadId === 'number' ? { message_thread_id: fromGroupThreadId } : {}),
+          ...(kb ? { reply_markup: kb } : {}),
+        })
+        .catch(() =>
+          ctx.api.sendMessage(fromGroupChatId, execRes.message.slice(0, 4096), {
+            ...(typeof fromGroupThreadId === 'number' ? { message_thread_id: fromGroupThreadId } : {}),
+            ...(kb ? { reply_markup: kb } : {}),
+          })
+        );
+      if (sent && execRes.mutated) {
+        await saveTelegramMessageMap({
+          chatId: fromGroupChatId,
+          messageId: sent.message_id,
+          userId: acc.user_id,
+          entityType: 'action',
+          entityId: execRes.targetCardId || null,
+          roomId: execRes.roomId,
+          payload: {
+            userId: acc.user_id,
+            roomId: execRes.roomId,
+            cardId: execRes.targetCardId || null,
+          },
+        });
+      }
+      return;
+    }
 
     const sent = await sendFormattedHtmlOrPlain({
       ctx,
@@ -1791,8 +1912,10 @@ function registerHandlers(bot: Bot): void {
   // Ambiguity disambiguation choice callback
   bot.callbackQuery(/^choice:(0|1|2|none)$/, async (ctx) => {
     const tgUserId = ctx.from?.id;
-    const chatId = ctx.chat?.id;
-    const msgId = ctx.callbackQuery?.message?.message_id;
+    const cbMsg: any = ctx.callbackQuery?.message;
+    const chatId = cbMsg?.chat?.id ?? ctx.chat?.id ?? tgUserId;
+    const msgId = cbMsg?.message_id ?? (ctx.callbackQuery as any)?.ephemeral_message_id ?? 0;
+    const isEphemeral = Boolean(cbMsg?.is_ephemeral || (ctx.callbackQuery as any)?.ephemeral_message_id);
     const guessLang = guessTelegramLang(ctx);
     if (!tgUserId || !chatId || !msgId) {
       await ctx.answerCallbackQuery();
@@ -1809,21 +1932,43 @@ function registerHandlers(bot: Bot): void {
 
     if (!mapRow || mapRow.entity_type !== 'choice' || isMapExpired(mapRow)) {
       await ctx.answerCallbackQuery({ text: st(userLang, 'tg.choice_expired'), show_alert: true });
-      try {
-        await ctx.editMessageReplyMarkup({ reply_markup: undefined });
-      } catch {}
+      if (!isEphemeral) {
+        try {
+          await ctx.editMessageReplyMarkup({ reply_markup: undefined });
+        } catch {}
+      }
       return;
     }
 
+    if (mapRow.user_id && mapRow.user_id !== acc.user_id) {
+      await ctx.answerCallbackQuery({ text: st(userLang, 'tg.group_link_forbidden_other_user'), show_alert: true });
+      return;
+    }
+
+    const payloadMeta = (mapRow.payload && typeof mapRow.payload === 'object' ? mapRow.payload : {}) as Record<string, any>;
+    const fromGroupChatId = typeof payloadMeta.fromGroupChatId === 'number' ? payloadMeta.fromGroupChatId : null;
+    const fromGroupThreadId = typeof payloadMeta.fromGroupThreadId === 'number' ? payloadMeta.fromGroupThreadId : null;
+    const payloadEphemeral = isEphemeral || Boolean(payloadMeta.isEphemeral);
+
     await deleteTelegramMessageMap(chatId, msgId);
-    try {
-      await ctx.editMessageReplyMarkup({ reply_markup: undefined });
-    } catch {}
+    if (payloadEphemeral) {
+      await deleteEphemeralMessageSafe({
+        chatId,
+        receiverUserId: tgUserId,
+        ephemeralMessageId: msgId,
+      });
+    } else {
+      try {
+        await ctx.editMessageReplyMarkup({ reply_markup: undefined });
+      } catch {}
+    }
 
     const pick = ctx.match[1];
     if (pick === 'none') {
-      await ctx.answerCallbackQuery();
-      await ctx.reply(st(userLang, 'tg.choice_canceled'));
+      await ctx.answerCallbackQuery({ text: st(userLang, 'tg.choice_canceled') });
+      if (!fromGroupChatId && !payloadEphemeral) {
+        await ctx.reply(st(userLang, 'tg.choice_canceled'));
+      }
       return;
     }
 
@@ -1840,6 +1985,36 @@ function registerHandlers(bot: Bot): void {
     const originalText = String(mapRow.payload?.originalText || '').trim();
     const userMessageId =
       typeof mapRow.payload?.userMessageId === 'number' ? mapRow.payload.userMessageId : null;
+
+    if (fromGroupChatId) {
+      const targetRoomId = chosen.roomId || mapRow.room_id;
+      if (!targetRoomId) return;
+      const turnResult = await runTelegramDmTurn({
+        tgAccount: acc,
+        userId: acc.user_id,
+        chatId: tgUserId,
+        messageText: originalText || chosen.title,
+        forcedRoomId: targetRoomId,
+        forcedCardId: chosen.kind === 'card' ? chosen.id : null,
+        skipUserMessagePersist: true,
+        lang: userLang,
+      });
+      const kb = buildStandardFooterKeyboard({
+        roomId: turnResult.effectiveRoomId,
+        cardId: turnResult.effectiveCardId,
+        mutated: turnResult.mutated,
+        lang: userLang,
+      });
+      const htmlBody = markdownToTelegramHtml(turnResult.reply);
+      await ctx.api
+        .sendMessage(fromGroupChatId, htmlBody.slice(0, 4096), {
+          parse_mode: 'HTML',
+          ...(typeof fromGroupThreadId === 'number' ? { message_thread_id: fromGroupThreadId } : {}),
+          ...(kb ? { reply_markup: kb } : {}),
+        })
+        .catch(() => {});
+      return;
+    }
 
     if (chosen.kind === 'room' && !originalText) {
       await setUserFocusRoom(acc.user_id, chosen.roomId);
@@ -1895,6 +2070,21 @@ function registerHandlers(bot: Bot): void {
     const mapRow = await loadTelegramMessageMap(chatId, msgId);
     const roomId = (mapRow?.room_id as string | undefined) || acc.focus_room_id || null;
 
+    if (isGroupChatType(ctx.chat?.type) && roomId) {
+      const supabase = getSupabaseAdmin();
+      const { data: canEdit } = await supabase.rpc('user_can_edit_room', {
+        target_room_id: roomId,
+        uid: acc.user_id,
+      });
+      if (canEdit !== true) {
+        await ctx.answerCallbackQuery({
+          text: st(userLang, 'tg.group_viewer_no_edit'),
+          show_alert: true,
+        });
+        return;
+      }
+    }
+
     const undoRes = await performTelegramUndo({
       userId: acc.user_id,
       roomId,
@@ -1918,8 +2108,11 @@ function registerHandlers(bot: Bot): void {
   // Inline task buttons: Done / +1 day
   bot.callbackQuery(/^(tdone|tplus1):(\d+)$/, async (ctx) => {
     const tgUserId = ctx.from?.id;
-    const chatId = ctx.chat?.id;
-    const msgId = ctx.callbackQuery?.message?.message_id;
+    const cbMsg: any = ctx.callbackQuery?.message;
+    const chatId = cbMsg?.chat?.id ?? ctx.chat?.id ?? tgUserId;
+    const msgId = cbMsg?.message_id ?? (ctx.callbackQuery as any)?.ephemeral_message_id ?? 0;
+    const isEphemeral = Boolean(cbMsg?.is_ephemeral || (ctx.callbackQuery as any)?.ephemeral_message_id);
+    const inGroupChat = isGroupChatType(ctx.chat?.type) || isGroupChatType(cbMsg?.chat?.type);
     const guessLang = guessTelegramLang(ctx);
     if (!tgUserId || !chatId || !msgId) {
       await ctx.answerCallbackQuery();
@@ -1955,6 +2148,21 @@ function registerHandlers(bot: Bot): void {
       return;
     }
 
+    const notifyTaskResult = async (textMsg: string) => {
+      if (inGroupChat || isEphemeral) {
+        await sendGroupPrivateReply({
+          api: ctx.api,
+          chatId: Number(mapRow.payload?.fromGroupChatId || chatId),
+          tgUserId,
+          isLinkedUser: true,
+          lang: userLang,
+          text: textMsg,
+        });
+        return;
+      }
+      await ctx.reply(textMsg);
+    };
+
     const actionType = ctx.match[1];
     if (actionType === 'tdone') {
       const res = await markTaskDoneFromTelegram({
@@ -1971,17 +2179,27 @@ function registerHandlers(bot: Bot): void {
           userId: acc.user_id,
           entityType: 'task_actions',
           expiresAt: mapRow.expires_at || new Date(Date.now() + TASK_BUTTONS_TTL_MS).toISOString(),
-          payload: { tasks: remaining },
+          payload: { ...mapRow.payload, tasks: remaining },
         });
-        try {
-          const nextKb = buildStandardFooterKeyboard({
-            tasks: remaining,
-            roomId: task.roomId,
-            lang: userLang,
+        const nextKb = buildStandardFooterKeyboard({
+          tasks: remaining,
+          roomId: task.roomId,
+          lang: userLang,
+        });
+        if (isEphemeral) {
+          await editEphemeralMessageTextSafe({
+            chatId,
+            receiverUserId: tgUserId,
+            ephemeralMessageId: msgId,
+            text: res.message,
+            replyMarkup: nextKb ?? null,
           });
-          await ctx.editMessageReplyMarkup({ reply_markup: nextKb });
-        } catch {}
-        await ctx.reply(res.message);
+        } else {
+          try {
+            await ctx.editMessageReplyMarkup({ reply_markup: nextKb });
+          } catch {}
+          await notifyTaskResult(res.message);
+        }
       }
       return;
     }
@@ -2001,10 +2219,12 @@ function registerHandlers(bot: Bot): void {
           userId: acc.user_id,
           entityType: 'task_actions',
           expiresAt: mapRow.expires_at || new Date(Date.now() + TASK_BUTTONS_TTL_MS).toISOString(),
-          payload: { tasks },
+          payload: { ...mapRow.payload, tasks },
         });
       }
-      await ctx.reply(shiftRes.message);
+      if (!isEphemeral) {
+        await notifyTaskResult(shiftRes.message);
+      }
     }
   });
 
@@ -2570,8 +2790,12 @@ function registerHandlers(bot: Bot): void {
     });
   });
 
-  // DM text messages -> Notification Reply / Links / Single Forward / Personal AI Agent
+  // Text messages -> Groups (strict Privacy Mode) or DM (Links / Single Forward / Personal AI Agent)
   bot.on('message:text', async (ctx) => {
+    if (isGroupChatType(ctx.chat?.type)) {
+      await handleGroupMessage(ctx);
+      return;
+    }
     if (ctx.chat?.type !== 'private') return;
     const tgUserId = ctx.from?.id;
     const chatId = ctx.chat?.id;
@@ -2774,8 +2998,12 @@ function registerHandlers(bot: Bot): void {
     }
   });
 
-  // Non-text messages in DM (voice, video_note, photo, video, document, audio, unsupported)
+  // Non-text messages -> Groups (if addressed to bot) or DM (voice, video_note, photo, video, document, audio)
   bot.on('message', async (ctx) => {
+    if (isGroupChatType(ctx.chat?.type)) {
+      await handleGroupMessage(ctx);
+      return;
+    }
     if (ctx.chat?.type !== 'private') return;
     const tgUserId = ctx.from?.id;
     const chatId = ctx.chat?.id;

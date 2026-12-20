@@ -84,6 +84,7 @@ export interface StructuredNotificationData {
   signal: string | null;
   reqId: string | null;
   requesterId: string | null;
+  groupTitle: string | null;
   isSubtask: boolean;
 }
 
@@ -677,6 +678,7 @@ export function extractStructuredNotification(
     signal: (merged.signal || null) as string | null,
     reqId: (merged.req_id || merged.request_id || null) as string | null,
     requesterId: (merged.requester_id || notifDbRow?.actor_id || merged.actor_id || null) as string | null,
+    groupTitle: (merged.group_title || null) as string | null,
     isSubtask: Boolean(merged.is_subtask || itemId || parentCardId),
   };
 }
@@ -793,7 +795,13 @@ export function renderNotificationMessage(
     }
 
     case 'access_request': {
-      mainText = st(lang, 'tg.notif_access_request', { actor, room });
+      mainText = data.groupTitle
+        ? st(lang, 'tg.notif_access_request_group', {
+            actor,
+            room,
+            group: escapeTelegramHtml(data.groupTitle),
+          })
+        : st(lang, 'tg.notif_access_request', { actor, room });
       const reqRef = data.reqId || 'map';
       kb.text(st(lang, 'tg.btn_viewer'), `notif_acc:${reqRef}:viewer`)
         .text(st(lang, 'tg.btn_editor'), `notif_acc:${reqRef}:editor`)
@@ -1280,7 +1288,36 @@ export async function handleNotifAccessRequestCallback(params: {
   let requesterId = (payload.requester_id || null) as string | null;
   const reqId = reqRef !== 'map' && isValidUuid(reqRef) ? reqRef : (payload.req_id as string | null) || null;
 
-  if ((!roomId || !requesterId) && reqId) {
+  let tgReqRow: Record<string, any> | null = null;
+  if (reqId) {
+    try {
+      let tgRes = await supabase
+        .from('tg_access_requests')
+        .select('id, room_id, requester_user_id, status')
+        .eq('id', reqId)
+        .maybeSingle();
+      if (tgRes.error && (tgRes.error.code === 'PGRST204' || tgRes.error.code === '42703')) {
+        tgRes = await supabase
+          .from('tg_access_requests')
+          .select('id, room_id, requester_id, user_id, status')
+          .eq('id', reqId)
+          .maybeSingle() as any;
+      }
+      if (!tgRes.error && tgRes.data) {
+        tgReqRow = tgRes.data as Record<string, any>;
+        roomId = tgReqRow.room_id || roomId;
+        requesterId =
+          tgReqRow.requester_user_id ||
+          tgReqRow.requester_id ||
+          tgReqRow.user_id ||
+          requesterId;
+      }
+    } catch {
+      // Fall back to access_requests if tg_access_requests is mocked out or unavailable
+    }
+  }
+
+  if ((!roomId || !requesterId) && reqId && !tgReqRow) {
     const { data: reqRow } = await supabase
       .from('access_requests')
       .select('id, room_id, requester_id, user_id')
@@ -1310,28 +1347,14 @@ export async function handleNotifAccessRequestCallback(params: {
   }
 
   let handled = false;
-  if (reqId) {
-    const { error: rpcErr } = await supabase.rpc('resolve_access_request', {
-      p_request_id: reqId,
-      p_decision: decision,
-      p_user_id: userId,
-    });
-    if (!rpcErr) {
-      handled = true;
-    }
-  }
-
-  if (!handled) {
+  if (tgReqRow && reqId) {
+    const nowIso = new Date().toISOString();
     if (decision === 'deny') {
-      if (reqId) {
-        const { error: updErr } = await supabase
-          .from('access_requests')
-          .update({ status: 'denied' })
-          .eq('id', reqId);
-        if (!updErr) handled = true;
-      } else {
-        handled = true;
-      }
+      const { error: updErr } = await supabase
+        .from('tg_access_requests')
+        .update({ status: 'denied', resolved_by: userId, resolved_at: nowIso })
+        .eq('id', reqId);
+      if (!updErr) handled = true;
     } else if (requesterId && isValidUuid(requesterId)) {
       const { data: existingAcc } = await supabase
         .from('room_access')
@@ -1341,26 +1364,27 @@ export async function handleNotifAccessRequestCallback(params: {
         .maybeSingle();
 
       if (existingAcc?.id) {
-        const { error: updErr } = await supabase
+        const { error: updAccErr } = await supabase
           .from('room_access')
-          .update({ role: decision })
+          .update({ role: decision, granted_by: userId })
           .eq('id', existingAcc.id);
-        if (!updErr) handled = true;
+        if (!updAccErr) handled = true;
       } else {
-        const { error: insErr } = await supabase.from('room_access').insert({
+        const { error: insAccErr } = await supabase.from('room_access').insert({
           room_id: roomId,
           user_id: requesterId,
           role: decision,
           granted_by: userId,
         });
-        if (!insErr) handled = true;
-      }
-
-      if (handled && reqId) {
-        await supabase.from('access_requests').update({ status: 'approved' }).eq('id', reqId);
+        if (!insAccErr) handled = true;
       }
 
       if (handled) {
+        await supabase
+          .from('tg_access_requests')
+          .update({ status: 'approved', resolved_by: userId, resolved_at: nowIso })
+          .eq('id', reqId);
+
         await pushNotificationServer({
           userId: requesterId,
           kind: 'access_granted',
@@ -1371,6 +1395,71 @@ export async function handleNotifAccessRequestCallback(params: {
             room_title: payload.room_title || null,
           },
         });
+      }
+    }
+  } else {
+    if (reqId) {
+      const { error: rpcErr } = await supabase.rpc('resolve_access_request', {
+        p_request_id: reqId,
+        p_decision: decision,
+        p_user_id: userId,
+      });
+      if (!rpcErr) {
+        handled = true;
+      }
+    }
+
+    if (!handled) {
+      if (decision === 'deny') {
+        if (reqId) {
+          const { error: updErr } = await supabase
+            .from('access_requests')
+            .update({ status: 'denied' })
+            .eq('id', reqId);
+          if (!updErr) handled = true;
+        } else {
+          handled = true;
+        }
+      } else if (requesterId && isValidUuid(requesterId)) {
+        const { data: existingAcc } = await supabase
+          .from('room_access')
+          .select('id')
+          .eq('room_id', roomId)
+          .eq('user_id', requesterId)
+          .maybeSingle();
+
+        if (existingAcc?.id) {
+          const { error: updErr } = await supabase
+            .from('room_access')
+            .update({ role: decision })
+            .eq('id', existingAcc.id);
+          if (!updErr) handled = true;
+        } else {
+          const { error: insErr } = await supabase.from('room_access').insert({
+            room_id: roomId,
+            user_id: requesterId,
+            role: decision,
+            granted_by: userId,
+          });
+          if (!insErr) handled = true;
+        }
+
+        if (handled && reqId) {
+          await supabase.from('access_requests').update({ status: 'approved' }).eq('id', reqId);
+        }
+
+        if (handled) {
+          await pushNotificationServer({
+            userId: requesterId,
+            kind: 'access_granted',
+            roomId,
+            actorId: userId,
+            payload: {
+              role: decision,
+              room_title: payload.room_title || null,
+            },
+          });
+        }
       }
     }
   }

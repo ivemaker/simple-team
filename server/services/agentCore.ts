@@ -131,6 +131,7 @@ export interface AgentTurnResult {
     newCardId?: string | null;
     targetCardId?: string | null;
     cardId?: string | null;
+    writePermissionDenied?: boolean;
     client_actions?: ClientAction[];
     usedCardIds?: string[];
     usedMemoryChunkLabels?: string[];
@@ -2174,6 +2175,7 @@ export async function runRoomAgentTurn(params: {
   attachedFilesCount?: number;
   isVoiceInput?: boolean;
   forwardedUntrusted?: boolean;
+  telegramConfirmButtons?: boolean;
   onProgress?: (stage: AgentProgressStage) => void | Promise<void>;
 }): Promise<AgentTurnResult> {
   const supabase = params.supabase || getSupabaseAdmin();
@@ -2239,6 +2241,7 @@ export async function runRoomAgentTurn(params: {
     newCardId?: string | null;
     targetCardId?: string | null;
     cardId?: string | null;
+    writePermissionDenied?: boolean;
   } = {};
   const clientActions: ClientAction[] = [];
   const usedCardIdsSet = new Set<string>();
@@ -2333,7 +2336,7 @@ export async function runRoomAgentTurn(params: {
 
   // 3. Check pending confirmation before invoking Gemini (web text confirmation only)
   const confKey = confirmationKey(userId, roomId);
-  if (!dmPersonalMode) {
+  if (!dmPersonalMode && !params.telegramConfirmButtons) {
     const existingPending = pendingConfirmations.get(confKey);
     if (existingPending) {
       if (Date.now() - existingPending.createdAt > CONFIRMATION_TTL_MS) {
@@ -2715,7 +2718,7 @@ OPERATING RULES:
     cardIds: string[];
     lastTargetCardId?: string | null;
   }): { needs_confirmation: true; question: string } => {
-    if (dmPersonalMode) {
+    if (dmPersonalMode || params.telegramConfirmButtons) {
       dmPendingConfirmation = {
         action: opts.action,
         params: opts.params,
@@ -2776,6 +2779,7 @@ OPERATING RULES:
     ]);
 
     if (writeTools.has(name) && !canEditRoom && name !== 'reschedule_card') {
+      responseFlags.writePermissionDenied = true;
       return { error: st(userLang, 'action.no_edit_permission') };
     }
 
@@ -5287,6 +5291,7 @@ OPERATING RULES:
           uid: userId,
         });
         if (canEditTarget !== true) {
+          responseFlags.writePermissionDenied = true;
           return { error: st(userLang, 'action.no_edit_permission') };
         }
 

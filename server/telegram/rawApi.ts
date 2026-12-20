@@ -1,3 +1,6 @@
+import { InlineKeyboard } from 'grammy';
+import { ServerLang, st } from '../i18n';
+
 export interface TelegramBotInfo {
   id: number;
   username?: string;
@@ -35,11 +38,27 @@ export function invalidateBotInfoCache(): void {
   cachedBotInfo = null;
 }
 
+export type RawTelegramApiHandler = (
+  method: string,
+  payload?: Record<string, any>
+) => Promise<any>;
+
+let rawApiTestHandler: RawTelegramApiHandler | null = null;
+
+export function setRawTelegramApiHandlerForTests(handler: RawTelegramApiHandler | null): void {
+  rawApiTestHandler = handler;
+  cachedBotInfo = null;
+}
+
 export async function callTelegramApi<T = any>(
   method: string,
   payload?: Record<string, any>,
   options?: { timeoutMs?: number }
 ): Promise<T> {
+  if (rawApiTestHandler) {
+    return (await rawApiTestHandler(method, payload)) as T;
+  }
+
   const token = process.env.TELEGRAM_BOT_TOKEN?.trim();
   if (!token) {
     throw new TelegramApiError('TELEGRAM_BOT_TOKEN is not configured', { status: 500 });
@@ -362,6 +381,302 @@ export async function downloadTelegramFile(
     );
   } finally {
     clearTimeout(timer);
+  }
+}
+
+export type TelegramInlineMarkup =
+  | InlineKeyboard
+  | { inline_keyboard: Array<Array<Record<string, any>>> };
+
+export function serializeTelegramReplyMarkup(
+  markup?: TelegramInlineMarkup | null
+): { inline_keyboard: Array<Array<Record<string, any>>> } | undefined {
+  if (!markup) return undefined;
+  const rows = (markup as any).inline_keyboard;
+  if (Array.isArray(rows) && rows.length > 0) {
+    return { inline_keyboard: rows };
+  }
+  return undefined;
+}
+
+export interface EphemeralSendResult {
+  ok: boolean;
+  messageId: number | null;
+  errorCode?: number;
+  description?: string;
+}
+
+/**
+ * Bot API 10.3-10.4 ephemeral private reply inside a group or supergroup topic.
+ * Never throws; returns `{ ok: false }` when unsupported or failed so caller can fall back to DM/neutral reply.
+ */
+export async function sendEphemeralMessageSafe(params: {
+  chatId: number;
+  receiverUserId: number;
+  text: string;
+  parseMode?: 'HTML';
+  replyMarkup?: TelegramInlineMarkup | null;
+  replyParameters?: Record<string, any>;
+  messageThreadId?: number | null;
+  callbackQueryId?: string;
+  replaceCallbackQueryMessage?: boolean;
+}): Promise<EphemeralSendResult> {
+  const cleanedText = (params.text || '').trim();
+  if (!cleanedText) {
+    return { ok: false, messageId: null, description: 'Empty ephemeral message text' };
+  }
+
+  const serializedMarkup = serializeTelegramReplyMarkup(params.replyMarkup);
+  const ephemeralParams: Record<string, any> = {
+    receiver_user_id: params.receiverUserId,
+  };
+  if (params.callbackQueryId) {
+    ephemeralParams.callback_query_id = params.callbackQueryId;
+  }
+  if (typeof params.replaceCallbackQueryMessage === 'boolean') {
+    ephemeralParams.replace_callback_query_message = params.replaceCallbackQueryMessage;
+  }
+
+  const payload: Record<string, any> = {
+    chat_id: params.chatId,
+    text: cleanedText.slice(0, 4096),
+    ephemeral_message_parameters: ephemeralParams,
+    ...(params.parseMode ? { parse_mode: params.parseMode } : {}),
+    ...(serializedMarkup ? { reply_markup: serializedMarkup } : {}),
+    ...(typeof params.messageThreadId === 'number'
+      ? { message_thread_id: params.messageThreadId }
+      : {}),
+    ...(params.replyParameters ? { reply_parameters: params.replyParameters } : {}),
+  };
+
+  try {
+    const res = await callTelegramApi<any>('sendMessage', payload, { timeoutMs: 6000 });
+    const messageId =
+      typeof res?.message_id === 'number'
+        ? res.message_id
+        : typeof res?.ephemeral_message_id === 'number'
+        ? res.ephemeral_message_id
+        : null;
+    return { ok: true, messageId };
+  } catch (err: any) {
+    return {
+      ok: false,
+      messageId: null,
+      errorCode: err?.errorCode,
+      description: err?.description || err?.message || String(err),
+    };
+  }
+}
+
+export async function editEphemeralMessageTextSafe(params: {
+  chatId: number;
+  receiverUserId: number;
+  ephemeralMessageId: number;
+  text: string;
+  parseMode?: 'HTML';
+  replyMarkup?: TelegramInlineMarkup | null;
+}): Promise<boolean> {
+  const cleanedText = (params.text || '').trim();
+  if (!cleanedText || !params.ephemeralMessageId) return false;
+  const serializedMarkup = serializeTelegramReplyMarkup(params.replyMarkup);
+  try {
+    await callTelegramApi(
+      'editEphemeralMessageText',
+      {
+        chat_id: params.chatId,
+        receiver_user_id: params.receiverUserId,
+        ephemeral_message_id: params.ephemeralMessageId,
+        text: cleanedText.slice(0, 4096),
+        ...(params.parseMode ? { parse_mode: params.parseMode } : {}),
+        ...(serializedMarkup ? { reply_markup: serializedMarkup } : {}),
+      },
+      { timeoutMs: 6000 }
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function deleteEphemeralMessageSafe(params: {
+  chatId: number;
+  receiverUserId: number;
+  ephemeralMessageId: number;
+}): Promise<boolean> {
+  if (!params.ephemeralMessageId) return false;
+  try {
+    await callTelegramApi(
+      'deleteEphemeralMessage',
+      {
+        chat_id: params.chatId,
+        receiver_user_id: params.receiverUserId,
+        ephemeral_message_id: params.ephemeralMessageId,
+      },
+      { timeoutMs: 5000 }
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export interface GroupPrivateReplyResult {
+  delivery: 'ephemeral' | 'dm' | 'neutral_group';
+  messageId: number | null;
+  chatId: number;
+}
+
+/**
+ * Sends a private response to a user who triggered the bot in a group chat:
+ * 1) Tries Bot API 10.3-10.4 ephemeral message visible only to `tgUserId`.
+ * 2) If ephemeral fails and user is linked, tries direct message to `tgUserId` + short neutral reply in group.
+ * 3) Otherwise sends a neutral group notice with `t.me/<bot>?start=link` without leaking any private data.
+ */
+export async function sendGroupPrivateReply(params: {
+  api?: { sendMessage: (chatId: number, text: string, other?: Record<string, any>) => Promise<any> };
+  chatId: number;
+  threadId?: number | null;
+  tgUserId: number;
+  isLinkedUser: boolean;
+  lang: ServerLang;
+  text: string;
+  parseMode?: 'HTML';
+  replyMarkup?: TelegramInlineMarkup | null;
+  dmReplyMarkup?: TelegramInlineMarkup | null;
+  fallbackNeutralText?: string;
+  groupNoticeText?: string;
+  botUsername?: string | null;
+  replyToMessageId?: number | null;
+}): Promise<GroupPrivateReplyResult> {
+  const {
+    api,
+    chatId,
+    threadId,
+    tgUserId,
+    isLinkedUser,
+    lang,
+    text,
+    parseMode,
+    replyMarkup,
+    dmReplyMarkup,
+    fallbackNeutralText,
+    groupNoticeText,
+    replyToMessageId,
+  } = params;
+
+  const sendViaBotOrRaw = async (
+    targetChatId: number,
+    msgText: string,
+    opts?: {
+      parseMode?: 'HTML';
+      replyMarkup?: TelegramInlineMarkup | null;
+      messageThreadId?: number | null;
+      replyParameters?: Record<string, any>;
+    }
+  ): Promise<{ message_id?: number } | null> => {
+    const serializedMarkup = serializeTelegramReplyMarkup(opts?.replyMarkup);
+    const extra: Record<string, any> = {
+      ...(opts?.parseMode ? { parse_mode: opts.parseMode } : {}),
+      ...(serializedMarkup ? { reply_markup: serializedMarkup } : {}),
+      ...(typeof opts?.messageThreadId === 'number'
+        ? { message_thread_id: opts.messageThreadId }
+        : {}),
+      ...(opts?.replyParameters ? { reply_parameters: opts.replyParameters } : {}),
+    };
+    if (api && typeof api.sendMessage === 'function') {
+      return await api.sendMessage(targetChatId, msgText.slice(0, 4096), extra);
+    }
+    return await callTelegramApi<any>('sendMessage', {
+      chat_id: targetChatId,
+      text: msgText.slice(0, 4096),
+      ...extra,
+    });
+  };
+
+  // 1. Ephemeral message in group
+  const ephRes = await sendEphemeralMessageSafe({
+    chatId,
+    receiverUserId: tgUserId,
+    text,
+    parseMode,
+    replyMarkup,
+    messageThreadId: threadId,
+    ...(replyToMessageId ? { replyParameters: { message_id: replyToMessageId } } : {}),
+  });
+
+  if (ephRes.ok) {
+    return {
+      delivery: 'ephemeral',
+      messageId: ephRes.messageId,
+      chatId,
+    };
+  }
+
+  // 2. DM fallback if linked
+  if (isLinkedUser) {
+    try {
+      const dmMarkup = dmReplyMarkup !== undefined ? dmReplyMarkup : replyMarkup;
+      let dmSent: { message_id?: number } | null = null;
+      try {
+        dmSent = await sendViaBotOrRaw(tgUserId, text, {
+          parseMode,
+          replyMarkup: dmMarkup,
+        });
+      } catch {
+        if (parseMode === 'HTML') {
+          const plain = text.replace(/<[^>]+>/g, '');
+          dmSent = await sendViaBotOrRaw(tgUserId, plain, { replyMarkup: dmMarkup });
+        } else {
+          throw new Error('DM send failed');
+        }
+      }
+
+      await sendViaBotOrRaw(chatId, groupNoticeText || st(lang, 'tg.group_replied_in_dm'), {
+        messageThreadId: threadId,
+        replyParameters: replyToMessageId ? { message_id: replyToMessageId } : undefined,
+      }).catch(() => {});
+
+      return {
+        delivery: 'dm',
+        messageId: typeof dmSent?.message_id === 'number' ? dmSent.message_id : null,
+        chatId: tgUserId,
+      };
+    } catch {
+      // Fall through to neutral group prompt (e.g. user never started bot DM or blocked bot)
+    }
+  }
+
+  // 3. Minimal neutral group notice (never leaks private data)
+  let botUsername = (params.botUsername || '').trim();
+  if (!botUsername) {
+    const info = await getBotInfoCached().catch(() => null);
+    botUsername = (info?.username || '').trim();
+  }
+  const neutralMarkup = botUsername
+    ? new InlineKeyboard().url(
+        st(lang, 'tg.btn_open_bot_dm'),
+        `https://t.me/${botUsername}?start=link`
+      )
+    : undefined;
+  const neutralText = (fallbackNeutralText || st(lang, 'tg.group_neutral_unlinked')).trim();
+
+  try {
+    const sent = await sendViaBotOrRaw(chatId, neutralText, {
+      messageThreadId: threadId,
+      replyParameters: replyToMessageId ? { message_id: replyToMessageId } : undefined,
+      replyMarkup: neutralMarkup,
+    });
+    return {
+      delivery: 'neutral_group',
+      messageId: typeof sent?.message_id === 'number' ? sent.message_id : null,
+      chatId,
+    };
+  } catch {
+    return {
+      delivery: 'neutral_group',
+      messageId: null,
+      chatId,
+    };
   }
 }
 

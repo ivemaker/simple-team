@@ -1,6 +1,6 @@
-# SimpleTeam — архитектурный обзор (Этап 0–1, шаги 0.1–1.3, патч 0.19.11)
+# SimpleTeam — архитектурный обзор (Этап 0–2, шаги 0.1–2.1, релиз 0.20.0)
 
-Актуальная версия клиента: `0.19.11` (`src/version.ts`).
+Актуальная версия клиента: `0.20.0` (`src/version.ts`).
 
 ## Стек
 
@@ -182,6 +182,11 @@
 - **Патч `0.19.11` (журнал изменений комнаты, карточек и стикеров в веб-интерфейсе):**
   - добавлены `src/utils/auditLogFormatter.ts` и `src/components/AuditLogModal.tsx`: чтение RPC `get_room_audit_log`, фильтрация по участнику, переключатель `includeLayout`, пагинация по 50 записей, бейджи источника (`из Telegram` / `через агента`) и `↩️ Отменено`, человекочитаемые diff-ы по полям и типам действий и переход на карточку по клику (`onFocusCard`);
   - в `Canvas.tsx`, `CardItem.tsx` и `StickerItem.tsx` добавлены деликатные кнопки `History` (`opacity-45 hover:opacity-100`), полностью скрытые при `canEdit === false` (`viewer`) и в оффлайн-демо; добавлены переводы `src/i18n/{ru,en}.json` (`auditLog.*`) и юнит-тесты `src/__tests__/auditLogFormatter.test.ts`.
+
+- **Этап 2, шаг 2.1 (`0.20.0` — работа бота в группах и супергруппах-форумах):**
+  - добавлен модуль `server/telegram/groups.ts` и интеграция в `server/telegram/bot.ts` / `routes.ts`: поддержка `my_chat_member`, привязка чатов и отдельных тем форумов (`message_thread_id`) через `/link`, `/unlink` и `tg_chats`, строгий Privacy Mode (`shouldProcessGroupMessage`), а также маршрутизация команд `/help`, `/tasks`, `/today`, `/task`, `/undo`, `/redo`;
+  - реализована матрица прав по автору сообщения (непривязанный чат, пользователь без доступа с кнопкой «Запросить доступ» в `tg_access_requests` и дедупликацией 1 час, `viewer` — чтение и комментарии, запрет редактирования, `editor`/`owner` — публичные изменения и приватное подтверждение через `telegramConfirmButtons`);
+  - в `server/telegram/rawApi.ts` добавлены эфемерные ответы Bot API 10.3–10.4 (`sendEphemeralMessageSafe`, `sendGroupPrivateReply` с фолбэком в ЛС и нейтральной ссылкой без утечки данных), в `server/telegram/outbox.ts` — почасовая очистка `tg_cleanup_audit_and_logs()`, и в `server/__tests__/telegramGroups.test.ts` — модульные тесты нового функционала.
 
 ## Сборка и проверка
 

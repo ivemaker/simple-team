@@ -653,6 +653,13 @@ export async function flushTelegramOutbox(limit = 50): Promise<FlushOutboxStats>
   return stats;
 }
 
+const AUDIT_CLEANUP_INTERVAL_MS = 60 * 60 * 1000; // 1 hour
+let lastAuditCleanupAt = 0;
+
+export function resetAuditCleanupThrottleForTests(): void {
+  lastAuditCleanupAt = 0;
+}
+
 export async function cleanupOldUpdates(): Promise<number> {
   const supabase = getSupabaseAdmin();
   const cutoffIso = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
@@ -662,6 +669,16 @@ export async function cleanupOldUpdates(): Promise<number> {
     .delete()
     .lt('received_at', cutoffIso)
     .select('update_id');
+
+  const now = Date.now();
+  if (now - lastAuditCleanupAt >= AUDIT_CLEANUP_INTERVAL_MS) {
+    lastAuditCleanupAt = now;
+    try {
+      await supabase.rpc('tg_cleanup_audit_and_logs');
+    } catch (auditErr: any) {
+      console.warn('tg_cleanup_audit_and_logs warning:', auditErr?.message || auditErr);
+    }
+  }
 
   if (error) {
     console.warn('cleanupOldUpdates warning:', error.message);

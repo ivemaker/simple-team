@@ -287,6 +287,7 @@ export function createTelegramRouter(): Router {
         update?.message?.chat?.id ??
         update?.edited_message?.chat?.id ??
         update?.callback_query?.message?.chat?.id ??
+        update?.my_chat_member?.chat?.id ??
         null;
       const chatId = typeof rawChatId === 'number' && Number.isFinite(rawChatId) ? rawChatId : null;
 
@@ -637,7 +638,7 @@ export function createTelegramRouter(): Router {
       const setResult = await callTelegramApi('setWebhook', {
         url: targetUrl,
         secret_token: webhookSecret,
-        allowed_updates: ['message', 'edited_message', 'callback_query'],
+        allowed_updates: ['message', 'edited_message', 'callback_query', 'my_chat_member'],
       });
       const webhookInfo = await callTelegramApi('getWebhookInfo');
 
