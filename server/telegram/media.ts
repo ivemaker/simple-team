@@ -601,7 +601,7 @@ export async function handleTelegramVoiceOrVideoNote(params: {
   }
 }
 
-async function uploadBufferToRoomStorage(params: {
+export async function uploadBufferToRoomStorage(params: {
   roomId: string;
   buffer: Buffer;
   fileName: string;

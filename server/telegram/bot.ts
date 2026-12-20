@@ -67,6 +67,8 @@ import {
   handleGroupUnlinkCommand,
   handleMyChatMemberUpdate,
   isGroupChatType,
+  mirrorGroupExchangeToAgentMessages,
+  resetGroupRateLimitForTests,
 } from './groups';
 import {
   DIGEST_TIME_OPTIONS,
@@ -140,6 +142,7 @@ export function resetTelegramBotForTests(): void {
   botTokenConfigured = null;
   botInitPromise = null;
   warnedMissingToken = false;
+  resetGroupRateLimitForTests();
 }
 
 export function setTelegramBotApiTransformerForTests(transformer: Transformer | null): void {
@@ -1883,6 +1886,12 @@ function registerHandlers(bot: Bot): void {
           },
         });
       }
+      await mirrorGroupExchangeToAgentMessages({
+        roomId: execRes.roomId,
+        userId: acc.user_id,
+        userText: String(payloadMeta.originalText || pending.summary || ''),
+        assistantText: execRes.message,
+      });
       return;
     }
 
@@ -2006,13 +2015,34 @@ function registerHandlers(bot: Bot): void {
         lang: userLang,
       });
       const htmlBody = markdownToTelegramHtml(turnResult.reply);
-      await ctx.api
+      const sent = await ctx.api
         .sendMessage(fromGroupChatId, htmlBody.slice(0, 4096), {
           parse_mode: 'HTML',
           ...(typeof fromGroupThreadId === 'number' ? { message_thread_id: fromGroupThreadId } : {}),
           ...(kb ? { reply_markup: kb } : {}),
         })
-        .catch(() => {});
+        .catch(() => null);
+      if (sent && turnResult.mutated && turnResult.effectiveRoomId) {
+        await saveTelegramMessageMap({
+          chatId: fromGroupChatId,
+          messageId: sent.message_id,
+          userId: acc.user_id,
+          entityType: 'action',
+          entityId: turnResult.effectiveCardId || null,
+          roomId: turnResult.effectiveRoomId,
+          payload: {
+            userId: acc.user_id,
+            roomId: turnResult.effectiveRoomId,
+            cardId: turnResult.effectiveCardId || null,
+          },
+        });
+      }
+      await mirrorGroupExchangeToAgentMessages({
+        roomId: turnResult.effectiveRoomId || targetRoomId,
+        userId: acc.user_id,
+        userText: originalText || chosen.title,
+        assistantText: turnResult.reply,
+      });
       return;
     }
 

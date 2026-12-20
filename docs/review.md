@@ -188,6 +188,12 @@
   - реализована матрица прав по автору сообщения (непривязанный чат, пользователь без доступа с кнопкой «Запросить доступ» в `tg_access_requests` и дедупликацией 1 час, `viewer` — чтение и комментарии, запрет редактирования, `editor`/`owner` — публичные изменения и приватное подтверждение через `telegramConfirmButtons`);
   - в `server/telegram/rawApi.ts` добавлены эфемерные ответы Bot API 10.3–10.4 (`sendEphemeralMessageSafe`, `sendGroupPrivateReply` с фолбэком в ЛС и нейтральной ссылкой без утечки данных), в `server/telegram/outbox.ts` — почасовая очистка `tg_cleanup_audit_and_logs()`, и в `server/__tests__/telegramGroups.test.ts` — модульные тесты нового функционала.
 
+- **Этап 2, шаг 2.2 (`0.20.1` — захват сообщений по reply, голос/файлы и зеркало в `agent_messages`):**
+  - в `server/telegram/groups.ts` добавлен захват чужих сообщений по reply (`@бот в задачи` / `/task` с проверкой прав, атрибуцией автора, защитой от prompt-injection через `<forwarded_data>` и вложением файлов/расшифровкой голоса), а также прямая обработка голосовых, видеокружков, фото и документов с упоминанием бота или `/task`;
+  - добавлено зеркалирование публичных групповых ответов (и подтверждённых через `confirm:yes` / `choice:N` в `bot.ts`) в `agent_messages` с `source = 'telegram'` (при сохранении приватности личных `/tasks`, отказов зрителям и промежуточных подтверждений), а в `server/services/agentCore.ts` — автоматическая простановка `source` (`'web'` / `'telegram'`);
+  - в `src/components/AgentChatPanel.tsx` и `src/types.ts` добавлена подгрузка `source` и компактный бейдж `из Telegram` / `from Telegram` у сообщений, пришедших из Telegram;
+  - добавлен групповой rate-limit (30 обращений в минуту на `chat_id`, не затрагивающий обычную переписку), а в `server/telegram/rawApi.ts` + `routes.ts` — регистрация меню команд `setMyCommands` для личных чатов и групп (`syncTelegramBotCommands` с поддержкой `is_ephemeral` и безопасным фолбэком) и обновление тестов в `server/__tests__/telegramGroups.test.ts` и `telegramWebhook.test.ts`.
+
 ## Сборка и проверка
 
 - Проверка типов: `npx tsc --noEmit`

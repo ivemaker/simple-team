@@ -693,6 +693,7 @@
     "roomAssistantDesc": "Задайте вопрос по карточкам и задачам в комнате «{{title}}». Агент использует поиск по смыслу для поиска ответа.",
     "member": "Участник",
     "you": "Вы",
+    "sourceTelegram": "из Telegram",
     "attachmentAlt": "Вложение",
     "attachedFile": "Прикреплённый файл",
     "usedPrefix": "Использовано:",

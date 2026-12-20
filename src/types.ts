@@ -214,6 +214,7 @@ export interface AgentMessage {
   user_id?: string | null;
   role: 'user' | 'assistant';
   content: string;
+  source?: 'web' | 'telegram' | null;
   created_at?: string;
   attachment_url?: string | null;
   attachment_content_type?: string | null;

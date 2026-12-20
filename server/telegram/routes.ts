@@ -14,7 +14,7 @@ import {
   saveUserTgSettings,
   saveUserTimezone,
 } from './notifications';
-import { callTelegramApi, getBotInfoCached } from './rawApi';
+import { callTelegramApi, getBotInfoCached, syncTelegramBotCommands } from './rawApi';
 import { cleanupOldUpdates, flushTelegramOutbox } from './outbox';
 
 function safeSecretMatch(provided: string | undefined, expected: string | undefined): boolean {
@@ -641,11 +641,19 @@ export function createTelegramRouter(): Router {
         allowed_updates: ['message', 'edited_message', 'callback_query', 'my_chat_member'],
       });
       const webhookInfo = await callTelegramApi('getWebhookInfo');
+      const commandsSync = await syncTelegramBotCommands().catch((syncErr: any) => ({
+        ok: false,
+        privateOk: false,
+        groupOk: false,
+        usedEphemeralFallback: false,
+        errors: [syncErr?.message || String(syncErr)],
+      }));
 
       return res.json({
         ok: true,
         result: setResult,
         webhookInfo,
+        commandsSync,
       });
     } catch (err: any) {
       console.error('POST /api/admin/telegram/webhook error:', err);

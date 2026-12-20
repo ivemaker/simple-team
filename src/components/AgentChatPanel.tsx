@@ -333,7 +333,7 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
         const { data, error } = await supabase
           .from('agent_messages')
           .select(
-            'id, room_id, user_id, role, content, created_at, attachment_url, attachment_content_type, attachment_description, translations'
+            'id, room_id, user_id, role, content, created_at, attachment_url, attachment_content_type, attachment_description, translations, source'
           )
           .eq('room_id', currentRoomId)
           .order('created_at', { ascending: true });
@@ -847,10 +847,12 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
                 );
 
                 const isOwn = isUser && (msg.user_id ? msg.user_id === userId : true);
+                const isFromTelegram = msg.source === 'telegram';
                 const prevMsg = index > 0 ? messages[index - 1] : null;
                 const isSameSenderAsPrev = Boolean(
                   prevMsg &&
                     prevMsg.role === 'user' &&
+                    (prevMsg.source ?? 'web') === (msg.source ?? 'web') &&
                     ((msg.user_id && prevMsg.user_id === msg.user_id) ||
                       (!msg.user_id && !prevMsg.user_id) ||
                       (isOwn && prevMsg.user_id === userId))
@@ -872,17 +874,39 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
                   >
                     {isUser && !isSameSenderAsPrev && (
                       isOwn ? (
-                        <span className="text-[11px] font-medium text-neutral-400 px-1 mb-1 select-none">
-                          {t('agent.you')}
-                        </span>
+                        <div className="flex items-center gap-1.5 px-1 mb-1 select-none">
+                          <span className="text-[11px] font-medium text-neutral-400">
+                            {t('agent.you')}
+                          </span>
+                          {isFromTelegram && (
+                            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-sky-50 text-sky-700 border border-sky-200/80 text-[10px] font-medium leading-none">
+                              <Send className="w-2.5 h-2.5 shrink-0" />
+                              <span>{t('agent.sourceTelegram')}</span>
+                            </span>
+                          )}
+                        </div>
                       ) : (
                         <div className="flex items-center gap-1.5 px-1 mb-1 select-none" title={senderTooltip}>
                           <UserAvatar person={memberInfo} userId={msg.user_id} size={15} />
                           <span className="text-[11px] font-semibold" style={{ color: authorColor }}>
                             {senderName}
                           </span>
+                          {isFromTelegram && (
+                            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-sky-50 text-sky-700 border border-sky-200/80 text-[10px] font-medium leading-none">
+                              <Send className="w-2.5 h-2.5 shrink-0" />
+                              <span>{t('agent.sourceTelegram')}</span>
+                            </span>
+                          )}
                         </div>
                       )
+                    )}
+                    {!isUser && isFromTelegram && (
+                      <div className="flex items-center gap-1.5 px-1 mb-1 select-none">
+                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-sky-50 text-sky-700 border border-sky-200/80 text-[10px] font-medium leading-none">
+                          <Send className="w-2.5 h-2.5 shrink-0" />
+                          <span>{t('agent.sourceTelegram')}</span>
+                        </span>
+                      </div>
                     )}
                     <div
                       style={

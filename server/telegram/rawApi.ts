@@ -680,4 +680,95 @@ export async function sendGroupPrivateReply(params: {
   }
 }
 
+export interface TelegramBotCommandSpec {
+  command: string;
+  description: string;
+  is_ephemeral?: boolean;
+}
+
+export const TELEGRAM_PRIVATE_BOT_COMMANDS: TelegramBotCommandSpec[] = [
+  { command: 'tasks', description: 'Мои задачи' },
+  { command: 'today', description: 'Задачи на сегодня' },
+  { command: 'room', description: 'Переключить комнату' },
+  { command: 'inbox', description: 'Входящие / быстрые заметки' },
+  { command: 'undo', description: 'Отменить последнее действие' },
+  { command: 'redo', description: 'Повторить отменённое действие' },
+  { command: 'settings', description: 'Настройки уведомлений и сводки' },
+  { command: 'lang', description: 'Выбрать язык / Language' },
+  { command: 'help', description: 'Справка по командам' },
+];
+
+export const TELEGRAM_GROUP_BOT_COMMANDS: TelegramBotCommandSpec[] = [
+  { command: 'link', description: 'Привязать группу или тему к комнате', is_ephemeral: true },
+  { command: 'tasks', description: 'Мои задачи (видно только вам)', is_ephemeral: true },
+  { command: 'today', description: 'Задачи на сегодня (видно только вам)', is_ephemeral: true },
+  { command: 'help', description: 'Справка по боту (видно только вам)', is_ephemeral: true },
+  { command: 'task', description: 'Создать задачу в комнате' },
+  { command: 'undo', description: 'Отменить последнее действие в комнате' },
+  { command: 'unlink', description: 'Отвязать группу/тему от комнаты' },
+];
+
+export interface SyncBotCommandsResult {
+  ok: boolean;
+  privateOk: boolean;
+  groupOk: boolean;
+  usedEphemeralFallback: boolean;
+  errors: string[];
+}
+
+/**
+ * Registers bot command menus via Telegram `setMyCommands` for private chats and group chats.
+ * Automatically retries without `is_ephemeral` if the Bot API server rejects `is_ephemeral`.
+ */
+export async function syncTelegramBotCommands(): Promise<SyncBotCommandsResult> {
+  const errors: string[] = [];
+  let privateOk = false;
+  let groupOk = false;
+  let usedEphemeralFallback = false;
+
+  try {
+    await callTelegramApi('setMyCommands', {
+      commands: TELEGRAM_PRIVATE_BOT_COMMANDS,
+      scope: { type: 'all_private_chats' },
+    });
+    privateOk = true;
+  } catch (err: any) {
+    errors.push(`all_private_chats: ${err?.message || String(err)}`);
+  }
+
+  try {
+    await callTelegramApi('setMyCommands', {
+      commands: TELEGRAM_GROUP_BOT_COMMANDS,
+      scope: { type: 'all_group_chats' },
+    });
+    groupOk = true;
+  } catch (firstErr: any) {
+    const fallbackCommands = TELEGRAM_GROUP_BOT_COMMANDS.map(({ command, description }) => ({
+      command,
+      description,
+    }));
+    try {
+      await callTelegramApi('setMyCommands', {
+        commands: fallbackCommands,
+        scope: { type: 'all_group_chats' },
+      });
+      groupOk = true;
+      usedEphemeralFallback = true;
+    } catch (fallbackErr: any) {
+      errors.push(
+        `all_group_chats: ${fallbackErr?.message || firstErr?.message || String(fallbackErr)}`
+      );
+    }
+  }
+
+  return {
+    ok: privateOk && groupOk,
+    privateOk,
+    groupOk,
+    usedEphemeralFallback,
+    errors,
+  };
+}
+
+
 

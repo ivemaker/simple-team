@@ -2210,7 +2210,17 @@ export async function runRoomAgentTurn(params: {
   });
   const canEditRoom = canEditData === true;
 
-  // 2. Save incoming user message to agent_messages (web chat only)
+  // 2. Save incoming user message to agent_messages (web chat only unless explicitly persisted)
+  const messageSource: 'web' | 'telegram' = channel === 'telegram' ? 'telegram' : 'web';
+  const insertAgentMessageSafe = async (row: Record<string, any>) => {
+    const res = await supabase.from('agent_messages').insert(row);
+    if (res?.error && (res.error.code === 'PGRST204' || res.error.code === '42703') && 'source' in row) {
+      const { source: _ignored, ...fallbackRow } = row;
+      return await supabase.from('agent_messages').insert(fallbackRow);
+    }
+    return res;
+  };
+
   const effectiveUserText =
     userMessageText ||
     (params.attachment_description
@@ -2218,11 +2228,12 @@ export async function runRoomAgentTurn(params: {
       : st(userLang, 'action.empty_attachment'));
 
   if (!skipAgentMessagesPersistence) {
-    await supabase.from('agent_messages').insert({
+    await insertAgentMessageSafe({
       room_id: roomId,
       user_id: userId,
       role: 'user',
       content: effectiveUserText,
+      source: messageSource,
       attachment_url: params.attachment_url || null,
       attachment_content_type: params.attachment_content_type || null,
       attachment_description: params.attachment_description || null,
@@ -2273,11 +2284,12 @@ export async function runRoomAgentTurn(params: {
 
     let shouldCompress = false;
     if (!skipAgentMessagesPersistence) {
-      await supabase.from('agent_messages').insert({
+      await insertAgentMessageSafe({
         room_id: roomId,
         user_id: null,
         role: 'assistant',
         content: cleanReply,
+        source: messageSource,
       });
 
       const { count: rawCount } = await supabase

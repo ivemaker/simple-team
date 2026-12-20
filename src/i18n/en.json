@@ -689,6 +689,7 @@
     "roomAssistantDesc": "Ask questions about cards and tasks in room \"{{title}}\". The agent uses semantic search to find the answer.",
     "member": "Member",
     "you": "You",
+    "sourceTelegram": "from Telegram",
     "attachmentAlt": "Attachment",
     "attachedFile": "Attached file",
     "usedPrefix": "Used:",

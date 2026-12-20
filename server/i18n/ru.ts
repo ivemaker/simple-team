@@ -725,7 +725,7 @@ export const ru: TranslationDict = {
 
   // Telegram Bot (Stage 2, step 2.1 — groups, forum topics, ephemeral replies, access requests)
   'tg.group_bot_added_welcome': 'Привет! Я бот SimpleTeam.\n\nПривяжите эту группу (или тему форума) к комнате: /link',
-  'tg.group_help': '🤖 <b>SimpleTeam в группе</b>\n\n• <code>/link</code> — привязать группу или тему форума к комнате\n• <code>/unlink</code> — отвязать группу/тему от комнаты\n• <code>/task ...</code> или упоминание <code>@{{bot}}</code> — создать задачу или задать вопрос по привязанной комнате\n• <code>/tasks</code>, <code>/today</code> — ваши личные задачи (ответ придёт приватно)\n• <code>/undo</code>, <code>/redo</code> — отменить или вернуть последнее действие в комнате',
+  'tg.group_help': '🤖 <b>SimpleTeam в группе</b>\n\n• <code>/link</code> — привязать группу или тему форума к комнате\n• <code>/unlink</code> — отвязать группу/тему от комнаты\n• <code>/task ...</code> или упоминание <code>@{{bot}}</code> — создать задачу или задать вопрос (можно с голосом или файлом)\n• Ответьте (Reply) на чужое сообщение с <code>@{{bot}} в задачи</code> — превратить сообщение в задачу вместе с файлом\n• <code>/tasks</code>, <code>/today</code> — ваши личные задачи (ответ придёт приватно)\n• <code>/undo</code>, <code>/redo</code> — отменить или вернуть последнее действие в комнате',
   'tg.group_replied_in_dm': 'Ответил в личку.',
   'tg.group_neutral_unlinked': 'Откройте бота в личке, чтобы привязать аккаунт или получить ответ приватно.',
   'tg.group_unlinked_private': 'Ваш Telegram ещё не привязан к SimpleTeam. Откройте бота в личке и свяжите аккаунт из профиля.',
@@ -753,6 +753,12 @@ export const ru: TranslationDict = {
   'tg.group_comment_added': '💬 Комментарий добавлен в комнату «<b>{{room}}</b>».',
   'tg.group_comment_empty': 'Укажите текст комментария после команды.',
   'tg.group_task_usage': 'Укажите текст задачи после /task, например: <code>/task Подготовить отчёт до пятницы</code>',
+  'tg.group_rate_limit': 'Слишком много обращений в группе (лимит — 30 в минуту). Подождите немного и попробуйте снова.',
+  'tg.group_reply_author_meta': 'Сообщение от {{author}}, {{date}}',
+  'tg.group_reply_author_meta_no_date': 'Сообщение от {{author}}',
+  'tg.group_capture_default_instruction': 'Создай задачу в текущей комнате из этого сообщения (сохрани автора исходного сообщения в описании).',
+  'tg.group_capture_short_label': 'Захват сообщения в задачу',
+  'tg.group_media_task_created': '✅ Создал задачу «{{title}}» с файлом.',
 };
 
 

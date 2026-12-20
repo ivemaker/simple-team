@@ -1,8 +1,19 @@
 import { Context, InlineKeyboard } from 'grammy';
+import { cleanSmartCardTitle, truncateDescriptionAt300 } from '../attachmentTitleUtils';
+import { updateCardEmbedding } from '../gemini';
 import { ServerLang, st } from '../i18n';
 import { isValidUuid } from '../metaTags';
 import { runRoomAgentTurn } from '../services/agentCore';
+import {
+  describeAttachmentWithTitle,
+  extractCreateMediaCardsResult,
+  getNextRightmostCardPosition,
+  maybeRenameCardFromAttachment,
+  transcribeVoiceMessage,
+  uploadCardAttachmentBuffer,
+} from '../services/attachments';
 import { getSupabaseAdmin, getUserLang } from '../supabase';
+import { formatLocalDateTimeFromEpoch } from '../timezone';
 import {
   getTasksForCommand,
   getUserTimezone,
@@ -21,24 +32,139 @@ import {
   UserRoomInfo,
 } from './focus';
 import {
+  extractForwardOriginAttribution,
+  extractTelegramMediaDescriptor,
+  isForwardedMessage,
+  isUnsupportedNonTextMessage,
+  parseMediaCaptionIntent,
+  TelegramMediaDescriptor,
+  uploadBufferToRoomStorage,
+  wrapUntrustedForwardText,
+} from './media';
+import {
   addRoomCommentServer,
   pushNotificationServer,
 } from './notifications';
 import {
   callTelegramApi,
   deleteEphemeralMessageSafe,
+  downloadTelegramFile,
   editEphemeralMessageTextSafe,
   escapeTelegramHtml,
   getBotInfoCached,
   markdownToTelegramHtml,
+  MAX_TELEGRAM_DOWNLOAD_BYTES,
   sendGroupPrivateReply,
   serializeTelegramReplyMarkup,
+  TelegramFileTooLargeError,
 } from './rawApi';
 
 const GROUP_LINK_TTL_MS = 10 * 60 * 1000;
 const GROUP_CONFIRM_TTL_MS = 10 * 60 * 1000;
 const GROUP_TASK_BUTTONS_TTL_MS = 24 * 60 * 60 * 1000;
 const ACCESS_REQUEST_COOLDOWN_MS = 60 * 60 * 1000;
+export const GROUP_RATE_LIMIT_PER_MINUTE = 30;
+const groupRateTimestamps = new Map<number, number[]>();
+
+export function resetGroupRateLimitForTests(): void {
+  groupRateTimestamps.clear();
+}
+
+export async function checkGroupRateLimit(chatId: number): Promise<boolean> {
+  const now = Date.now();
+  const cutoffMs = now - 60_000;
+  const existing = (groupRateTimestamps.get(chatId) || []).filter((ts) => ts >= cutoffMs);
+  if (existing.length >= GROUP_RATE_LIMIT_PER_MINUTE) {
+    groupRateTimestamps.set(chatId, existing);
+    return true;
+  }
+
+  try {
+    const supabase = getSupabaseAdmin();
+    const cutoffIso = new Date(cutoffMs).toISOString();
+    const { count, error } = await supabase
+      .from('tg_updates')
+      .select('*', { count: 'exact', head: true })
+      .eq('chat_id', chatId)
+      .gte('received_at', cutoffIso);
+
+    if (!error && typeof count === 'number' && count > GROUP_RATE_LIMIT_PER_MINUTE) {
+      groupRateTimestamps.set(chatId, existing);
+      return true;
+    }
+  } catch {
+    // Non-critical fallback to in-memory sliding window
+  }
+
+  existing.push(now);
+  groupRateTimestamps.set(chatId, existing);
+  return false;
+}
+
+export async function mirrorGroupExchangeToAgentMessages(params: {
+  roomId: string;
+  userId: string;
+  userText: string;
+  assistantText: string;
+  attachmentUrl?: string | null;
+  attachmentContentType?: string | null;
+  attachmentDescription?: string | null;
+}): Promise<void> {
+  const {
+    roomId,
+    userId,
+    userText,
+    assistantText,
+    attachmentUrl,
+    attachmentContentType,
+    attachmentDescription,
+  } = params;
+  if (!roomId || !userId || !assistantText?.trim()) return;
+
+  try {
+    const supabase = getSupabaseAdmin();
+    const table: any = supabase.from('agent_messages');
+    if (!table || typeof table.insert !== 'function') return;
+
+    const insertRow = async (row: Record<string, any>) => {
+      const t: any = supabase.from('agent_messages');
+      const res = await t.insert(row);
+      if (
+        res?.error &&
+        (res.error.code === 'PGRST204' || res.error.code === '42703') &&
+        'source' in row
+      ) {
+        const { source: _ignored, ...fallback } = row;
+        return await supabase.from('agent_messages').insert(fallback);
+      }
+      return res;
+    };
+
+    const cleanUserText = (userText || '').trim() || '[Telegram]';
+    const cleanAssistantText = assistantText.trim();
+
+    await insertRow({
+      room_id: roomId,
+      user_id: userId,
+      role: 'user',
+      content: cleanUserText,
+      source: 'telegram',
+      attachment_url: attachmentUrl || null,
+      attachment_content_type: attachmentContentType || null,
+      attachment_description: attachmentDescription || null,
+    });
+
+    await insertRow({
+      room_id: roomId,
+      user_id: null,
+      role: 'assistant',
+      content: cleanAssistantText,
+      source: 'telegram',
+    });
+  } catch (err: any) {
+    console.warn('mirrorGroupExchangeToAgentMessages warning:', err?.message || err);
+  }
+}
 
 export const SUPPORTED_GROUP_COMMANDS = new Set([
   'link',
@@ -1031,22 +1157,99 @@ export function isGroupCommentIntent(cleanText: string): { isComment: boolean; c
   return { isComment: false, commentBody: '' };
 }
 
-export function isViewerWriteAttempt(cleanText: string, command?: string | null): boolean {
+export function isReplyToBotMessage(
+  msg: any,
+  botUsername?: string | null,
+  botId?: number | null
+): boolean {
+  const replyFrom = msg?.reply_to_message?.from;
+  if (!replyFrom) return false;
+  if (typeof botId === 'number' && Number.isFinite(botId) && replyFrom.id === botId) {
+    return true;
+  }
+  const normalizedBot = (botUsername || '').trim().replace(/^@/, '').toLowerCase();
+  if (
+    replyFrom.is_bot &&
+    normalizedBot &&
+    String(replyFrom.username || '').trim().replace(/^@/, '').toLowerCase() === normalizedBot
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function formatGroupReplyAuthorAttribution(
+  replyMsg: any,
+  userTimezone: string,
+  lang: ServerLang
+): string {
+  if (isForwardedMessage(replyMsg)) {
+    return extractForwardOriginAttribution(replyMsg, userTimezone, lang);
+  }
+
+  let authorName = '';
+  const from = replyMsg?.from;
+  if (from && typeof from === 'object') {
+    const fullName = [from.first_name, from.last_name].filter(Boolean).join(' ').trim();
+    const uname = typeof from.username === 'string' && from.username.trim()
+      ? `@${from.username.trim().replace(/^@/, '')}`
+      : '';
+    if (fullName && uname) {
+      authorName = `${fullName} (${uname})`;
+    } else {
+      authorName = fullName || uname;
+    }
+  }
+  if (!authorName && replyMsg?.sender_chat?.title) {
+    authorName = String(replyMsg.sender_chat.title).trim();
+  }
+
+  const safeAuthor = authorName || st(lang, 'tg.forward_unknown_author');
+  const epochSec = typeof replyMsg?.date === 'number' && Number.isFinite(replyMsg.date)
+    ? replyMsg.date
+    : null;
+
+  if (epochSec) {
+    const dateStr = formatLocalDateTimeFromEpoch(epochSec, userTimezone, lang);
+    return st(lang, 'tg.group_reply_author_meta', { author: safeAuthor, date: dateStr });
+  }
+  return st(lang, 'tg.group_reply_author_meta_no_date', { author: safeAuthor });
+}
+
+function isCaptureOnlyPhrase(cleanText: string): boolean {
+  const normalized = (cleanText || '').trim();
+  if (!normalized) return true;
+  return /^(?:в\s+задач[уи]|в\s+трекер|как\s+задач[уа]|задач[ау]|создай\s+задач[уа]|сделай\s+задач(?:у|ей)|закинь\s+в\s+задач[уи]|сохрани(?:\s+в\s+задач[уи])?|to\s+tasks?|as\s+(?:a\s+)?task|create\s+task|capture)[.!?\s]*$/i.test(
+    normalized
+  );
+}
+
+export function isViewerWriteAttempt(
+  cleanText: string,
+  command?: string | null,
+  opts?: { hasOtherReply?: boolean; hasMedia?: boolean }
+): boolean {
   if (command === 'task' || command === 'undo' || command === 'redo') {
     return true;
   }
   const normalized = (cleanText || '').trim();
-  if (!normalized) return false;
+  if (!normalized) {
+    return Boolean(opts?.hasOtherReply || opts?.hasMedia);
+  }
 
   // Questions about the room are allowed for viewers unless explicitly commanding mutation
   const looksLikeQuestion =
     normalized.endsWith('?') ||
-    /^(?:что|как|какой|какая|какие|где|кто|когда|сколько|покажи|расскажи|список|сводка|summary|what|which|how|where|who|when|show|list)\b/i.test(
+    /^(?:что|как|какой|какая|какие|где|кто|когда|сколько|покажи|расскажи|список|сводка|summary|what|which|how|where|who|when|show|list)(?=$|[^\p{L}\p{N}_])/iu.test(
       normalized
     );
   if (looksLikeQuestion) return false;
 
-  return /(?:^|\s)(?:создай|сделай|добавь\s+(?:карточк|задач|заметк|чек)|удали|сотри|убери|переименуй|перенеси|сдвинь|поменяй|измени|обнови|отметь\s+выполн|закрой\s+задач|create\s+(?:task|card|note)|add\s+(?:task|card|note)|delete|remove|rename|move|reschedule|update\s+card|mark\s+done)\b/i.test(
+  if (opts?.hasMedia && !isGroupCommentIntent(normalized).isComment) {
+    return true;
+  }
+
+  return /(?:^|\s)(?:создай|сделай|закинь|поставь|положи|сохрани|запиши|прикрепи|загрузи|в\s+задач[уи]|добавь\s+(?:карточк\p{L}*|задач\p{L}*|заметк\p{L}*|чек\p{L}*)|удали|сотри|убери|переименуй|перенеси|сдвинь|поменяй|измени|обнови|отметь\s+выполн\p{L}*|закрой\s+задач\p{L}*|create\s+(?:task|card|note)|add\s+(?:task|card|note)|to\s+tasks?|as\s+(?:a\s+)?task|capture|delete|remove|rename|move|reschedule|update\s+card|mark\s+done)(?=$|[^\p{L}\p{N}_])/iu.test(
     normalized
   );
 }
@@ -1104,6 +1307,19 @@ export async function handleGroupMessage(ctx: Context): Promise<void> {
     return;
   }
 
+  // Group rate limit (30 addressed messages per minute per chat_id, never triggered on Privacy Mode ignored chat)
+  const isRateLimited = await checkGroupRateLimit(chatId);
+  if (isRateLimited) {
+    const guessLang = guessLangFromTelegramUser(ctx.from);
+    await ctx.api
+      .sendMessage(chatId, st(guessLang, 'tg.group_rate_limit'), {
+        ...(typeof threadId === 'number' ? { message_thread_id: threadId } : {}),
+        ...(msg.message_id ? { reply_parameters: { message_id: msg.message_id } } : {}),
+      })
+      .catch(() => {});
+    return;
+  }
+
   const guessLang = guessLangFromTelegramUser(ctx.from);
   const acc = await resolveTelegramAccountByTgId(tgUserId);
 
@@ -1141,11 +1357,16 @@ export async function handleGroupMessage(ctx: Context): Promise<void> {
   const userLang = await getUserLang(acc.user_id);
   const rawBody = cmdInfo ? cmdInfo.args : String(msg.text || msg.caption || '');
   const cleanText = stripBotMentionFromText(rawBody, botInfo.username);
+  const replyMsg: any = msg.reply_to_message || null;
+  const replyIsToBot = Boolean(replyMsg && isReplyToBotMessage(msg, botInfo.username, botInfo.id));
+  const hasOtherReply = Boolean(replyMsg && !replyIsToBot);
+  const ownMediaDesc = extractTelegramMediaDescriptor(msg);
+  const replyMediaDesc = hasOtherReply ? extractTelegramMediaDescriptor(replyMsg) : null;
 
   const binding = await getGroupBinding(chatId, threadId);
   const userRooms = await getUserRooms(acc.user_id);
 
-  // Case 2: Personal queries (/tasks, /today, "мои задачи", explicit other room) -> ALWAYS private
+  // Case 2: Personal queries (/tasks, /today, "мои задачи", explicit other room) -> ALWAYS private (never mirrored)
   const personalCheck = isPersonalGroupQuery({
     command,
     cleanText,
@@ -1252,7 +1473,7 @@ export async function handleGroupMessage(ctx: Context): Promise<void> {
     }),
   ]);
 
-  // Case 3a: User has NO access to bound room -> private refusal + "Request access" button
+  // Case 3a: User has NO access to bound room -> private refusal + "Request access" button (never mirrored)
   if (hasAccess !== true) {
     const kb = new InlineKeyboard().text(
       st(userLang, 'tg.btn_request_access'),
@@ -1324,12 +1545,46 @@ export async function handleGroupMessage(ctx: Context): Promise<void> {
       footerPlainText: formatRoomContextLine(roomPath, userLang, matchedRoom?.isInbox),
       replyMarkup: kb,
     });
+    await mirrorGroupExchangeToAgentMessages({
+      roomId: binding.room_id,
+      userId: acc.user_id,
+      userText: `/${command}`,
+      assistantText: res.message,
+    });
     return;
   }
 
+  // Unsupported non-text (sticker, location, contact) with no caption/text
+  if (!cleanText && !command && !hasOtherReply && !ownMediaDesc && isUnsupportedNonTextMessage(msg)) {
+    await sendGroupPrivateReply({
+      api: ctx.api,
+      chatId,
+      threadId,
+      tgUserId,
+      isLinkedUser: true,
+      lang: userLang,
+      text: st(userLang, 'tg.unsupported_message_type'),
+      botUsername: botInfo.username,
+      replyToMessageId: msg.message_id ?? null,
+    });
+    return;
+  }
+
+  const isDirectVoiceOrNote = Boolean(
+    !hasOtherReply && ownMediaDesc && (ownMediaDesc.kind === 'voice' || ownMediaDesc.kind === 'video_note')
+  );
+  const isDirectOtherMedia = Boolean(
+    !hasOtherReply && ownMediaDesc && ownMediaDesc.kind !== 'voice' && ownMediaDesc.kind !== 'video_note'
+  );
+
   // Case 3b: Viewer role -> only questions (public) and comments via add_room_comment (public)
-  if (!canEdit) {
-    if (isViewerWriteAttempt(cleanText, command)) {
+  if (!canEdit && !isDirectVoiceOrNote) {
+    if (
+      isViewerWriteAttempt(cleanText, command, {
+        hasOtherReply,
+        hasMedia: isDirectOtherMedia || Boolean(hasOtherReply && replyMediaDesc),
+      })
+    ) {
       await sendGroupPrivateReply({
         api: ctx.api,
         chatId,
@@ -1367,21 +1622,858 @@ export async function handleGroupMessage(ctx: Context): Promise<void> {
         body: commentIntent.commentBody,
       });
       const kb = buildPublicGroupReplyMarkup({ roomId: binding.room_id, lang: userLang });
-      await ctx.api.sendMessage(
-        chatId,
-        st(userLang, 'tg.group_comment_added', { room: escapeTelegramHtml(roomPath) }),
-        {
-          parse_mode: 'HTML',
-          ...(typeof threadId === 'number' ? { message_thread_id: threadId } : {}),
-          ...(msg.message_id ? { reply_parameters: { message_id: msg.message_id } } : {}),
-          ...(kb ? { reply_markup: kb } : {}),
-        }
-      );
+      const commentDoneText = st(userLang, 'tg.group_comment_added', {
+        room: escapeTelegramHtml(roomPath),
+      });
+      await ctx.api.sendMessage(chatId, commentDoneText, {
+        parse_mode: 'HTML',
+        ...(typeof threadId === 'number' ? { message_thread_id: threadId } : {}),
+        ...(msg.message_id ? { reply_parameters: { message_id: msg.message_id } } : {}),
+        ...(kb ? { reply_markup: kb } : {}),
+      });
+      await mirrorGroupExchangeToAgentMessages({
+        roomId: binding.room_id,
+        userId: acc.user_id,
+        userText: cleanText,
+        assistantText: commentDoneText.replace(/<[^>]+>/g, ''),
+      });
       return;
     }
   }
 
-  // /task <text> check for editor
+  // Shared helper to deliver agent payload publicly or handle private confirmation/choice
+  const deliverGroupAgentOutcome = async (params: {
+    payload: any;
+    originalUserText: string;
+    extraPrependHtml?: string | null;
+    mirrorAttachmentUrl?: string | null;
+    mirrorAttachmentMime?: string | null;
+    mirrorAttachmentDescription?: string | null;
+    suppressPublicSend?: boolean;
+  }): Promise<void> => {
+    const {
+      payload,
+      originalUserText,
+      extraPrependHtml,
+      mirrorAttachmentUrl,
+      mirrorAttachmentMime,
+      mirrorAttachmentDescription,
+    } = params;
+
+    if (!canEdit && payload.writePermissionDenied) {
+      await sendGroupPrivateReply({
+        api: ctx.api,
+        chatId,
+        threadId,
+        tgUserId,
+        isLinkedUser: true,
+        lang: userLang,
+        text: st(userLang, 'tg.group_viewer_no_edit'),
+        botUsername: botInfo.username,
+        replyToMessageId: msg.message_id ?? null,
+      });
+      return;
+    }
+
+    if (payload.pendingConfirmation) {
+      const pending = payload.pendingConfirmation;
+      const questionText = st(userLang, 'confirm.question_buttons', { summary: pending.summary });
+      const kb = new InlineKeyboard()
+        .text(st(userLang, 'tg.btn_confirm_yes'), 'confirm:yes')
+        .text(st(userLang, 'tg.btn_confirm_no'), 'confirm:no');
+
+      const delivery = await sendGroupPrivateReply({
+        api: ctx.api,
+        chatId,
+        threadId,
+        tgUserId,
+        isLinkedUser: true,
+        lang: userLang,
+        text: markdownToTelegramHtml(questionText),
+        parseMode: 'HTML',
+        replyMarkup: kb,
+        botUsername: botInfo.username,
+        replyToMessageId: msg.message_id ?? null,
+      });
+      if (delivery.messageId) {
+        await saveGroupMessageMap({
+          chatId: delivery.chatId,
+          messageId: delivery.messageId,
+          userId: acc.user_id,
+          entityType: 'confirm',
+          roomId: pending.roomId,
+          expiresAt: new Date(Date.now() + GROUP_CONFIRM_TTL_MS).toISOString(),
+          payload: {
+            ...pending,
+            roomPath,
+            originalText: originalUserText,
+            fromGroupChatId: chatId,
+            fromGroupThreadId: threadId,
+            isEphemeral: delivery.delivery === 'ephemeral',
+          },
+        });
+      }
+      return;
+    }
+
+    if (payload.ambiguousChoices && payload.ambiguousChoices.length > 0) {
+      const kb = new InlineKeyboard();
+      payload.ambiguousChoices.slice(0, 3).forEach((choice: any, idx: number) => {
+        kb.text(truncateButtonLabel(choice.title, 44), `choice:${idx}`).row();
+      });
+      kb.text(st(userLang, 'tg.btn_choice_none'), 'choice:none');
+
+      const delivery = await sendGroupPrivateReply({
+        api: ctx.api,
+        chatId,
+        threadId,
+        tgUserId,
+        isLinkedUser: true,
+        lang: userLang,
+        text: markdownToTelegramHtml(payload.reply),
+        parseMode: 'HTML',
+        replyMarkup: kb,
+        botUsername: botInfo.username,
+        replyToMessageId: msg.message_id ?? null,
+      });
+      if (delivery.messageId) {
+        await saveGroupMessageMap({
+          chatId: delivery.chatId,
+          messageId: delivery.messageId,
+          userId: acc.user_id,
+          entityType: 'choice',
+          roomId: binding.room_id,
+          expiresAt: new Date(Date.now() + GROUP_CONFIRM_TTL_MS).toISOString(),
+          payload: {
+            kind: payload.ambiguousKind || 'card',
+            query: payload.ambiguousQuery || '',
+            choices: payload.ambiguousChoices,
+            originalText: originalUserText,
+            roomPath,
+            fromGroupChatId: chatId,
+            fromGroupThreadId: threadId,
+            isEphemeral: delivery.delivery === 'ephemeral',
+          },
+        });
+      }
+      return;
+    }
+
+    const mutated = Boolean(
+      payload.cardCreated ||
+        payload.cardAttached ||
+        payload.cardUpdated ||
+        payload.cardDeleted ||
+        payload.attachmentRemoved ||
+        payload.actionUndone ||
+        payload.actionRedone
+    );
+    const targetCardId = payload.targetCardId || payload.newCardId || payload.cardId || null;
+    const replyMarkup = buildPublicGroupReplyMarkup({
+      roomId: binding.room_id,
+      cardId: targetCardId,
+      mutated,
+      lang: userLang,
+    });
+
+    const footerPlainText = formatRoomContextLine(roomPath, userLang, matchedRoom?.isInbox);
+    let sent: { message_id: number } | null = null;
+    if (extraPrependHtml) {
+      const htmlBody = `${extraPrependHtml}\n\n${markdownToTelegramHtml(payload.reply)}`;
+      const htmlFooter = footerPlainText ? `\n\n<i>${escapeTelegramHtml(footerPlainText)}</i>` : '';
+      const fullHtml = `${htmlBody}${htmlFooter}`.slice(0, 4096);
+      const baseExtra: Record<string, any> = {
+        ...(typeof threadId === 'number' ? { message_thread_id: threadId } : {}),
+        ...(msg.message_id ? { reply_parameters: { message_id: msg.message_id } } : {}),
+        ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+      };
+      sent = await ctx.api
+        .sendMessage(chatId, fullHtml, { parse_mode: 'HTML', ...baseExtra })
+        .catch(() =>
+          ctx.api.sendMessage(
+            chatId,
+            `${payload.reply}\n\n${footerPlainText}`.slice(0, 4096),
+            baseExtra
+          )
+        );
+    } else {
+      sent = await sendPublicGroupReply({
+        ctx,
+        chatId,
+        threadId,
+        replyToMessageId: msg.message_id ?? null,
+        markdownText: payload.reply,
+        footerPlainText,
+        replyMarkup,
+      });
+    }
+
+    if (sent && mutated) {
+      await saveGroupMessageMap({
+        chatId,
+        messageId: sent.message_id,
+        userId: acc.user_id,
+        entityType: 'action',
+        entityId: targetCardId,
+        roomId: binding.room_id,
+        payload: {
+          userId: acc.user_id,
+          roomId: binding.room_id,
+          cardId: targetCardId,
+        },
+      });
+    }
+
+    await mirrorGroupExchangeToAgentMessages({
+      roomId: binding.room_id,
+      userId: acc.user_id,
+      userText: originalUserText,
+      assistantText: payload.reply,
+      attachmentUrl: mirrorAttachmentUrl,
+      attachmentContentType: mirrorAttachmentMime,
+      attachmentDescription: mirrorAttachmentDescription,
+    });
+  };
+
+  // Case 4: Reply-capture of another user's message ("@bot в задачи" / "/task" replying to non-bot message)
+  if (hasOtherReply && replyMsg) {
+    await ctx.api.sendChatAction(chatId, 'typing').catch(() => {});
+    const userTimezone = await getUserTimezone(acc.user_id);
+    const attribution = formatGroupReplyAuthorAttribution(replyMsg, userTimezone, userLang);
+    const rawCapturedText = String(replyMsg.text || replyMsg.caption || '').trim();
+    const captureMediaDesc: TelegramMediaDescriptor | null = replyMediaDesc || ownMediaDesc;
+
+    let downloadedCapture: {
+      desc: TelegramMediaDescriptor;
+      buffer: Buffer;
+      cleanBase64: string;
+    } | null = null;
+    let capturedVoiceTranscript: string | null = null;
+
+    if (captureMediaDesc) {
+      if (
+        typeof captureMediaDesc.fileSize === 'number' &&
+        captureMediaDesc.fileSize > MAX_TELEGRAM_DOWNLOAD_BYTES
+      ) {
+        await sendGroupPrivateReply({
+          api: ctx.api,
+          chatId,
+          threadId,
+          tgUserId,
+          isLinkedUser: true,
+          lang: userLang,
+          text: st(userLang, 'tg.file_too_large'),
+          botUsername: botInfo.username,
+          replyToMessageId: msg.message_id ?? null,
+        });
+        return;
+      }
+
+      try {
+        const downloaded = await downloadTelegramFile(captureMediaDesc.fileId, {
+          knownFileSize: captureMediaDesc.fileSize,
+        });
+        const cleanBase64 = downloaded.buffer.toString('base64');
+        downloadedCapture = {
+          desc: captureMediaDesc,
+          buffer: downloaded.buffer,
+          cleanBase64,
+        };
+
+        if (captureMediaDesc.kind === 'voice' || captureMediaDesc.kind === 'video_note') {
+          const transcript = await transcribeVoiceMessage(cleanBase64, captureMediaDesc.mimeType, {
+            durationSec: captureMediaDesc.durationSec,
+            userId: acc.user_id,
+            roomId: binding.room_id,
+            channel: 'telegram',
+          });
+          if (transcript?.trim()) {
+            capturedVoiceTranscript = transcript.trim();
+          }
+        }
+      } catch (err: any) {
+        if (err instanceof TelegramFileTooLargeError) {
+          await sendGroupPrivateReply({
+            api: ctx.api,
+            chatId,
+            threadId,
+            tgUserId,
+            isLinkedUser: true,
+            lang: userLang,
+            text: st(userLang, 'tg.file_too_large'),
+            botUsername: botInfo.username,
+            replyToMessageId: msg.message_id ?? null,
+          });
+          return;
+        }
+        throw err;
+      }
+    }
+
+    const capturedParts = [rawCapturedText, capturedVoiceTranscript].filter(Boolean);
+    const capturedFullText =
+      capturedParts.join('\n\n').trim() ||
+      (captureMediaDesc ? `[${captureMediaDesc.fileName}]` : '');
+
+    if (!capturedFullText && !downloadedCapture) {
+      // Nothing meaningful to capture -> fall back to regular text turn if user typed something
+      if (!cleanText) return;
+    } else {
+      let userInstruction = cleanText;
+      if (command === 'task') {
+        userInstruction =
+          cleanText && !isCaptureOnlyPhrase(cleanText)
+            ? userLang === 'ru'
+              ? `Создай задачу в текущей комнате: ${cleanText}`
+              : `Create a task in the current room: ${cleanText}`
+            : st(userLang, 'tg.group_capture_default_instruction');
+      } else if (!cleanText || isCaptureOnlyPhrase(cleanText)) {
+        userInstruction = st(userLang, 'tg.group_capture_default_instruction');
+      }
+
+      const wrappedPrompt = wrapUntrustedForwardText({
+        attribution,
+        text: capturedFullText,
+        userNote: userInstruction,
+      });
+
+      const agentRes = await runRoomAgentTurn({
+        user: { id: acc.user_id },
+        roomId: binding.room_id,
+        message: wrappedPrompt,
+        channel: 'telegram',
+        userTimezone,
+        dmPersonalMode: false,
+        skipAgentMessagesPersistence: true,
+        dmHistoryOverride: [],
+        forwardedUntrusted: true,
+        telegramConfirmButtons: true,
+      });
+
+      const payload = agentRes.payload;
+      const mirrorUserLabel = `[Telegram · ${attribution}]\n${cleanText || st(userLang, 'tg.group_capture_short_label')}${capturedFullText ? `\n> ${capturedFullText.slice(0, 600)}` : ''}`;
+
+      // If permission denied or pendingConfirmation / ambiguousChoices, handle BEFORE uploading any attachment
+      if ((!canEdit && payload.writePermissionDenied) || payload.pendingConfirmation || (payload.ambiguousChoices && payload.ambiguousChoices.length > 0)) {
+        await deliverGroupAgentOutcome({
+          payload,
+          originalUserText: mirrorUserLabel,
+        });
+        return;
+      }
+
+      let mirrorAttachmentUrl: string | null = null;
+      const mirrorAttachmentMime: string | null = downloadedCapture?.desc.mimeType || null;
+      let mirrorAttachmentDesc: string | null = capturedVoiceTranscript || null;
+
+      if (downloadedCapture && canEdit) {
+        let targetCardId = payload.newCardId || payload.targetCardId || payload.cardId || null;
+        if (targetCardId) {
+          try {
+            const upRes = await uploadCardAttachmentBuffer({
+              userId: acc.user_id,
+              supabase,
+              lang: userLang,
+              channel: 'telegram',
+              cardId: targetCardId,
+              buffer: downloadedCapture.buffer,
+              cleanBase64: downloadedCapture.cleanBase64,
+              fileName: downloadedCapture.desc.fileName,
+              contentType: downloadedCapture.desc.mimeType,
+              initialDescription: capturedVoiceTranscript || undefined,
+              durationSec: downloadedCapture.desc.durationSec,
+            });
+            if (upRes.backgroundPromise) {
+              await upRes.backgroundPromise.catch(() => {});
+            }
+            mirrorAttachmentUrl = upRes.payload?.url || null;
+          } catch (attachErr: any) {
+            console.warn('Group reply-capture attachment upload failed:', attachErr?.message || attachErr);
+          }
+        } else {
+          // Fallback: if agent didn't return a card ID for media capture, create card with attachment directly
+          try {
+            const uploaded = await uploadBufferToRoomStorage({
+              roomId: binding.room_id,
+              buffer: downloadedCapture.buffer,
+              fileName: downloadedCapture.desc.fileName,
+              mimeType: downloadedCapture.desc.mimeType,
+            });
+            const baseName =
+              downloadedCapture.desc.fileName.replace(/\.[^/.]+$/, '').trim() ||
+              st(userLang, 'action.unnamed_card');
+            const nextPos = await getNextRightmostCardPosition(supabase, binding.room_id);
+            const { data: rpcRes } = await supabase.rpc('create_media_cards', {
+              target_room_id: binding.room_id,
+              requesting_user_id: acc.user_id,
+              files: [
+                {
+                  url: uploaded.publicUrl,
+                  storage_path: uploaded.storagePath,
+                  content_type: downloadedCapture.desc.mimeType,
+                  name: baseName,
+                },
+              ],
+              p_x: nextPos.x,
+              p_y: nextPos.y,
+              p_sticker_id: null,
+            });
+            const extracted = extractCreateMediaCardsResult(rpcRes);
+            if (extracted.firstCardId) {
+              targetCardId = extracted.firstCardId;
+              payload.cardCreated = true;
+              payload.newCardId = targetCardId;
+              payload.targetCardId = targetCardId;
+              await supabase
+                .from('cards')
+                .update({
+                  type: 'task',
+                  status: 'todo',
+                  body: `${attribution}\n\n${capturedFullText}`.trim(),
+                })
+                .eq('id', targetCardId);
+              mirrorAttachmentUrl = uploaded.publicUrl;
+              if (capturedVoiceTranscript) {
+                mirrorAttachmentDesc = capturedVoiceTranscript;
+              }
+            }
+          } catch (fallbackErr: any) {
+            console.warn('Group reply-capture fallback media card failed:', fallbackErr?.message || fallbackErr);
+          }
+        }
+      }
+
+      await deliverGroupAgentOutcome({
+        payload,
+        originalUserText: mirrorUserLabel,
+        mirrorAttachmentUrl,
+        mirrorAttachmentMime,
+        mirrorAttachmentDescription: mirrorAttachmentDesc,
+      });
+      return;
+    }
+  }
+
+  // Case 5: Direct voice / video_note in bound group
+  if (isDirectVoiceOrNote && ownMediaDesc) {
+    if (
+      typeof ownMediaDesc.fileSize === 'number' &&
+      ownMediaDesc.fileSize > MAX_TELEGRAM_DOWNLOAD_BYTES
+    ) {
+      await sendGroupPrivateReply({
+        api: ctx.api,
+        chatId,
+        threadId,
+        tgUserId,
+        isLinkedUser: true,
+        lang: userLang,
+        text: st(userLang, 'tg.file_too_large'),
+        botUsername: botInfo.username,
+        replyToMessageId: msg.message_id ?? null,
+      });
+      return;
+    }
+
+    await ctx.api.sendChatAction(chatId, 'typing').catch(() => {});
+    let downloaded: { buffer: Buffer; filePath: string; fileSize: number };
+    try {
+      downloaded = await downloadTelegramFile(ownMediaDesc.fileId, {
+        knownFileSize: ownMediaDesc.fileSize,
+      });
+    } catch (err: any) {
+      if (err instanceof TelegramFileTooLargeError) {
+        await sendGroupPrivateReply({
+          api: ctx.api,
+          chatId,
+          threadId,
+          tgUserId,
+          isLinkedUser: true,
+          lang: userLang,
+          text: st(userLang, 'tg.file_too_large'),
+          botUsername: botInfo.username,
+          replyToMessageId: msg.message_id ?? null,
+        });
+        return;
+      }
+      throw err;
+    }
+
+    const cleanBase64 = downloaded.buffer.toString('base64');
+    const transcript = await transcribeVoiceMessage(cleanBase64, ownMediaDesc.mimeType, {
+      durationSec: ownMediaDesc.durationSec,
+      userId: acc.user_id,
+      roomId: binding.room_id,
+      channel: 'telegram',
+    });
+    const cleanTranscript = (transcript || '').trim();
+    if (!cleanTranscript) {
+      await sendGroupPrivateReply({
+        api: ctx.api,
+        chatId,
+        threadId,
+        tgUserId,
+        isLinkedUser: true,
+        lang: userLang,
+        text: st(userLang, 'tg.voice_empty'),
+        botUsername: botInfo.username,
+        replyToMessageId: msg.message_id ?? null,
+      });
+      return;
+    }
+
+    const voicePersonal = isPersonalGroupQuery({
+      cleanText: cleanTranscript,
+      boundRoomId: binding.room_id,
+      userRooms,
+    });
+    if (voicePersonal.isPersonal) {
+      const dmTurn = await runTelegramDmTurn({
+        tgAccount: acc,
+        userId: acc.user_id,
+        chatId: tgUserId,
+        messageText: cleanTranscript,
+        forcedRoomId: voicePersonal.targetOtherRoomId ?? null,
+        skipUserMessagePersist: false,
+        isVoiceInput: true,
+        lang: userLang,
+      });
+      const kb = buildPublicGroupReplyMarkup({
+        roomId: dmTurn.effectiveRoomId || acc.focus_room_id || '',
+        cardId: dmTurn.effectiveCardId,
+        mutated: dmTurn.mutated,
+        lang: userLang,
+      });
+      const footerLine = dmTurn.effectiveRoomId
+        ? formatRoomContextLine(dmTurn.effectiveRoomPath, userLang, dmTurn.isInbox)
+        : null;
+      const htmlBody = `<blockquote expandable>🎙 ${escapeTelegramHtml(cleanTranscript)}</blockquote>\n\n${markdownToTelegramHtml(dmTurn.reply)}`;
+      const fullHtml = footerLine
+        ? `${htmlBody}\n\n<i>${escapeTelegramHtml(footerLine)}</i>`
+        : htmlBody;
+      await sendGroupPrivateReply({
+        api: ctx.api,
+        chatId,
+        threadId,
+        tgUserId,
+        isLinkedUser: true,
+        lang: userLang,
+        text: fullHtml,
+        parseMode: 'HTML',
+        replyMarkup: kb,
+        botUsername: botInfo.username,
+        replyToMessageId: msg.message_id ?? null,
+      });
+      return;
+    }
+
+    if (!canEdit) {
+      if (isViewerWriteAttempt(cleanTranscript, command)) {
+        await sendGroupPrivateReply({
+          api: ctx.api,
+          chatId,
+          threadId,
+          tgUserId,
+          isLinkedUser: true,
+          lang: userLang,
+          text: st(userLang, 'tg.group_viewer_no_edit'),
+          botUsername: botInfo.username,
+          replyToMessageId: msg.message_id ?? null,
+        });
+        return;
+      }
+
+      const commentIntent = isGroupCommentIntent(cleanTranscript);
+      if (commentIntent.isComment && commentIntent.commentBody) {
+        await addRoomCommentServer({
+          userId: acc.user_id,
+          roomId: binding.room_id,
+          body: commentIntent.commentBody,
+        });
+        const kb = buildPublicGroupReplyMarkup({ roomId: binding.room_id, lang: userLang });
+        const commentDoneText = st(userLang, 'tg.group_comment_added', {
+          room: escapeTelegramHtml(roomPath),
+        });
+        await ctx.api.sendMessage(
+          chatId,
+          `<blockquote expandable>🎙 ${escapeTelegramHtml(cleanTranscript)}</blockquote>\n\n${commentDoneText}`,
+          {
+            parse_mode: 'HTML',
+            ...(typeof threadId === 'number' ? { message_thread_id: threadId } : {}),
+            ...(msg.message_id ? { reply_parameters: { message_id: msg.message_id } } : {}),
+            ...(kb ? { reply_markup: kb } : {}),
+          }
+        );
+        await mirrorGroupExchangeToAgentMessages({
+          roomId: binding.room_id,
+          userId: acc.user_id,
+          userText: cleanTranscript,
+          assistantText: commentDoneText.replace(/<[^>]+>/g, ''),
+        });
+        return;
+      }
+    }
+
+    const userTimezone = await getUserTimezone(acc.user_id);
+    const agentRes = await runRoomAgentTurn({
+      user: { id: acc.user_id },
+      roomId: binding.room_id,
+      message: cleanTranscript,
+      channel: 'telegram',
+      userTimezone,
+      dmPersonalMode: false,
+      skipAgentMessagesPersistence: true,
+      dmHistoryOverride: [],
+      isVoiceInput: true,
+      telegramConfirmButtons: true,
+    });
+
+    const payload = agentRes.payload;
+    let voiceAttachmentUrl: string | null = null;
+    if (canEdit && payload.cardCreated && payload.newCardId) {
+      try {
+        const upRes = await uploadCardAttachmentBuffer({
+          userId: acc.user_id,
+          supabase,
+          lang: userLang,
+          channel: 'telegram',
+          cardId: payload.newCardId,
+          buffer: downloaded.buffer,
+          cleanBase64,
+          fileName: ownMediaDesc.fileName,
+          contentType: ownMediaDesc.mimeType,
+          initialDescription: cleanTranscript,
+          durationSec: ownMediaDesc.durationSec,
+        });
+        voiceAttachmentUrl = upRes.payload?.url || null;
+      } catch (attachErr: any) {
+        console.warn('Group voice attachment upload failed:', attachErr?.message || attachErr);
+      }
+    }
+
+    const transcriptHtml = `<blockquote expandable>🎙 ${escapeTelegramHtml(cleanTranscript)}</blockquote>`;
+    await deliverGroupAgentOutcome({
+      payload,
+      originalUserText: cleanTranscript,
+      extraPrependHtml: transcriptHtml,
+      mirrorAttachmentUrl: voiceAttachmentUrl,
+      mirrorAttachmentMime: voiceAttachmentUrl ? ownMediaDesc.mimeType : null,
+      mirrorAttachmentDescription: voiceAttachmentUrl ? cleanTranscript : null,
+    });
+    return;
+  }
+
+  // Case 6: Direct photo / document / video / audio with @bot or /task in bound group (Editor/Owner only)
+  if (isDirectOtherMedia && ownMediaDesc) {
+    if (
+      typeof ownMediaDesc.fileSize === 'number' &&
+      ownMediaDesc.fileSize > MAX_TELEGRAM_DOWNLOAD_BYTES
+    ) {
+      await sendGroupPrivateReply({
+        api: ctx.api,
+        chatId,
+        threadId,
+        tgUserId,
+        isLinkedUser: true,
+        lang: userLang,
+        text: st(userLang, 'tg.file_too_large'),
+        botUsername: botInfo.username,
+        replyToMessageId: msg.message_id ?? null,
+      });
+      return;
+    }
+
+    await ctx.api.sendChatAction(chatId, 'typing').catch(() => {});
+    let downloaded: { buffer: Buffer; filePath: string; fileSize: number };
+    try {
+      downloaded = await downloadTelegramFile(ownMediaDesc.fileId, {
+        knownFileSize: ownMediaDesc.fileSize,
+      });
+    } catch (err: any) {
+      if (err instanceof TelegramFileTooLargeError) {
+        await sendGroupPrivateReply({
+          api: ctx.api,
+          chatId,
+          threadId,
+          tgUserId,
+          isLinkedUser: true,
+          lang: userLang,
+          text: st(userLang, 'tg.file_too_large'),
+          botUsername: botInfo.username,
+          replyToMessageId: msg.message_id ?? null,
+        });
+        return;
+      }
+      throw err;
+    }
+
+    const cleanBase64 = downloaded.buffer.toString('base64');
+    const intent = parseMediaCaptionIntent(cleanText);
+    const uploaded = await uploadBufferToRoomStorage({
+      roomId: binding.room_id,
+      buffer: downloaded.buffer,
+      fileName: ownMediaDesc.fileName,
+      mimeType: ownMediaDesc.mimeType,
+    });
+
+    const baseName =
+      ownMediaDesc.fileName.replace(/\.[^/.]+$/, '').trim() || st(userLang, 'action.unnamed_card');
+    const nextPos = await getNextRightmostCardPosition(supabase, binding.room_id);
+    const { data: rpcRes, error: rpcErr } = await supabase.rpc('create_media_cards', {
+      target_room_id: binding.room_id,
+      requesting_user_id: acc.user_id,
+      files: [
+        {
+          url: uploaded.publicUrl,
+          storage_path: uploaded.storagePath,
+          content_type: ownMediaDesc.mimeType,
+          name: baseName,
+        },
+      ],
+      p_x: nextPos.x,
+      p_y: nextPos.y,
+      p_sticker_id: null,
+    });
+
+    if (rpcErr) {
+      throw new Error(rpcErr.message);
+    }
+
+    const extracted = extractCreateMediaCardsResult(rpcRes);
+    const newCardId = extracted.firstCardId;
+    if (!newCardId) {
+      throw new Error('create_media_cards returned no card id');
+    }
+
+    if (intent.asTask || command === 'task') {
+      await supabase
+        .from('cards')
+        .update({ type: 'task', status: 'todo' })
+        .eq('id', newCardId);
+    }
+
+    let attId: string | null = extracted.firstAttachmentId;
+    if (!attId) {
+      try {
+        const { data: attRow } = await supabase
+          .from('attachments')
+          .select('id')
+          .eq('card_id', newCardId)
+          .is('deleted_at', null)
+          .order('created_at', { ascending: false })
+          .limit(1)
+          .maybeSingle();
+        attId = attRow?.id || null;
+      } catch {}
+    }
+
+    let aiDescription: string | null = null;
+    let aiTitle: string | null = null;
+    try {
+      const aiRes = await describeAttachmentWithTitle(cleanBase64, ownMediaDesc.mimeType, {
+        userId: acc.user_id,
+        roomId: binding.room_id,
+        channel: 'telegram',
+        attachmentId: attId || undefined,
+        fileName: ownMediaDesc.fileName,
+        fileSize: downloaded.buffer.length,
+        includeTitle: true,
+        userComment: intent.userComment,
+        lang: userLang,
+      });
+      aiDescription = aiRes?.description ?? null;
+      aiTitle = aiRes?.title ?? null;
+    } catch (aiErr: any) {
+      console.warn('Group media AI describe failed:', aiErr?.message || aiErr);
+    }
+
+    const finalDesc =
+      truncateDescriptionAt300(aiDescription || intent.userComment, 300) || null;
+    if (attId) {
+      try {
+        await supabase
+          .from('attachments')
+          .update(finalDesc ? { description: finalDesc, is_processing: false } : { is_processing: false })
+          .eq('id', attId);
+      } catch {}
+    }
+
+    let finalTitle = baseName;
+    const suggestedTitle =
+      aiTitle || (intent.userComment ? cleanSmartCardTitle(intent.userComment.slice(0, 60)) : null);
+    try {
+      const renamed: unknown = await maybeRenameCardFromAttachment(
+        supabase,
+        newCardId,
+        baseName,
+        suggestedTitle
+      );
+      if (typeof renamed === 'string' && renamed.trim()) {
+        finalTitle = renamed.trim();
+      } else if (renamed === true && suggestedTitle) {
+        finalTitle = suggestedTitle;
+      }
+    } catch {}
+
+    try {
+      await updateCardEmbedding(newCardId, {
+        userId: acc.user_id,
+        roomId: binding.room_id,
+        channel: 'telegram',
+      });
+    } catch {}
+
+    let finalPayload: any = {
+      reply: st(userLang, 'tg.group_media_task_created', { title: finalTitle }),
+      cardCreated: true,
+      newCardId,
+      targetCardId: newCardId,
+      cardId: newCardId,
+    };
+
+    const followUpInstruction =
+      command === 'task' && cleanText
+        ? userLang === 'ru'
+          ? `Сделай эту карточку задачей: ${cleanText}`
+          : `Make this card a task: ${cleanText}`
+        : intent.hasAgentQuestionOrCommand
+        ? intent.cleanInstructionText
+        : '';
+
+    if (followUpInstruction) {
+      const userTimezone = await getUserTimezone(acc.user_id);
+      const agentRes = await runRoomAgentTurn({
+        user: { id: acc.user_id },
+        roomId: binding.room_id,
+        message: followUpInstruction,
+        channel: 'telegram',
+        userTimezone,
+        dmPersonalMode: false,
+        skipAgentMessagesPersistence: true,
+        dmHistoryOverride: [],
+        focusedCardId: newCardId,
+        attachmentAlreadyInFocusedCard: true,
+        attachedFilesCount: 1,
+        telegramConfirmButtons: true,
+      });
+      finalPayload = {
+        ...agentRes.payload,
+        cardCreated: true,
+        newCardId: agentRes.payload.newCardId || newCardId,
+        targetCardId: agentRes.payload.targetCardId || newCardId,
+      };
+    }
+
+    await deliverGroupAgentOutcome({
+      payload: finalPayload,
+      originalUserText: cleanText || ownMediaDesc.fileName,
+      mirrorAttachmentUrl: uploaded.publicUrl,
+      mirrorAttachmentMime: ownMediaDesc.mimeType,
+      mirrorAttachmentDescription: finalDesc,
+    });
+    return;
+  }
+
+  // Case 7: Regular text / /task in bound group
   let agentPrompt = cleanText;
   if (command === 'task') {
     if (!cleanText) {
@@ -1410,7 +2502,8 @@ export async function handleGroupMessage(ctx: Context): Promise<void> {
   await ctx.api.sendChatAction(chatId, 'typing').catch(() => {});
   const userTimezone = await getUserTimezone(acc.user_id);
 
-  // Step 2.1: keep skipAgentMessagesPersistence: true (agent_messages mirroring is Step 2.2)
+  // Keep skipAgentMessagesPersistence: true so permission checks / confirmations stay private;
+  // public responses are mirrored cleanly via mirrorGroupExchangeToAgentMessages.
   const agentRes = await runRoomAgentTurn({
     user: { id: acc.user_id },
     roomId: binding.room_id,
@@ -1423,150 +2516,11 @@ export async function handleGroupMessage(ctx: Context): Promise<void> {
     telegramConfirmButtons: true,
   });
 
-  const payload = agentRes.payload;
-
-  // If viewer somehow slipped through regex and Gemini attempted a write tool -> refuse privately
-  if (!canEdit && payload.writePermissionDenied) {
-    await sendGroupPrivateReply({
-      api: ctx.api,
-      chatId,
-      threadId,
-      tgUserId,
-      isLinkedUser: true,
-      lang: userLang,
-      text: st(userLang, 'tg.group_viewer_no_edit'),
-      botUsername: botInfo.username,
-      replyToMessageId: msg.message_id ?? null,
-    });
-    return;
-  }
-
-  // Dangerous confirmation -> strictly via sendGroupPrivateReply
-  if (payload.pendingConfirmation) {
-    const pending = payload.pendingConfirmation;
-    const questionText = st(userLang, 'confirm.question_buttons', { summary: pending.summary });
-    const kb = new InlineKeyboard()
-      .text(st(userLang, 'tg.btn_confirm_yes'), 'confirm:yes')
-      .text(st(userLang, 'tg.btn_confirm_no'), 'confirm:no');
-
-    const delivery = await sendGroupPrivateReply({
-      api: ctx.api,
-      chatId,
-      threadId,
-      tgUserId,
-      isLinkedUser: true,
-      lang: userLang,
-      text: markdownToTelegramHtml(questionText),
-      parseMode: 'HTML',
-      replyMarkup: kb,
-      botUsername: botInfo.username,
-      replyToMessageId: msg.message_id ?? null,
-    });
-    if (delivery.messageId) {
-      await saveGroupMessageMap({
-        chatId: delivery.chatId,
-        messageId: delivery.messageId,
-        userId: acc.user_id,
-        entityType: 'confirm',
-        roomId: pending.roomId,
-        expiresAt: new Date(Date.now() + GROUP_CONFIRM_TTL_MS).toISOString(),
-        payload: {
-          ...pending,
-          roomPath,
-          fromGroupChatId: chatId,
-          fromGroupThreadId: threadId,
-          isEphemeral: delivery.delivery === 'ephemeral',
-        },
-      });
-    }
-    return;
-  }
-
-  // Ambiguous choices -> strictly via sendGroupPrivateReply
-  if (payload.ambiguousChoices && payload.ambiguousChoices.length > 0) {
-    const kb = new InlineKeyboard();
-    payload.ambiguousChoices.slice(0, 3).forEach((choice, idx) => {
-      kb.text(truncateButtonLabel(choice.title, 44), `choice:${idx}`).row();
-    });
-    kb.text(st(userLang, 'tg.btn_choice_none'), 'choice:none');
-
-    const delivery = await sendGroupPrivateReply({
-      api: ctx.api,
-      chatId,
-      threadId,
-      tgUserId,
-      isLinkedUser: true,
-      lang: userLang,
-      text: markdownToTelegramHtml(payload.reply),
-      parseMode: 'HTML',
-      replyMarkup: kb,
-      botUsername: botInfo.username,
-      replyToMessageId: msg.message_id ?? null,
-    });
-    if (delivery.messageId) {
-      await saveGroupMessageMap({
-        chatId: delivery.chatId,
-        messageId: delivery.messageId,
-        userId: acc.user_id,
-        entityType: 'choice',
-        roomId: binding.room_id,
-        expiresAt: new Date(Date.now() + GROUP_CONFIRM_TTL_MS).toISOString(),
-        payload: {
-          kind: payload.ambiguousKind || 'card',
-          query: payload.ambiguousQuery || '',
-          choices: payload.ambiguousChoices,
-          originalText: agentPrompt,
-          fromGroupChatId: chatId,
-          fromGroupThreadId: threadId,
-          isEphemeral: delivery.delivery === 'ephemeral',
-        },
-      });
-    }
-    return;
-  }
-
-  const mutated = Boolean(
-    payload.cardCreated ||
-      payload.cardAttached ||
-      payload.cardUpdated ||
-      payload.cardDeleted ||
-      payload.attachmentRemoved ||
-      payload.actionUndone ||
-      payload.actionRedone
-  );
-  const targetCardId = payload.targetCardId || payload.newCardId || payload.cardId || null;
-  const replyMarkup = buildPublicGroupReplyMarkup({
-    roomId: binding.room_id,
-    cardId: targetCardId,
-    mutated,
-    lang: userLang,
+  await deliverGroupAgentOutcome({
+    payload: agentRes.payload,
+    originalUserText: cleanText || agentPrompt,
   });
-
-  const sent = await sendPublicGroupReply({
-    ctx,
-    chatId,
-    threadId,
-    replyToMessageId: msg.message_id ?? null,
-    markdownText: payload.reply,
-    footerPlainText: formatRoomContextLine(roomPath, userLang, matchedRoom?.isInbox),
-    replyMarkup,
-  });
-
-  if (sent && mutated) {
-    await saveGroupMessageMap({
-      chatId,
-      messageId: sent.message_id,
-      userId: acc.user_id,
-      entityType: 'action',
-      entityId: targetCardId,
-      roomId: binding.room_id,
-      payload: {
-        userId: acc.user_id,
-        roomId: binding.room_id,
-        cardId: targetCardId,
-      },
-    });
-  }
 }
 
 export { serializeTelegramReplyMarkup };
+

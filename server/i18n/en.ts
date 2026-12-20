@@ -725,7 +725,7 @@ export const en: TranslationDict = {
 
   // Telegram Bot (Stage 2, step 2.1 — groups, forum topics, ephemeral replies, access requests)
   'tg.group_bot_added_welcome': 'Hi! I am the SimpleTeam bot.\n\nLink this group (or forum topic) to a room: /link',
-  'tg.group_help': '🤖 <b>SimpleTeam in groups</b>\n\n• <code>/link</code> — link this group or forum topic to a room\n• <code>/unlink</code> — unlink this group/topic\n• <code>/task ...</code> or mention <code>@{{bot}}</code> — create a task or ask about the linked room\n• <code>/tasks</code>, <code>/today</code> — your personal tasks (sent privately)\n• <code>/undo</code>, <code>/redo</code> — undo or redo the last action in the room',
+  'tg.group_help': '🤖 <b>SimpleTeam in groups</b>\n\n• <code>/link</code> — link this group or forum topic to a room\n• <code>/unlink</code> — unlink this group/topic\n• <code>/task ...</code> or mention <code>@{{bot}}</code> — create a task or ask about the linked room (supports voice & files)\n• Reply to another member’s message with <code>@{{bot}} to tasks</code> — convert it into a task with attachments\n• <code>/tasks</code>, <code>/today</code> — your personal tasks (sent privately)\n• <code>/undo</code>, <code>/redo</code> — undo or redo the last action in the room',
   'tg.group_replied_in_dm': 'Replied in DM.',
   'tg.group_neutral_unlinked': 'Open the bot in DM to link your account or receive a private reply.',
   'tg.group_unlinked_private': 'Your Telegram account is not linked to SimpleTeam yet. Open the bot in DM and link it from your profile.',
@@ -753,4 +753,10 @@ export const en: TranslationDict = {
   'tg.group_comment_added': '💬 Comment added to room “<b>{{room}}</b>”.',
   'tg.group_comment_empty': 'Please include the comment text.',
   'tg.group_task_usage': 'Please specify task text after /task, e.g.: <code>/task Prepare report by Friday</code>',
+  'tg.group_rate_limit': 'Too many requests in this group (limit is 30 per minute). Please wait a moment and try again.',
+  'tg.group_reply_author_meta': 'Message from {{author}}, {{date}}',
+  'tg.group_reply_author_meta_no_date': 'Message from {{author}}',
+  'tg.group_capture_default_instruction': 'Create a task in the current room from this message (preserve the original author in the card body).',
+  'tg.group_capture_short_label': 'Capture message to task',
+  'tg.group_media_task_created': '✅ Created task “{{title}}” with attached file.',
 };

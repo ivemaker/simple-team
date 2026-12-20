@@ -4,20 +4,26 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const {
   mockGetSupabaseAdmin,
+  mockRequireOwnerAdmin,
   mockProcessTelegramUpdate,
   mockFlushTelegramOutbox,
   mockCleanupOldUpdates,
+  mockCallTelegramApi,
+  mockSyncTelegramBotCommands,
 } = vi.hoisted(() => ({
   mockGetSupabaseAdmin: vi.fn(),
+  mockRequireOwnerAdmin: vi.fn(),
   mockProcessTelegramUpdate: vi.fn(),
   mockFlushTelegramOutbox: vi.fn(),
   mockCleanupOldUpdates: vi.fn(),
+  mockCallTelegramApi: vi.fn(),
+  mockSyncTelegramBotCommands: vi.fn(),
 }));
 
 vi.mock('../supabase', () => ({
   getSupabaseAdmin: mockGetSupabaseAdmin,
   requireUser: vi.fn(),
-  requireOwnerAdmin: vi.fn(),
+  requireOwnerAdmin: mockRequireOwnerAdmin,
 }));
 
 vi.mock('../telegram/bot', () => ({
@@ -31,8 +37,9 @@ vi.mock('../telegram/outbox', () => ({
 }));
 
 vi.mock('../telegram/rawApi', () => ({
-  callTelegramApi: vi.fn(),
+  callTelegramApi: mockCallTelegramApi,
   getBotInfoCached: vi.fn(),
+  syncTelegramBotCommands: mockSyncTelegramBotCommands,
 }));
 
 import { createTelegramRouter } from '../telegram/routes';
@@ -289,4 +296,38 @@ describe('Telegram Webhook & Flush Routes', () => {
       )
     ).toBe(true);
   });
+
+  it('POST /api/admin/telegram/webhook includes my_chat_member in allowed_updates and invokes syncTelegramBotCommands', async () => {
+    process.env.TELEGRAM_BOT_TOKEN = 'bot-token';
+    mockRequireOwnerAdmin.mockResolvedValue({ id: 'owner-1', email: 'owner@example.com' });
+    mockCallTelegramApi.mockImplementation(async (method: string) => {
+      if (method === 'setWebhook') return true;
+      if (method === 'getWebhookInfo') return { url: 'https://app.example.com/api/telegram/webhook' };
+      return null;
+    });
+    mockSyncTelegramBotCommands.mockResolvedValue({
+      ok: true,
+      privateOk: true,
+      groupOk: true,
+      usedEphemeralFallback: false,
+      errors: [],
+    });
+
+    const app = buildTestApp();
+    const res = await request(app)
+      .post('/api/admin/telegram/webhook')
+      .send({ url: 'https://app.example.com/api/telegram/webhook' });
+
+    expect(res.status).toBe(200);
+    expect(mockCallTelegramApi).toHaveBeenCalledWith(
+      'setWebhook',
+      expect.objectContaining({
+        url: 'https://app.example.com/api/telegram/webhook',
+        allowed_updates: expect.arrayContaining(['message', 'edited_message', 'callback_query', 'my_chat_member']),
+      })
+    );
+    expect(mockSyncTelegramBotCommands).toHaveBeenCalledTimes(1);
+    expect(res.body.commandsSync?.ok).toBe(true);
+  });
 });
+

@@ -5,17 +5,27 @@ const {
   mockGetUserLang,
   mockCallTelegramApi,
   mockGetBotInfoCached,
+  mockDownloadTelegramFile,
   mockRunRoomAgentTurn,
   mockExecuteConfirmedAgentAction,
   mockEnsureUserInboxRoom,
+  mockTranscribeVoiceMessage,
+  mockUploadCardAttachmentBuffer,
+  mockDescribeAttachmentWithTitle,
+  mockMaybeRenameCardFromAttachment,
 } = vi.hoisted(() => ({
   mockGetSupabaseAdmin: vi.fn(),
   mockGetUserLang: vi.fn(),
   mockCallTelegramApi: vi.fn(),
   mockGetBotInfoCached: vi.fn(),
+  mockDownloadTelegramFile: vi.fn(),
   mockRunRoomAgentTurn: vi.fn(),
   mockExecuteConfirmedAgentAction: vi.fn(),
   mockEnsureUserInboxRoom: vi.fn(),
+  mockTranscribeVoiceMessage: vi.fn(),
+  mockUploadCardAttachmentBuffer: vi.fn(),
+  mockDescribeAttachmentWithTitle: vi.fn(),
+  mockMaybeRenameCardFromAttachment: vi.fn(),
 }));
 
 vi.mock('../supabase', () => ({
@@ -32,6 +42,7 @@ vi.mock('../telegram/rawApi', async (importOriginal) => {
     ...actual,
     callTelegramApi: mockCallTelegramApi,
     getBotInfoCached: mockGetBotInfoCached,
+    downloadTelegramFile: mockDownloadTelegramFile,
     sendMessageDraftSafe: vi.fn().mockResolvedValue(true),
   };
 });
@@ -39,6 +50,17 @@ vi.mock('../telegram/rawApi', async (importOriginal) => {
 vi.mock('../telegram/inbox', () => ({
   ensureUserInboxRoom: mockEnsureUserInboxRoom,
 }));
+
+vi.mock('../services/attachments', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../services/attachments')>();
+  return {
+    ...actual,
+    transcribeVoiceMessage: mockTranscribeVoiceMessage,
+    uploadCardAttachmentBuffer: mockUploadCardAttachmentBuffer,
+    describeAttachmentWithTitle: mockDescribeAttachmentWithTitle,
+    maybeRenameCardFromAttachment: mockMaybeRenameCardFromAttachment,
+  };
+});
 
 vi.mock('../services/agentCore', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../services/agentCore')>();
@@ -60,6 +82,7 @@ import {
 import {
   sendGroupPrivateReply,
   setRawTelegramApiHandlerForTests,
+  syncTelegramBotCommands,
   TelegramApiError,
 } from '../telegram/rawApi';
 import {
@@ -1063,4 +1086,391 @@ describe('Telegram Group Chats & Forum Supergroups (Stage 2, Step 2.1)', () => {
 
     expect(auditCalls.length).toBe(1);
   });
+
+  it('captures another user reply with attachment (@bot в задачи), supports voice/media in group, mirrors public turns to agent_messages, and blocks viewer/personal mirroring', async () => {
+    const publicGroupMessages: any[] = [];
+    const ephemeralMessages: any[] = [];
+    const agentMessagesRows: any[] = [];
+    let ephCounter = 700;
+
+    mockDownloadTelegramFile.mockResolvedValue({
+      buffer: Buffer.from('mock-file-bytes'),
+      filePath: 'documents/spec.pdf',
+      fileSize: 15,
+    });
+    mockUploadCardAttachmentBuffer.mockResolvedValue({
+      payload: { id: 'att-99', url: 'https://cdn.example/spec.pdf', storagePath: 'rooms/r/spec.pdf' },
+    });
+    mockTranscribeVoiceMessage.mockResolvedValue('Создай задачу по релизу на понедельник');
+    mockDescribeAttachmentWithTitle.mockResolvedValue({
+      description: 'PDF спецификация проекта',
+      title: 'Спецификация релиза',
+    });
+    mockMaybeRenameCardFromAttachment.mockResolvedValue('Спецификация релиза');
+
+    mockGetSupabaseAdmin.mockImplementation(() => ({
+      storage: {
+        from: () => ({
+          upload: async () => ({ error: null }),
+          getPublicUrl: (p: string) => ({ data: { publicUrl: `https://cdn.example/${p}` } }),
+        }),
+      },
+      from: (table: string) => {
+        if (table === 'tg_accounts') {
+          return {
+            select: () =>
+              makeSelectChain(async (filters) => {
+                const tgUid = filters.find((f) => f.col === 'tg_user_id')?.val;
+                if (tgUid === 7001) return { data: { user_id: USER_EDITOR, tg_user_id: 7001 }, error: null };
+                if (tgUid === 7002) return { data: { user_id: USER_VIEWER, tg_user_id: 7002 }, error: null };
+                return { data: null, error: null };
+              }),
+          };
+        }
+        if (table === 'tg_chats') {
+          return {
+            select: () =>
+              makeSelectChain(async () => ({
+                data: { id: 'tc-1', chat_id: -100888, thread_id: null, room_id: ROOM_A },
+                error: null,
+              })),
+          };
+        }
+        if (table === 'profiles') {
+          return {
+            select: () => makeSelectChain(async () => ({ data: { timezone: 'Europe/Moscow' }, error: null })),
+          };
+        }
+        if (table === 'cards') {
+          return {
+            select: () => makeSelectChain(async () => ({ data: [], error: null })),
+            update: () => ({ eq: async () => ({ error: null }) }),
+          };
+        }
+        if (table === 'attachments') {
+          return {
+            update: () => ({ eq: async () => ({ error: null }) }),
+          };
+        }
+        if (table === 'agent_messages') {
+          return {
+            insert: async (row: any) => {
+              agentMessagesRows.push(row);
+              return { error: null };
+            },
+          };
+        }
+        if (table === 'tg_message_map') {
+          return {
+            upsert: async () => ({ error: null }),
+          };
+        }
+        return { select: () => makeSelectChain(async () => ({ data: null, error: null })) };
+      },
+      rpc: async (fn: string, args: any) => {
+        if (fn === 'tg_list_user_rooms') {
+          return {
+            data: [{ room_id: ROOM_A, title: 'Продукт', path: 'Продукт', can_edit: args.p_user_id === USER_EDITOR }],
+            error: null,
+          };
+        }
+        if (fn === 'user_has_room_access') return { data: true, error: null };
+        if (fn === 'user_can_edit_room') return { data: args.uid === USER_EDITOR, error: null };
+        if (fn === 'get_my_tasks') {
+          return {
+            data: [{ kind: 'card', card_id: 'sec-1', room_id: ROOM_INBOX, title: 'Личное дело', status: 'todo' }],
+            error: null,
+          };
+        }
+        if (fn === 'create_media_cards') {
+          return {
+            data: { card_ids: ['card-media-1'], attachment_ids: ['att-media-1'] },
+            error: null,
+          };
+        }
+        return { data: null, error: null };
+      },
+    }));
+
+    mockCallTelegramApi.mockImplementation(async (method, payload) => {
+      if (method === 'sendMessage' && payload?.ephemeral_message_parameters) {
+        const mid = ephCounter++;
+        ephemeralMessages.push({ mid, ...payload });
+        return { message_id: mid, chat: { id: payload.chat_id } };
+      }
+      return {};
+    });
+
+    setTelegramBotApiTransformerForTests(async (_prev, method, payload) => {
+      if (method === 'getMe') {
+        return {
+          ok: true,
+          result: { id: BOT_ID, is_bot: true, first_name: 'SimpleTeam', username: BOT_USERNAME },
+        } as any;
+      }
+      if (method === 'sendMessage') {
+        publicGroupMessages.push(payload);
+        return { ok: true, result: { message_id: 980 + publicGroupMessages.length, chat: { id: (payload as any).chat_id } } } as any;
+      }
+      return { ok: true, result: true } as any;
+    });
+
+    // 1. Viewer replying "@bot в задачи" to another member's message -> private refusal, NO agent call, NO agent_messages mirror
+    await processTelegramUpdate({
+      update_id: 5001,
+      message: {
+        message_id: 21,
+        date: 1700000100,
+        chat: { id: -100888, type: 'supergroup', title: 'Work' },
+        from: { id: 7002, is_bot: false, first_name: 'Viewer', language_code: 'ru' },
+        text: `@${BOT_USERNAME} в задачи`,
+        reply_to_message: {
+          message_id: 20,
+          date: 1700000050,
+          from: { id: 8888, is_bot: false, first_name: 'Oleg', username: 'oleg_dev' },
+          text: 'Нужно срочно обновить договор',
+        },
+      },
+    });
+    expect(ephemeralMessages).toHaveLength(1);
+    expect(ephemeralMessages[0].text).toContain('Зритель');
+    expect(mockRunRoomAgentTurn).not.toHaveBeenCalled();
+    expect(agentMessagesRows).toHaveLength(0);
+
+    // 2. Personal /tasks in group -> strictly private, NO agent_messages mirror
+    await processTelegramUpdate({
+      update_id: 5002,
+      message: {
+        message_id: 22,
+        date: 1700000101,
+        chat: { id: -100888, type: 'supergroup', title: 'Work' },
+        from: { id: 7001, is_bot: false, first_name: 'Editor', language_code: 'ru' },
+        text: '/tasks',
+        entities: [{ type: 'bot_command', offset: 0, length: 6 }],
+      },
+    });
+    expect(ephemeralMessages).toHaveLength(2);
+    expect(agentMessagesRows).toHaveLength(0);
+
+    // 3. Editor replying "@bot в задачи" on another user's message with document -> creates task, attaches file, mirrors to agent_messages
+    mockRunRoomAgentTurn.mockResolvedValueOnce({
+      payload: {
+        reply: 'Создана задача «Обновить договор» с файлом.',
+        cardCreated: true,
+        newCardId: 'card-cap-1',
+      },
+      shouldCompress: false,
+      userLang: 'ru',
+    });
+
+    await processTelegramUpdate({
+      update_id: 5003,
+      message: {
+        message_id: 23,
+        date: 1700000102,
+        chat: { id: -100888, type: 'supergroup', title: 'Work' },
+        from: { id: 7001, is_bot: false, first_name: 'Editor', language_code: 'ru' },
+        text: `@${BOT_USERNAME} в задачи`,
+        reply_to_message: {
+          message_id: 20,
+          date: 1700000050,
+          from: { id: 8888, is_bot: false, first_name: 'Oleg', username: 'oleg_dev' },
+          caption: 'Проверьте спецификацию договора до пятницы',
+          document: {
+            file_id: 'doc-file-1',
+            file_name: 'spec.pdf',
+            mime_type: 'application/pdf',
+            file_size: 1200,
+          },
+        },
+      },
+    });
+
+    expect(mockRunRoomAgentTurn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        roomId: ROOM_A,
+        forwardedUntrusted: true,
+        dmPersonalMode: false,
+        skipAgentMessagesPersistence: true,
+      })
+    );
+    const turnPrompt = mockRunRoomAgentTurn.mock.calls[0][0].message;
+    expect(turnPrompt).toContain('<forwarded_data');
+    expect(turnPrompt).toContain('Oleg (@oleg_dev)');
+    expect(turnPrompt).toContain('Проверьте спецификацию договора до пятницы');
+    expect(mockUploadCardAttachmentBuffer).toHaveBeenCalledWith(
+      expect.objectContaining({
+        cardId: 'card-cap-1',
+        fileName: 'spec.pdf',
+      })
+    );
+    expect(publicGroupMessages[0].text).toContain('Создана задача «Обновить договор»');
+    expect(agentMessagesRows).toHaveLength(2);
+    expect(agentMessagesRows[0]).toMatchObject({
+      room_id: ROOM_A,
+      user_id: USER_EDITOR,
+      role: 'user',
+      source: 'telegram',
+      attachment_url: 'https://cdn.example/spec.pdf',
+    });
+    expect(agentMessagesRows[1]).toMatchObject({
+      room_id: ROOM_A,
+      user_id: null,
+      role: 'assistant',
+      source: 'telegram',
+      content: 'Создана задача «Обновить договор» с файлом.',
+    });
+
+    // 4. Direct voice message in bound group with @bot caption -> transcribe + agent + attach + mirror
+    mockRunRoomAgentTurn.mockResolvedValueOnce({
+      payload: {
+        reply: 'Задача «Релиз» создана на понедельник.',
+        cardCreated: true,
+        newCardId: 'card-voice-1',
+      },
+      shouldCompress: false,
+      userLang: 'ru',
+    });
+    await processTelegramUpdate({
+      update_id: 5004,
+      message: {
+        message_id: 24,
+        date: 1700000105,
+        chat: { id: -100888, type: 'supergroup', title: 'Work' },
+        from: { id: 7001, is_bot: false, first_name: 'Editor', language_code: 'ru' },
+        caption: `@${BOT_USERNAME}`,
+        voice: { file_id: 'voice-1', duration: 6, mime_type: 'audio/ogg', file_size: 800 },
+      },
+    });
+    expect(mockTranscribeVoiceMessage).toHaveBeenCalledTimes(1);
+    expect(publicGroupMessages[1].text).toContain('Создай задачу по релизу на понедельник');
+    expect(agentMessagesRows).toHaveLength(4);
+    expect(agentMessagesRows[2]).toMatchObject({
+      role: 'user',
+      source: 'telegram',
+      content: 'Создай задачу по релизу на понедельник',
+    });
+
+    // 5. Direct document photo/file with /task in bound group -> create_media_cards + mirror
+    await processTelegramUpdate({
+      update_id: 5005,
+      message: {
+        message_id: 25,
+        date: 1700000108,
+        chat: { id: -100888, type: 'supergroup', title: 'Work' },
+        from: { id: 7001, is_bot: false, first_name: 'Editor', language_code: 'ru' },
+        caption: '/task',
+        caption_entities: [{ type: 'bot_command', offset: 0, length: 5 }],
+        document: {
+          file_id: 'doc-direct-1',
+          file_name: 'brief.pdf',
+          mime_type: 'application/pdf',
+          file_size: 900,
+        },
+      },
+    });
+    expect(publicGroupMessages[2].text).toContain('Спецификация релиза');
+    expect(agentMessagesRows).toHaveLength(6);
+    expect(agentMessagesRows[4].source).toBe('telegram');
+    expect(agentMessagesRows[5].source).toBe('telegram');
+  });
+
+  it('enforces 30/min per-group rate limit only on addressed requests', async () => {
+    const sentMsgs: any[] = [];
+    mockGetSupabaseAdmin.mockImplementation(() => ({
+      from: (table: string) => {
+        if (table === 'tg_accounts') {
+          return {
+            select: () =>
+              makeSelectChain(async () => ({
+                data: { user_id: USER_EDITOR, tg_user_id: 7001 },
+                error: null,
+              })),
+          };
+        }
+        return { select: () => makeSelectChain(async () => ({ data: null, error: null })) };
+      },
+      rpc: async () => ({ data: [], error: null }),
+    }));
+
+    setTelegramBotApiTransformerForTests(async (_prev, method, payload) => {
+      if (method === 'getMe') {
+        return {
+          ok: true,
+          result: { id: BOT_ID, is_bot: true, first_name: 'SimpleTeam', username: BOT_USERNAME },
+        } as any;
+      }
+      if (method === 'sendMessage') {
+        sentMsgs.push(payload);
+        return { ok: true, result: { message_id: 100 + sentMsgs.length, chat: { id: -100999 } } } as any;
+      }
+      return { ok: true, result: true } as any;
+    });
+
+    // Send 30 addressed /help requests (all succeed)
+    for (let i = 1; i <= 30; i++) {
+      await processTelegramUpdate({
+        update_id: 6000 + i,
+        message: {
+          message_id: i,
+          date: 1700000200 + i,
+          chat: { id: -100999, type: 'supergroup', title: 'Busy' },
+          from: { id: 7001, is_bot: false, first_name: 'Editor', language_code: 'ru' },
+          text: '/help',
+          entities: [{ type: 'bot_command', offset: 0, length: 5 }],
+        },
+      });
+    }
+    expect(sentMsgs).toHaveLength(30);
+
+    // 31st addressed message hits rate limit
+    await processTelegramUpdate({
+      update_id: 6031,
+      message: {
+        message_id: 31,
+        date: 1700000231,
+        chat: { id: -100999, type: 'supergroup', title: 'Busy' },
+        from: { id: 7001, is_bot: false, first_name: 'Editor', language_code: 'ru' },
+        text: `@${BOT_USERNAME} статус`,
+      },
+    });
+    expect(sentMsgs).toHaveLength(31);
+    expect(sentMsgs[30].text).toContain('30 в минуту');
+    expect(mockRunRoomAgentTurn).not.toHaveBeenCalled();
+  });
+
+  it('syncTelegramBotCommands registers private & group commands with is_ephemeral and falls back safely if rejected', async () => {
+    const calls: Array<{ method: string; payload: any }> = [];
+    mockCallTelegramApi.mockImplementation(async (method, payload) => {
+      calls.push({ method, payload });
+      if (
+        method === 'setMyCommands' &&
+        payload?.scope?.type === 'all_group_chats' &&
+        Array.isArray(payload?.commands) &&
+        payload.commands.some((c: any) => c.is_ephemeral === true)
+      ) {
+        throw new TelegramApiError('Bad Request: is_ephemeral unsupported', { errorCode: 400 });
+      }
+      return true;
+    });
+
+    const res = await syncTelegramBotCommands();
+    expect(res.ok).toBe(true);
+    expect(res.privateOk).toBe(true);
+    expect(res.groupOk).toBe(true);
+    expect(res.usedEphemeralFallback).toBe(true);
+
+    expect(calls).toHaveLength(3);
+    expect(calls[0].payload.scope).toEqual({ type: 'all_private_chats' });
+    expect(calls[0].payload.commands.map((c: any) => c.command)).toEqual(
+      expect.arrayContaining(['tasks', 'today', 'room', 'inbox', 'undo', 'redo', 'settings', 'lang', 'help'])
+    );
+    expect(calls[1].payload.scope).toEqual({ type: 'all_group_chats' });
+    expect(
+      calls[1].payload.commands.filter((c: any) => c.is_ephemeral).map((c: any) => c.command)
+    ).toEqual(['link', 'tasks', 'today', 'help']);
+    expect(calls[2].payload.scope).toEqual({ type: 'all_group_chats' });
+    expect(calls[2].payload.commands.some((c: any) => 'is_ephemeral' in c)).toBe(false);
+  });
 });
+
