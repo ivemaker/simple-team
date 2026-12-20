@@ -1,7 +1,7 @@
 import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Card, StickerLayout } from '../types';
-import { Palette, ListTodo, Settings2, Check, Plus, Lock, LockOpen, MessageSquare, Star, Link } from 'lucide-react';
+import { Palette, ListTodo, Settings2, Check, Plus, Lock, LockOpen, MessageSquare, Star, Link, History } from 'lucide-react';
 import { CardPopover } from './CardPopover';
 import { STICKER_HEADER_HEIGHT, STICKER_PADDING } from '../utils/arrangeUnits';
 import { CardTranslationButton } from './CardTranslationButton';
@@ -83,6 +83,7 @@ interface StickerItemProps {
   isFavorite?: boolean;
   onToggleFavorite?: (card: Card) => void;
   onCopyCardLink?: (card: Card) => void;
+  onOpenAuditLog?: (card: Card) => void;
 }
 
 const PALETTE_COLORS = [
@@ -176,6 +177,7 @@ const StickerItemComponent: React.FC<StickerItemProps> = ({
   isFavorite = false,
   onToggleFavorite,
   onCopyCardLink,
+  onOpenAuditLog,
 }) => {
   const { t, i18n } = useTranslation();
   const uiLang: TextLang = i18n.language === 'ru' ? 'ru' : 'en';
@@ -976,6 +978,25 @@ const StickerItemComponent: React.FC<StickerItemProps> = ({
               isHovered || isSelected ? 'opacity-100' : 'opacity-40 group-hover:opacity-100'
             }`}
           >
+            {/* Audit Log Button (strictly for editors/owners) */}
+            {canEdit && !isOfflineDemo && onOpenAuditLog && (
+              <button
+                type="button"
+                id={`btn-sticker-audit-log-${card.id}`}
+                data-drag-ignore="true"
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenAuditLog(card);
+                }}
+                title={t('auditLog.title')}
+                aria-label={t('auditLog.title')}
+                className="w-6 h-6 rounded-lg bg-white/90 hover:bg-white text-neutral-700 shadow-xs border border-neutral-200/80 flex items-center justify-center transition-all hover:scale-105 opacity-45 hover:opacity-100 cursor-pointer"
+              >
+                <History className="w-3.5 h-3.5" />
+              </button>
+            )}
+
             {/* Color & Opacity Popover Button */}
             {effectiveCanEdit && (
               <div className="relative" ref={colorPickerRef}>

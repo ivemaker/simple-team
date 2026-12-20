@@ -1,6 +1,6 @@
-# SimpleTeam — архитектурный обзор (Этап 0–1, шаги 0.1–1.3, патч 0.19.10)
+# SimpleTeam — архитектурный обзор (Этап 0–1, шаги 0.1–1.3, патч 0.19.11)
 
-Актуальная версия клиента: `0.19.10` (`src/version.ts`).
+Актуальная версия клиента: `0.19.11` (`src/version.ts`).
 
 ## Стек
 
@@ -94,7 +94,7 @@
 
 ## Тестирование и CI (Этап 0, шаг 0.3)
 
-- **Конфигурация Vitest (`vitest.config.ts`):** окружение `node`, запуск тестов из `server/__tests__/**/*.test.ts`, автоматический сброс моков (`clearMocks: true`).
+- **Конфигурация Vitest (`vitest.config.ts`):** окружение `node`, запуск тестов из `server/__tests__/**/*.test.ts` и `src/__tests__/**/*.test.ts`, автоматический сброс моков (`clearMocks: true`).
 - **`server/__tests__/telegramWebhook.test.ts`:** HTTP-тесты роутера `createTelegramRouter()` через `supertest` с моками БД/бота:
   - отсутствие или неверный `X-Telegram-Bot-Api-Secret-Token` на `POST /api/telegram/webhook` -> `403`;
   - повторный `update_id` (конфликт уникальности `23505` в `tg_updates`) -> `200 { ok: true, duplicate: true }` без повторного вызова `processTelegramUpdate`;
@@ -178,6 +178,10 @@
   - в `server/services/agentCore.ts` контекстный индекс (`cardIdx`) и списки карточек комнаты (`allRoomRows`, `combinedCards`) сделаны обновляемыми прямо в цикле инструментов через `registerCreatedCardInContext` (применяется в `create_card`, `duplicate_card`, `create_sticker`, `checklist_item_to_card`, `attach_google_link`);
   - в схему и обработчик `create_card` добавлены необязательные `checklist` и `checklist_title`, а для записи используется единый хелпер `addChecklistListsBulkWithFallback` (`add_checklist_lists_bulk` с fallback на `add_checklist_list` + `add_checklist_item` при `PGRST202`), унифицированный также с `create_checklists` и возвратом `{ message, card_id, card_ref }`;
   - добавлен гарантированный финальный текстовый довызов `generateAgentReply` без `tools`, если все 6 раундов цикла завершились вызовами инструментов (`finalReplyText === null`); добавлены модульные тесты `server/__tests__/agentCore.test.ts`.
+
+- **Патч `0.19.11` (журнал изменений комнаты, карточек и стикеров в веб-интерфейсе):**
+  - добавлены `src/utils/auditLogFormatter.ts` и `src/components/AuditLogModal.tsx`: чтение RPC `get_room_audit_log`, фильтрация по участнику, переключатель `includeLayout`, пагинация по 50 записей, бейджи источника (`из Telegram` / `через агента`) и `↩️ Отменено`, человекочитаемые diff-ы по полям и типам действий и переход на карточку по клику (`onFocusCard`);
+  - в `Canvas.tsx`, `CardItem.tsx` и `StickerItem.tsx` добавлены деликатные кнопки `History` (`opacity-45 hover:opacity-100`), полностью скрытые при `canEdit === false` (`viewer`) и в оффлайн-демо; добавлены переводы `src/i18n/{ru,en}.json` (`auditLog.*`) и юнит-тесты `src/__tests__/auditLogFormatter.test.ts`.
 
 ## Сборка и проверка
 

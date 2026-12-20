@@ -58,6 +58,7 @@ import {
   ExternalLink,
   RotateCw,
   Link2,
+  History,
 } from 'lucide-react';
 import { CardMarkdown } from './CardMarkdown';
 import {
@@ -358,6 +359,7 @@ interface CardItemProps {
   isFavorite?: boolean;
   onToggleFavorite?: (card: Card) => void;
   onCopyCardLink?: (card: Card) => void;
+  onOpenAuditLog?: (card: Card) => void;
 }
 
 const MAX_FILE_SIZE = 50 * 1024 * 1024; // 50MB
@@ -441,6 +443,7 @@ const CardItemComponent: React.FC<CardItemProps> = ({
   isFavorite = false,
   onToggleFavorite,
   onCopyCardLink,
+  onOpenAuditLog,
 }) => {
   const { t, i18n: i18nInstance } = useTranslation();
   useEffect(() => {
@@ -6290,6 +6293,25 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                 disabled={isCardLockedByTranslation && !translationJob?.running}
                 variant="card"
               />
+            )}
+
+            {canEdit && variant !== 'shared' && !isOfflineDemo && onOpenAuditLog && (
+              <button
+                type="button"
+                id={`card-audit-log-btn-${card.id}`}
+                data-drag-ignore="true"
+                onPointerDown={(e) => e.stopPropagation()}
+                onDoubleClick={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenAuditLog(card);
+                }}
+                title={t('auditLog.title')}
+                aria-label={t('auditLog.title')}
+                className="p-0.5 text-neutral-400 hover:text-neutral-900 hover:bg-neutral-100 rounded transition-all flex items-center justify-center opacity-45 hover:opacity-100 cursor-pointer shrink-0"
+              >
+                <History className="w-3.5 h-3.5" />
+              </button>
             )}
 
             {(isEditable || (isClaimed && canNormallyEdit)) && (

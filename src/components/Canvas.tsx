@@ -17,6 +17,7 @@ import { CommentsPanel } from './CommentsPanel';
 import { NotificationsMenu, NotificationsTab } from './NotificationsMenu';
 import { ShareRoomModal } from './ShareRoomModal';
 import { ProfileModal } from './ProfileModal';
+import { AuditLogModal } from './AuditLogModal';
 import { UserAvatar, getPersonLabel, getPersonTooltip, userColor } from '../utils/userColor';
 import {
   addRoomComment,
@@ -141,7 +142,7 @@ import { ActivePingMarker, PingMarkersLayer } from './PingMarkersLayer';
 import { PingInvitePopover } from './PingInvitePopover';
 import { parsePingSignal, PingSignalType } from '../utils/pingSignals';
 import { parseGoogleLink } from '../utils/googleLinks';
-import { Minus, Plus, RotateCcw, RotateCw, LogOut, CheckSquare, ListTodo, Bot, UserPlus, Users, BarChart3, Network, Shield, Camera, X, Loader2, ChevronDown, Layers, Upload, Check, AlertCircle, HelpCircle, Keyboard, MousePointer, Zap, MessageSquare, User, Star, Link2 } from 'lucide-react';
+import { Minus, Plus, RotateCcw, RotateCw, LogOut, CheckSquare, ListTodo, Bot, UserPlus, Users, BarChart3, Network, Shield, Camera, X, Loader2, ChevronDown, Layers, Upload, Check, AlertCircle, HelpCircle, Keyboard, MousePointer, Zap, MessageSquare, User, Star, Link2, History } from 'lucide-react';
 import { APP_VERSION } from '../version';
 import {
   isCardTranslationRunning,
@@ -2370,6 +2371,26 @@ export const Canvas: React.FC<CanvasProps> = ({
       openCommentsByCardId: byCard,
     };
   }, [roomComments]);
+
+  const [auditLogTarget, setAuditLogTarget] = useState<{
+    cardId?: string | null;
+    title: string;
+  } | null>(null);
+
+  useEffect(() => {
+    setAuditLogTarget(null);
+  }, [currentRoomId]);
+
+  const handleOpenCardAuditLog = useCallback(
+    (card: Card) => {
+      if (!canEditRoom || isOfflineDemo) return;
+      setAuditLogTarget({
+        cardId: card.id,
+        title: card.title || t('common.untitled'),
+      });
+    },
+    [canEditRoom, isOfflineDemo, t]
+  );
 
   const handleOpenCardComments = useCallback((cardId: string) => {
     setCommentFocusCardId(cardId);
@@ -16620,6 +16641,14 @@ export const Canvas: React.FC<CanvasProps> = ({
 
   const currentRoomTitle = breadcrumbs[breadcrumbs.length - 1]?.title || t('common.canvas', { defaultValue: 'Canvas' });
 
+  const handleOpenRoomAuditLog = useCallback(() => {
+    if (!canEditRoom || isOfflineDemo || !currentRoomId) return;
+    setAuditLogTarget({
+      cardId: null,
+      title: currentRoomTitle || t('common.room'),
+    });
+  }, [canEditRoom, isOfflineDemo, currentRoomId, currentRoomTitle, t]);
+
   useEffect(() => {
     if (!currentRoomId) {
       document.title = t('meta.defaultTitle');
@@ -16907,6 +16936,7 @@ export const Canvas: React.FC<CanvasProps> = ({
                   isFavorite={favoriteCardIds.has(sticker.id)}
                   onToggleFavorite={handleToggleCardFavorite}
                   onCopyCardLink={handleCopyCardLink}
+                  onOpenAuditLog={canEditRoom ? handleOpenCardAuditLog : undefined}
                 />
               </div>
             );
@@ -17090,6 +17120,7 @@ export const Canvas: React.FC<CanvasProps> = ({
                     isFavorite={favoriteCardIds.has(card.id)}
                     onToggleFavorite={handleToggleCardFavorite}
                     onCopyCardLink={handleCopyCardLink}
+                    onOpenAuditLog={canEditRoom ? handleOpenCardAuditLog : undefined}
                   />
                 )}
               </div>
@@ -17669,6 +17700,23 @@ export const Canvas: React.FC<CanvasProps> = ({
                 <Users className="w-3.5 h-3.5 text-neutral-500 shrink-0" />
                 <span>{t('share.members', t('canvas.members'))}</span>
               </button>
+            )}
+
+            {/* Room Audit Log History Button (strictly hidden for viewers) */}
+            {canEditRoom && !isOfflineDemo && currentRoomId && (
+              <>
+                <span className="w-1 h-1 rounded-full bg-neutral-300 shrink-0" />
+                <button
+                  type="button"
+                  id="btn-room-audit-log"
+                  onClick={handleOpenRoomAuditLog}
+                  title={t('auditLog.title')}
+                  aria-label={t('auditLog.title')}
+                  className="p-1 rounded-md text-neutral-500 hover:text-neutral-900 hover:bg-neutral-100 opacity-45 hover:opacity-100 transition-all cursor-pointer shrink-0"
+                >
+                  <History className="w-3.5 h-3.5" />
+                </button>
+              </>
             )}
           </div>
 
@@ -18567,6 +18615,23 @@ export const Canvas: React.FC<CanvasProps> = ({
         roomMembers={currentRoomId ? roomsMembers[currentRoomId] || [] : []}
         onShowToast={showToast}
       />
+
+      {/* Room / Card / Sticker Audit Log Modal (editors & owners only) */}
+      {auditLogTarget && canEditRoom && !isOfflineDemo && currentRoomId && (
+        <AuditLogModal
+          roomId={currentRoomId}
+          cardId={auditLogTarget.cardId ?? null}
+          title={auditLogTarget.title}
+          onClose={() => setAuditLogTarget(null)}
+          onFocusCard={(cid) => {
+            setAuditLogTarget(null);
+            handleFocusCommentCard(cid);
+          }}
+          roomMembers={currentRoomId ? roomsMembers[currentRoomId] || [] : []}
+          labels={labels}
+          cards={effectiveCards}
+        />
+      )}
       {/* Media Preview Modal for inspecting child room media or card media */}
       <MediaPreviewModal
         isOpen={Boolean(previewAttachment)}
