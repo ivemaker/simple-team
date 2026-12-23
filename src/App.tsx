@@ -14,6 +14,8 @@ import type { Session } from '@supabase/supabase-js';
 import i18n, { initUserLanguageAfterLogin } from './i18n';
 import { GlobalToast } from './components/GlobalToast';
 import { savePendingRoomLinkFromUrlIfPresent } from './lib/roomLinks';
+import { PasswordRecoveryModal } from './components/PasswordRecoveryModal';
+import { isRecoveryUrl } from './utils/passwordAuth';
 
 export default function App() {
   const [session, setSession] = useState<Session | null>(null);
@@ -22,6 +24,11 @@ export default function App() {
   const [memoryMapRoom, setMemoryMapRoom] = useState<{ roomId: string; roomTitle: string } | null>(null);
   const [showAdminScreen, setShowAdminScreen] = useState(false);
   const [initialFocusTarget, setInitialFocusTarget] = useState<{ cardId: string; roomId: string } | null>(null);
+  const [passwordRecoveryOpen, setPasswordRecoveryOpen] = useState<boolean>(() =>
+    typeof window !== 'undefined'
+      ? isRecoveryUrl(window.location.hash, window.location.search)
+      : false
+  );
 
   useEffect(() => {
     const configured = isSupabaseConfigured();
@@ -51,7 +58,10 @@ export default function App() {
     // Listen for auth state changes
     const {
       data: { subscription },
-    } = supabase.auth.onAuthStateChange((_event, session) => {
+    } = supabase.auth.onAuthStateChange((event, session) => {
+      if (event === 'PASSWORD_RECOVERY') {
+        setPasswordRecoveryOpen(true);
+      }
       if (session?.access_token) {
         void supabase.realtime.setAuth(session.access_token);
       }
@@ -180,6 +190,10 @@ export default function App() {
   return (
     <>
       {renderMainView()}
+      <PasswordRecoveryModal
+        isOpen={passwordRecoveryOpen}
+        onClose={() => setPasswordRecoveryOpen(false)}
+      />
       <GlobalToast />
     </>
   );

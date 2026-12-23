@@ -1,12 +1,37 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { createPortal } from 'react-dom';
-import { X, Upload, Trash2, Loader2, AlertCircle, User, AtSign, Mail, Send, ExternalLink, RefreshCw, Unlink } from 'lucide-react';
+import {
+  X,
+  Upload,
+  Trash2,
+  Loader2,
+  AlertCircle,
+  CheckCircle2,
+  User,
+  AtSign,
+  Mail,
+  Send,
+  ExternalLink,
+  RefreshCw,
+  Unlink,
+  KeyRound,
+  ChevronDown,
+  ChevronUp,
+  Eye,
+  EyeOff,
+} from 'lucide-react';
 import { Profile } from '../types';
 import { getSupabase } from '../lib/supabase';
 import { translateDbError } from '../i18n/dbErrors';
 import { UserAvatar } from '../utils/userColor';
 import { ImageCropModal, GifCropResult } from './ImageCropModal';
+import {
+  getLocalizedAuthErrorKey,
+  hasEmailPasswordProvider,
+  MIN_PASSWORD_LENGTH,
+  validateNewPasswordPair,
+} from '../utils/passwordAuth';
 
 interface ProfileModalProps {
   isOpen: boolean;
@@ -120,6 +145,19 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
   const [tgNotice, setTgNotice] = useState<string | null>(null);
   const [tgError, setTgError] = useState<string | null>(null);
 
+  // Password change state
+  const [hasEmailProvider, setHasEmailProvider] = useState(false);
+  const [passwordSectionOpen, setPasswordSectionOpen] = useState(false);
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [showCurrentPassword, setShowCurrentPassword] = useState(false);
+  const [showNewPassword, setShowNewPassword] = useState(false);
+  const [showConfirmPassword, setShowConfirmPassword] = useState(false);
+  const [passwordSaving, setPasswordSaving] = useState(false);
+  const [passwordError, setPasswordError] = useState<string | null>(null);
+  const [passwordSuccessMsg, setPasswordSuccessMsg] = useState<string | null>(null);
+
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const fetchTelegramStatus = async (showCheckingNotice = false) => {
@@ -225,9 +263,30 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
       setTgLinkData(null);
       setTgNotice(null);
       setTgError(null);
+      setPasswordSectionOpen(false);
+      setCurrentPassword('');
+      setNewPassword('');
+      setConfirmPassword('');
+      setShowCurrentPassword(false);
+      setShowNewPassword(false);
+      setShowConfirmPassword(false);
+      setPasswordError(null);
+      setPasswordSuccessMsg(null);
       void fetchTelegramStatus(false);
+
+      const supabase = getSupabase();
+      if (supabase) {
+        void supabase.auth
+          .getUser()
+          .then(({ data }) => {
+            setHasEmailProvider(hasEmailPasswordProvider(data?.user));
+          })
+          .catch(() => {
+            setHasEmailProvider(Boolean(profile?.email || userEmail));
+          });
+      }
     }
-  }, [isOpen, profile]);
+  }, [isOpen, profile, userEmail]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -450,6 +509,81 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
     }
   };
 
+  const handleChangePassword = async () => {
+    if (passwordSaving) return;
+    setPasswordError(null);
+    setPasswordSuccessMsg(null);
+
+    const requireCurrent = hasEmailProvider && Boolean(effectiveEmail);
+    const validation = validateNewPasswordPair({
+      newPassword,
+      confirmPassword,
+      currentPassword,
+      requireCurrentPassword: requireCurrent,
+    });
+
+    if (!validation.ok) {
+      if (validation.reason === 'current_required') {
+        setPasswordError(t('profile.currentPasswordRequired'));
+      } else if (validation.reason === 'too_short') {
+        setPasswordError(t('auth.passwordMinChars'));
+      } else if (validation.reason === 'mismatch') {
+        setPasswordError(t('auth.passwordsMismatch'));
+      }
+      return;
+    }
+
+    const supabase = getSupabase();
+    if (!supabase) {
+      setPasswordError(t('errors.generic'));
+      return;
+    }
+
+    setPasswordSaving(true);
+    try {
+      if (requireCurrent) {
+        const { error: verifyError } = await supabase.auth.signInWithPassword({
+          email: effectiveEmail,
+          password: currentPassword,
+        });
+        if (verifyError) {
+          setPasswordError(t(getLocalizedAuthErrorKey(verifyError, 'verifyCurrentPassword')));
+          return;
+        }
+      }
+
+      const { error: updateError } = await supabase.auth.updateUser({
+        password: newPassword,
+      });
+      if (updateError) {
+        setPasswordError(t(getLocalizedAuthErrorKey(updateError, 'updatePassword')));
+        return;
+      }
+
+      setCurrentPassword('');
+      setNewPassword('');
+      setConfirmPassword('');
+      setShowCurrentPassword(false);
+      setShowNewPassword(false);
+      setShowConfirmPassword(false);
+      setPasswordSectionOpen(false);
+      setPasswordSuccessMsg(t('profile.passwordChangedSuccess'));
+      onShowToast?.(t('profile.passwordChangedToast'));
+    } catch (err: any) {
+      setPasswordError(t(getLocalizedAuthErrorKey(err, 'updatePassword')));
+    } finally {
+      setPasswordSaving(false);
+    }
+  };
+
+  const handlePasswordInputKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      e.stopPropagation();
+      void handleChangePassword();
+    }
+  };
+
   return (
     <>
       {createPortal(
@@ -657,6 +791,196 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                 <div className="w-full px-3 py-2 text-sm rounded-xl border border-neutral-200/80 bg-neutral-50 text-neutral-500 select-all truncate">
                   {effectiveEmail || '—'}
                 </div>
+              </div>
+
+              {/* Password Change Collapsible Block */}
+              <div className="rounded-xl border border-neutral-200/80 bg-neutral-50/40 overflow-hidden">
+                <button
+                  type="button"
+                  id="profile-password-toggle-btn"
+                  onClick={() => {
+                    setPasswordSectionOpen((prev) => !prev);
+                    setPasswordError(null);
+                    if (!passwordSectionOpen) {
+                      setPasswordSuccessMsg(null);
+                    }
+                  }}
+                  className="w-full px-3 py-2.5 flex items-center justify-between text-xs font-medium text-neutral-700 hover:bg-neutral-50 transition-colors cursor-pointer"
+                >
+                  <span className="flex items-center gap-1.5">
+                    <KeyRound className="w-3.5 h-3.5 text-neutral-400" />
+                    <span>{t('profile.changePasswordTitle')}</span>
+                  </span>
+                  {passwordSectionOpen ? (
+                    <ChevronUp className="w-3.5 h-3.5 text-neutral-400" />
+                  ) : (
+                    <ChevronDown className="w-3.5 h-3.5 text-neutral-400" />
+                  )}
+                </button>
+
+                {passwordSuccessMsg && !passwordSectionOpen && (
+                  <div
+                    id="profile-password-success"
+                    className="mx-3 mb-2.5 px-2.5 py-2 rounded-lg bg-emerald-50 border border-emerald-200/80 text-emerald-800 text-[11px] flex items-center gap-1.5"
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0 text-emerald-600" />
+                    <span>{passwordSuccessMsg}</span>
+                  </div>
+                )}
+
+                {passwordSectionOpen && (
+                  <div className="px-3 pb-3 pt-1 border-t border-neutral-200/60 space-y-2.5 bg-white/70">
+                    {hasEmailProvider && Boolean(effectiveEmail) && (
+                      <div>
+                        <label
+                          htmlFor="profile-current-password"
+                          className="block text-[11px] font-medium text-neutral-600 mb-1"
+                        >
+                          {t('profile.currentPasswordLabel')}
+                        </label>
+                        <div className="relative">
+                          <input
+                            id="profile-current-password"
+                            type={showCurrentPassword ? 'text' : 'password'}
+                            autoComplete="current-password"
+                            value={currentPassword}
+                            onKeyDown={handlePasswordInputKeyDown}
+                            onChange={(e) => {
+                              setCurrentPassword(e.target.value);
+                              if (passwordError) setPasswordError(null);
+                            }}
+                            placeholder={t('auth.passwordPlaceholder')}
+                            className="w-full pl-3 pr-9 py-1.5 text-xs rounded-lg border border-neutral-200 bg-white text-neutral-900 placeholder:text-neutral-400 focus:outline-hidden focus:ring-2 focus:ring-neutral-200/70 focus:border-neutral-400"
+                          />
+                          <button
+                            type="button"
+                            tabIndex={-1}
+                            onClick={() => setShowCurrentPassword((prev) => !prev)}
+                            aria-label={showCurrentPassword ? t('auth.hidePassword') : t('auth.showPassword')}
+                            className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-neutral-400 hover:text-neutral-700 cursor-pointer"
+                          >
+                            {showCurrentPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    <div>
+                      <div className="flex items-center justify-between mb-1">
+                        <label
+                          htmlFor="profile-new-password"
+                          className="block text-[11px] font-medium text-neutral-600"
+                        >
+                          {t('auth.newPasswordLabel')}
+                        </label>
+                        <span className="text-[10px] text-neutral-400">{t('auth.minChars')}</span>
+                      </div>
+                      <div className="relative">
+                        <input
+                          id="profile-new-password"
+                          type={showNewPassword ? 'text' : 'password'}
+                          autoComplete="new-password"
+                          value={newPassword}
+                          onKeyDown={handlePasswordInputKeyDown}
+                          onChange={(e) => {
+                            setNewPassword(e.target.value);
+                            if (passwordError) setPasswordError(null);
+                          }}
+                          placeholder={t('auth.passwordPlaceholder')}
+                          className="w-full pl-3 pr-9 py-1.5 text-xs rounded-lg border border-neutral-200 bg-white text-neutral-900 placeholder:text-neutral-400 focus:outline-hidden focus:ring-2 focus:ring-neutral-200/70 focus:border-neutral-400"
+                        />
+                        <button
+                          type="button"
+                          tabIndex={-1}
+                          onClick={() => setShowNewPassword((prev) => !prev)}
+                          aria-label={showNewPassword ? t('auth.hidePassword') : t('auth.showPassword')}
+                          className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-neutral-400 hover:text-neutral-700 cursor-pointer"
+                        >
+                          {showNewPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                        </button>
+                      </div>
+                      {newPassword.length > 0 && newPassword.length < MIN_PASSWORD_LENGTH && (
+                        <p className="text-[10px] text-neutral-400 mt-1">{t('auth.passwordMinChars')}</p>
+                      )}
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="profile-confirm-password"
+                        className="block text-[11px] font-medium text-neutral-600 mb-1"
+                      >
+                        {t('auth.confirmPasswordLabel')}
+                      </label>
+                      <div className="relative">
+                        <input
+                          id="profile-confirm-password"
+                          type={showConfirmPassword ? 'text' : 'password'}
+                          autoComplete="new-password"
+                          value={confirmPassword}
+                          onKeyDown={handlePasswordInputKeyDown}
+                          onChange={(e) => {
+                            setConfirmPassword(e.target.value);
+                            if (passwordError) setPasswordError(null);
+                          }}
+                          placeholder={t('auth.passwordPlaceholder')}
+                          className="w-full pl-3 pr-9 py-1.5 text-xs rounded-lg border border-neutral-200 bg-white text-neutral-900 placeholder:text-neutral-400 focus:outline-hidden focus:ring-2 focus:ring-neutral-200/70 focus:border-neutral-400"
+                        />
+                        <button
+                          type="button"
+                          tabIndex={-1}
+                          onClick={() => setShowConfirmPassword((prev) => !prev)}
+                          aria-label={showConfirmPassword ? t('auth.hidePassword') : t('auth.showPassword')}
+                          className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-neutral-400 hover:text-neutral-700 cursor-pointer"
+                        >
+                          {showConfirmPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                        </button>
+                      </div>
+                    </div>
+
+                    {passwordError && (
+                      <p
+                        id="profile-password-error"
+                        className="text-[11px] text-rose-600 flex items-center gap-1"
+                      >
+                        <AlertCircle className="w-3 h-3 shrink-0" />
+                        <span>{passwordError}</span>
+                      </p>
+                    )}
+
+                    <div className="flex items-center justify-end gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPasswordSectionOpen(false);
+                          setPasswordError(null);
+                          setCurrentPassword('');
+                          setNewPassword('');
+                          setConfirmPassword('');
+                        }}
+                        disabled={passwordSaving}
+                        className="px-2.5 py-1.5 text-[11px] font-medium text-neutral-500 hover:text-neutral-800 rounded-lg hover:bg-neutral-100 transition-colors cursor-pointer"
+                      >
+                        {t('common.cancel')}
+                      </button>
+                      <button
+                        type="button"
+                        id="profile-password-save-btn"
+                        disabled={passwordSaving}
+                        onClick={() => void handleChangePassword()}
+                        className="px-3 py-1.5 text-[11px] font-medium bg-neutral-900 hover:bg-black text-white rounded-lg transition-colors cursor-pointer flex items-center gap-1.5 disabled:opacity-50"
+                      >
+                        {passwordSaving ? (
+                          <>
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                            <span>{t('auth.savingPassword')}</span>
+                          </>
+                        ) : (
+                          <span>{t('profile.updatePasswordBtn')}</span>
+                        )}
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* Telegram Connection Block */}

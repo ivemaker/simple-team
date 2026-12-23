@@ -1,6 +1,6 @@
-# SimpleTeam — архитектурный обзор (Этап 0–2, шаги 0.1–2.1, релиз 0.20.0)
+# SimpleTeam — архитектурный обзор (Этап 0–2, шаги 0.1–2.2, релиз 0.20.2)
 
-Актуальная версия клиента: `0.20.0` (`src/version.ts`).
+Актуальная версия клиента: `0.20.2` (`src/version.ts`).
 
 ## Стек
 
@@ -193,6 +193,11 @@
   - добавлено зеркалирование публичных групповых ответов (и подтверждённых через `confirm:yes` / `choice:N` в `bot.ts`) в `agent_messages` с `source = 'telegram'` (при сохранении приватности личных `/tasks`, отказов зрителям и промежуточных подтверждений), а в `server/services/agentCore.ts` — автоматическая простановка `source` (`'web'` / `'telegram'`);
   - в `src/components/AgentChatPanel.tsx` и `src/types.ts` добавлена подгрузка `source` и компактный бейдж `из Telegram` / `from Telegram` у сообщений, пришедших из Telegram;
   - добавлен групповой rate-limit (30 обращений в минуту на `chat_id`, не затрагивающий обычную переписку), а в `server/telegram/rawApi.ts` + `routes.ts` — регистрация меню команд `setMyCommands` для личных чатов и групп (`syncTelegramBotCommands` с поддержкой `is_ephemeral` и безопасным фолбэком) и обновление тестов в `server/__tests__/telegramGroups.test.ts` и `telegramWebhook.test.ts`.
+
+- **Патч `0.20.2` (восстановление пароля и смена пароля в личном кабинете):**
+  - в `src/components/LoginView.tsx` добавлен режим «Забыли пароль?» с автоподстановкой введённого email, кнопкой возврата «Назад ко входу», вызовом `supabase.auth.resetPasswordForEmail(..., { redirectTo: window.location.origin })`, подтверждением об отправке и локализацией ошибок;
+  - в `src/App.tsx` и `src/components/PasswordRecoveryModal.tsx` добавлен перехват события `PASSWORD_RECOVERY` и URL-параметров `type=recovery` (`hash` / `search`), модалка задания нового пароля (`supabase.auth.updateUser`), очистка recovery-параметров (`history.replaceState`) и тост-уведомление;
+  - в `src/components/ProfileModal.tsx` добавлена сворачиваемая секция «Смена пароля» с проверкой текущего пароля через `supabase.auth.signInWithPassword` для `email`-провайдера, общая утилита `src/utils/passwordAuth.ts`, переводы `src/i18n/{ru,en}.json` и тесты `src/__tests__/passwordAuth.test.ts`.
 
 ## Сборка и проверка
 

@@ -1,75 +1,43 @@
 import React, { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { getSupabase, isSupabaseConfigured } from '../lib/supabase';
-import { ArrowRight, AlertCircle, CheckCircle2, KeyRound } from 'lucide-react';
+import { ArrowLeft, ArrowRight, AlertCircle, CheckCircle2, KeyRound, Eye, EyeOff } from 'lucide-react';
 import { LanguageSwitch } from './LanguageSwitch';
+import { translateDbError } from '../i18n/dbErrors';
+import {
+  getLocalizedAuthErrorKey,
+  isBasicValidEmail,
+  MIN_PASSWORD_LENGTH,
+  type AuthErrorContext,
+} from '../utils/passwordAuth';
 
 interface LoginViewProps {
   onEnterOfflineDemo?: () => void;
 }
 
-type AuthMode = 'login' | 'register';
+type AuthMode = 'login' | 'register' | 'forgot';
 
-function getLocalizedAuthError(error: any, mode: AuthMode, t: (key: string) => string): string {
+function getLocalizedAuthError(
+  error: any,
+  mode: AuthMode,
+  t: (key: string) => string
+): string {
   if (!error) return '';
-  const msg = (error.message || '').toLowerCase();
-  const code = (error.code || '').toLowerCase();
-  const status = error.status;
-
+  const context: AuthErrorContext =
+    mode === 'forgot' ? 'reset' : mode === 'register' ? 'register' : 'login';
+  const key = getLocalizedAuthErrorKey(error, context);
+  // If getLocalizedAuthErrorKey fell back to a generic failure key, check translateDbError for any known DB error message
   if (
-    msg.includes('invalid login credentials') ||
-    msg.includes('invalid_credentials') ||
-    code === 'invalid_credentials'
+    key === 'auth.errors.loginFailed' ||
+    key === 'auth.errors.registerFailed' ||
+    key === 'auth.errors.resetFailed'
   ) {
-    return t('auth.errors.invalidCredentials');
+    const dbMsg = translateDbError(error);
+    if (dbMsg && dbMsg !== t('errors.generic')) {
+      return dbMsg;
+    }
   }
-
-  if (
-    msg.includes('user already registered') ||
-    msg.includes('already exists') ||
-    msg.includes('user_already_exists') ||
-    code === 'user_already_exists'
-  ) {
-    return t('auth.errors.userAlreadyExists');
-  }
-
-  if (
-    msg.includes('password should be at least') ||
-    msg.includes('weak_password') ||
-    code === 'weak_password'
-  ) {
-    return t('auth.errors.weakPassword');
-  }
-
-  if (
-    msg.includes('email not confirmed') ||
-    code === 'email_not_confirmed'
-  ) {
-    return t('auth.errors.emailNotConfirmed');
-  }
-
-  if (
-    msg.includes('rate limit') ||
-    msg.includes('too many requests') ||
-    code === 'over_email_send_rate_limit' ||
-    status === 429
-  ) {
-    return t('auth.errors.rateLimit');
-  }
-
-  if (
-    msg.includes('invalid email') ||
-    msg.includes('unable to validate email') ||
-    code === 'validation_failed'
-  ) {
-    return t('auth.errors.invalidEmail');
-  }
-
-  if (mode === 'login') {
-    return t('auth.errors.loginFailed');
-  } else {
-    return t('auth.errors.registerFailed');
-  }
+  return t(key);
 }
 
 export const LoginView: React.FC<LoginViewProps> = ({ onEnterOfflineDemo }) => {
@@ -77,6 +45,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onEnterOfflineDemo }) => {
   const [mode, setMode] = useState<AuthMode>('login');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
@@ -87,6 +56,9 @@ export const LoginView: React.FC<LoginViewProps> = ({ onEnterOfflineDemo }) => {
     setMode(newMode);
     setErrorMsg(null);
     setSuccessMsg(null);
+    if (newMode === 'forgot') {
+      setShowPassword(false);
+    }
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -94,8 +66,13 @@ export const LoginView: React.FC<LoginViewProps> = ({ onEnterOfflineDemo }) => {
     const trimmedEmail = email.trim();
     if (!trimmedEmail) return;
 
+    if (mode === 'forgot' && !isBasicValidEmail(trimmedEmail)) {
+      setErrorMsg(t('auth.errors.invalidEmail'));
+      return;
+    }
+
     // Client-side validation for minimum password length
-    if (password.length < 6) {
+    if (mode !== 'forgot' && password.length < MIN_PASSWORD_LENGTH) {
       setErrorMsg(t('auth.passwordMinChars'));
       return;
     }
@@ -111,6 +88,20 @@ export const LoginView: React.FC<LoginViewProps> = ({ onEnterOfflineDemo }) => {
     setSuccessMsg(null);
 
     try {
+      if (mode === 'forgot') {
+        const { error } = await supabase.auth.resetPasswordForEmail(trimmedEmail, {
+          redirectTo: window.location.origin,
+        });
+
+        if (error) {
+          setErrorMsg(getLocalizedAuthError(error, 'forgot', t));
+          return;
+        }
+
+        setSuccessMsg(t('auth.resetEmailSent', { email: trimmedEmail }));
+        return;
+      }
+
       if (mode === 'login') {
         const { error } = await supabase.auth.signInWithPassword({
           email: trimmedEmail,
@@ -178,44 +169,67 @@ export const LoginView: React.FC<LoginViewProps> = ({ onEnterOfflineDemo }) => {
         </div>
 
         <div className="bg-white border border-neutral-200 p-8 rounded-xl shadow-[0_1px_3px_rgba(0,0,0,0.02)]">
-          {/* Mode Switcher Tabs */}
-          <div className="flex border-b border-neutral-100 mb-6 gap-6">
-            <button
-              type="button"
-              id="tab-login"
-              onClick={() => handleModeChange('login')}
-              className={`pb-2.5 text-sm font-medium transition-colors relative cursor-pointer ${
-                mode === 'login'
-                  ? 'text-neutral-900'
-                  : 'text-neutral-400 hover:text-neutral-600'
-              }`}
-            >
-              {t('auth.loginTab')}
-              {mode === 'login' && (
-                <span className="absolute bottom-0 left-0 right-0 h-[2px] bg-neutral-900" />
-              )}
-            </button>
-            <button
-              type="button"
-              id="tab-register"
-              onClick={() => handleModeChange('register')}
-              className={`pb-2.5 text-sm font-medium transition-colors relative cursor-pointer ${
-                mode === 'register'
-                  ? 'text-neutral-900'
-                  : 'text-neutral-400 hover:text-neutral-600'
-              }`}
-            >
-              {t('auth.registerTab')}
-              {mode === 'register' && (
-                <span className="absolute bottom-0 left-0 right-0 h-[2px] bg-neutral-900" />
-              )}
-            </button>
-          </div>
+          {mode === 'forgot' ? (
+            <div className="mb-5">
+              <button
+                type="button"
+                id="btn-back-to-login"
+                onClick={() => handleModeChange('login')}
+                className="inline-flex items-center gap-1.5 text-xs text-neutral-500 hover:text-neutral-900 transition-colors cursor-pointer mb-3"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                <span>{t('auth.backToLogin')}</span>
+              </button>
+              <h2 className="text-base font-medium text-neutral-900">
+                {t('auth.forgotTitle')}
+              </h2>
+              <p className="text-xs text-neutral-500 mt-1 leading-relaxed">
+                {t('auth.forgotSubtitle')}
+              </p>
+            </div>
+          ) : (
+            /* Mode Switcher Tabs */
+            <div className="flex border-b border-neutral-100 mb-6 gap-6">
+              <button
+                type="button"
+                id="tab-login"
+                onClick={() => handleModeChange('login')}
+                className={`pb-2.5 text-sm font-medium transition-colors relative cursor-pointer ${
+                  mode === 'login'
+                    ? 'text-neutral-900'
+                    : 'text-neutral-400 hover:text-neutral-600'
+                }`}
+              >
+                {t('auth.loginTab')}
+                {mode === 'login' && (
+                  <span className="absolute bottom-0 left-0 right-0 h-[2px] bg-neutral-900" />
+                )}
+              </button>
+              <button
+                type="button"
+                id="tab-register"
+                onClick={() => handleModeChange('register')}
+                className={`pb-2.5 text-sm font-medium transition-colors relative cursor-pointer ${
+                  mode === 'register'
+                    ? 'text-neutral-900'
+                    : 'text-neutral-400 hover:text-neutral-600'
+                }`}
+              >
+                {t('auth.registerTab')}
+                {mode === 'register' && (
+                  <span className="absolute bottom-0 left-0 right-0 h-[2px] bg-neutral-900" />
+                )}
+              </button>
+            </div>
+          )}
 
           {/* Success / Confirmation Notification */}
           {successMsg && (
-            <div className="mb-5 p-3.5 bg-neutral-50 border border-neutral-200 rounded-lg flex items-start gap-2.5 text-xs text-neutral-700">
-              <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-neutral-700" />
+            <div
+              id="auth-success-msg"
+              className="mb-5 p-3.5 bg-emerald-50/70 border border-emerald-200/80 rounded-lg flex items-start gap-2.5 text-xs text-emerald-900"
+            >
+              <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-600" />
               <div className="leading-relaxed font-normal">{successMsg}</div>
             </div>
           )}
@@ -232,42 +246,67 @@ export const LoginView: React.FC<LoginViewProps> = ({ onEnterOfflineDemo }) => {
                 autoFocus
                 autoComplete="email"
                 value={email}
-                onChange={(e) => setEmail(e.target.value)}
+                onChange={(e) => {
+                  setEmail(e.target.value);
+                  if (errorMsg) setErrorMsg(null);
+                }}
                 placeholder={t('auth.emailPlaceholder')}
                 className="w-full px-3.5 py-2.5 bg-neutral-50 border border-neutral-200 rounded-lg text-sm text-neutral-900 placeholder:text-neutral-400 focus:outline-none focus:ring-1 focus:ring-neutral-400 focus:bg-white transition-all"
               />
             </div>
 
-            <div>
-              <div className="flex items-center justify-between mb-1.5">
-                <label htmlFor="auth-password" className="block text-xs font-medium text-neutral-600">
-                  {t('auth.passwordLabel')}
-                </label>
-                {mode === 'register' && (
-                  <span className="text-[11px] text-neutral-400">{t('auth.minChars')}</span>
+            {mode !== 'forgot' && (
+              <div>
+                <div className="flex items-center justify-between mb-1.5">
+                  <label htmlFor="auth-password" className="block text-xs font-medium text-neutral-600">
+                    {t('auth.passwordLabel')}
+                  </label>
+                  {mode === 'login' ? (
+                    <button
+                      type="button"
+                      id="btn-forgot-password"
+                      onClick={() => handleModeChange('forgot')}
+                      className="text-[11px] text-neutral-500 hover:text-neutral-900 underline underline-offset-4 transition-colors cursor-pointer"
+                    >
+                      {t('auth.forgotPasswordLink')}
+                    </button>
+                  ) : (
+                    <span className="text-[11px] text-neutral-400">{t('auth.minChars')}</span>
+                  )}
+                </div>
+                <div className="relative">
+                  <input
+                    id="auth-password"
+                    type={showPassword ? 'text' : 'password'}
+                    required
+                    autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
+                    value={password}
+                    onChange={(e) => {
+                      setPassword(e.target.value);
+                      if (errorMsg) {
+                        setErrorMsg(null);
+                      }
+                    }}
+                    placeholder={t('auth.passwordPlaceholder')}
+                    className="w-full pl-3.5 pr-10 py-2.5 bg-neutral-50 border border-neutral-200 rounded-lg text-sm text-neutral-900 placeholder:text-neutral-400 focus:outline-none focus:ring-1 focus:ring-neutral-400 focus:bg-white transition-all"
+                  />
+                  <button
+                    type="button"
+                    tabIndex={-1}
+                    onClick={() => setShowPassword((prev) => !prev)}
+                    aria-label={showPassword ? t('auth.hidePassword') : t('auth.showPassword')}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-neutral-400 hover:text-neutral-700 transition-colors cursor-pointer"
+                  >
+                    {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+                {password.length > 0 && password.length < MIN_PASSWORD_LENGTH && (
+                  <p className="text-[11px] text-neutral-400 mt-1">
+                    {t('auth.passwordMinChars')}
+                  </p>
                 )}
               </div>
-              <input
-                id="auth-password"
-                type="password"
-                required
-                autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
-                value={password}
-                onChange={(e) => {
-                  setPassword(e.target.value);
-                  if (errorMsg) {
-                    setErrorMsg(null);
-                  }
-                }}
-                placeholder={t('auth.passwordPlaceholder')}
-                className="w-full px-3.5 py-2.5 bg-neutral-50 border border-neutral-200 rounded-lg text-sm text-neutral-900 placeholder:text-neutral-400 focus:outline-none focus:ring-1 focus:ring-neutral-400 focus:bg-white transition-all"
-              />
-              {password.length > 0 && password.length < 6 && (
-                <p className="text-[11px] text-neutral-400 mt-1">
-                  {t('auth.passwordMinChars')}
-                </p>
-              )}
-            </div>
+            )}
 
             {/* Error Message */}
             {errorMsg && (
@@ -286,11 +325,21 @@ export const LoginView: React.FC<LoginViewProps> = ({ onEnterOfflineDemo }) => {
             >
               {loading ? (
                 <span className="text-xs opacity-80">
-                  {mode === 'login' ? t('auth.loggingIn') : t('auth.registering')}
+                  {mode === 'forgot'
+                    ? t('auth.sendingReset')
+                    : mode === 'login'
+                    ? t('auth.loggingIn')
+                    : t('auth.registering')}
                 </span>
               ) : (
                 <>
-                  <span>{mode === 'login' ? t('auth.submitLogin') : t('auth.submitRegister')}</span>
+                  <span>
+                    {mode === 'forgot'
+                      ? t('auth.submitReset')
+                      : mode === 'login'
+                      ? t('auth.submitLogin')
+                      : t('auth.submitRegister')}
+                  </span>
                   <ArrowRight className="w-4 h-4" />
                 </>
               )}
@@ -298,33 +347,35 @@ export const LoginView: React.FC<LoginViewProps> = ({ onEnterOfflineDemo }) => {
           </form>
 
           {/* Toggle Switcher Link below form */}
-          <div className="mt-5 text-center">
-            {mode === 'login' ? (
-              <button
-                type="button"
-                id="link-switch-to-register"
-                onClick={() => handleModeChange('register')}
-                className="text-xs text-neutral-500 hover:text-neutral-800 transition-colors cursor-pointer"
-              >
-                {t('auth.noAccount')}{' '}
-                <span className="underline underline-offset-4 font-medium text-neutral-700">
-                  {t('auth.registerLink')}
-                </span>
-              </button>
-            ) : (
-              <button
-                type="button"
-                id="link-switch-to-login"
-                onClick={() => handleModeChange('login')}
-                className="text-xs text-neutral-500 hover:text-neutral-800 transition-colors cursor-pointer"
-              >
-                {t('auth.haveAccount')}{' '}
-                <span className="underline underline-offset-4 font-medium text-neutral-700">
-                  {t('auth.loginLink')}
-                </span>
-              </button>
-            )}
-          </div>
+          {mode !== 'forgot' && (
+            <div className="mt-5 text-center">
+              {mode === 'login' ? (
+                <button
+                  type="button"
+                  id="link-switch-to-register"
+                  onClick={() => handleModeChange('register')}
+                  className="text-xs text-neutral-500 hover:text-neutral-800 transition-colors cursor-pointer"
+                >
+                  {t('auth.noAccount')}{' '}
+                  <span className="underline underline-offset-4 font-medium text-neutral-700">
+                    {t('auth.registerLink')}
+                  </span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  id="link-switch-to-login"
+                  onClick={() => handleModeChange('login')}
+                  className="text-xs text-neutral-500 hover:text-neutral-800 transition-colors cursor-pointer"
+                >
+                  {t('auth.haveAccount')}{' '}
+                  <span className="underline underline-offset-4 font-medium text-neutral-700">
+                    {t('auth.loginLink')}
+                  </span>
+                </button>
+              )}
+            </div>
+          )}
 
           {/* Supabase configuration notice if not configured */}
           {!configured && (
