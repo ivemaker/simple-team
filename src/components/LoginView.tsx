@@ -1,7 +1,18 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { getSupabase, isSupabaseConfigured } from '../lib/supabase';
-import { ArrowLeft, ArrowRight, AlertCircle, CheckCircle2, KeyRound, Eye, EyeOff } from 'lucide-react';
+import {
+  ArrowLeft,
+  ArrowRight,
+  AlertCircle,
+  CheckCircle2,
+  KeyRound,
+  Eye,
+  EyeOff,
+  Send,
+  ExternalLink,
+  Loader2,
+} from 'lucide-react';
 import { LanguageSwitch } from './LanguageSwitch';
 import { translateDbError } from '../i18n/dbErrors';
 import {
@@ -50,12 +61,125 @@ export const LoginView: React.FC<LoginViewProps> = ({ onEnterOfflineDemo }) => {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
+  const [tgLoginState, setTgLoginState] = useState<{
+    status: 'idle' | 'starting' | 'waiting' | 'verifying';
+    code?: string;
+    deepLink?: string | null;
+  }>({ status: 'idle' });
+  const tgPollInFlightRef = useRef(false);
+
   const configured = isSupabaseConfigured();
+
+  const openTelegramDeepLink = (url: string) => {
+    try {
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.target = '_blank';
+      anchor.rel = 'noopener noreferrer';
+      document.body.appendChild(anchor);
+      anchor.click();
+      document.body.removeChild(anchor);
+    } catch {
+      // Fallback: user can still click the explicit deep-link anchor rendered in the card
+    }
+  };
+
+  useEffect(() => {
+    if (tgLoginState.status !== 'waiting' || !tgLoginState.code) {
+      return;
+    }
+
+    let cancelled = false;
+    const code = tgLoginState.code;
+
+    const pollOnce = async () => {
+      if (cancelled || tgPollInFlightRef.current) return;
+      tgPollInFlightRef.current = true;
+      try {
+        const res = await fetch(
+          `/api/auth/telegram-login/poll?code=${encodeURIComponent(code)}`
+        );
+        const data = await res.json().catch(() => ({}));
+        if (cancelled) return;
+
+        if (data?.status === 'ready' && data?.tokenHash) {
+          setTgLoginState({ status: 'verifying' });
+          const supabase = getSupabase();
+          if (!supabase) {
+            setErrorMsg(t('auth.errors.supabaseNotConfigured'));
+            setTgLoginState({ status: 'idle' });
+            return;
+          }
+          const { error: otpErr } = await supabase.auth.verifyOtp({
+            token_hash: data.tokenHash,
+            type: 'magiclink',
+          });
+          if (otpErr) {
+            setErrorMsg(t('auth.telegramLoginVerifyError'));
+            setTgLoginState({ status: 'idle' });
+          }
+          return;
+        }
+
+        if (data?.status === 'expired' || data?.status === 'invalid') {
+          setTgLoginState({ status: 'idle' });
+          setErrorMsg(t('auth.telegramLoginExpired'));
+        }
+      } catch {
+        // Transient network error — keep polling until confirmed or expired
+      } finally {
+        tgPollInFlightRef.current = false;
+      }
+    };
+
+    const intervalId = window.setInterval(() => {
+      void pollOnce();
+    }, 1500);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(intervalId);
+    };
+  }, [tgLoginState.status, tgLoginState.code, t]);
+
+  const handleStartTelegramLogin = async () => {
+    if (!configured) {
+      setErrorMsg(t('auth.errors.supabaseNotConfigured'));
+      return;
+    }
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    setTgLoginState({ status: 'starting' });
+
+    try {
+      const res = await fetch('/api/auth/telegram-login/start', {
+        method: 'POST',
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.code) {
+        throw new Error(data?.error || t('auth.telegramLoginStartError'));
+      }
+      if (!data.deepLink) {
+        throw new Error(t('auth.telegramLoginNoBotError'));
+      }
+
+      setTgLoginState({
+        status: 'waiting',
+        code: data.code,
+        deepLink: data.deepLink,
+      });
+      openTelegramDeepLink(data.deepLink);
+    } catch (err: any) {
+      setTgLoginState({ status: 'idle' });
+      setErrorMsg(err?.message || t('auth.telegramLoginStartError'));
+    }
+  };
 
   const handleModeChange = (newMode: AuthMode) => {
     setMode(newMode);
     setErrorMsg(null);
     setSuccessMsg(null);
+    setTgLoginState({ status: 'idle' });
     if (newMode === 'forgot') {
       setShowPassword(false);
     }
@@ -320,7 +444,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onEnterOfflineDemo }) => {
             <button
               type="submit"
               id="auth-submit-btn"
-              disabled={loading}
+              disabled={loading || tgLoginState.status !== 'idle'}
               className="w-full py-2.5 px-4 bg-neutral-900 hover:bg-neutral-800 active:bg-black disabled:bg-neutral-300 text-white rounded-lg text-sm font-medium transition-colors flex items-center justify-center gap-2 cursor-pointer disabled:cursor-not-allowed mt-2"
             >
               {loading ? (
@@ -345,6 +469,87 @@ export const LoginView: React.FC<LoginViewProps> = ({ onEnterOfflineDemo }) => {
               )}
             </button>
           </form>
+
+          {/* Sign in with Telegram */}
+          {mode !== 'forgot' && configured && (
+            <div className="mt-4">
+              <div className="relative flex items-center justify-center my-3">
+                <div className="border-t border-neutral-100 w-full" />
+                <span className="bg-white px-2.5 text-[11px] text-neutral-400 shrink-0">
+                  {t('auth.orDivider')}
+                </span>
+                <div className="border-t border-neutral-100 w-full" />
+              </div>
+
+              {tgLoginState.status === 'waiting' || tgLoginState.status === 'verifying' ? (
+                <div
+                  id="tg-login-waiting-panel"
+                  className="p-3.5 rounded-lg border border-sky-200/80 bg-sky-50/60 space-y-2.5"
+                >
+                  <div className="flex items-center gap-2 text-xs font-medium text-sky-900">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-600 shrink-0" />
+                    <span>
+                      {tgLoginState.status === 'verifying'
+                        ? t('auth.telegramMiniAppAuthenticating')
+                        : t('auth.telegramLoginWaitingTitle')}
+                    </span>
+                  </div>
+                  {tgLoginState.status === 'waiting' && (
+                    <>
+                      <p className="text-[11px] text-sky-800/80 leading-relaxed">
+                        {t('auth.telegramLoginWaitingDesc')}
+                      </p>
+                      <div className="flex items-center justify-between gap-2 pt-0.5">
+                        {tgLoginState.deepLink ? (
+                          <a
+                            id="tg-login-open-bot-link"
+                            href={tgLoginState.deepLink}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1.5 text-xs font-medium text-sky-700 hover:text-sky-900 underline underline-offset-2"
+                          >
+                            <Send className="w-3.5 h-3.5" />
+                            <span>{t('auth.telegramLoginOpenBot')}</span>
+                            <ExternalLink className="w-3 h-3" />
+                          </a>
+                        ) : (
+                          <span />
+                        )}
+                        <button
+                          type="button"
+                          id="tg-login-cancel-btn"
+                          onClick={() => setTgLoginState({ status: 'idle' })}
+                          className="text-xs text-neutral-500 hover:text-neutral-900 transition-colors cursor-pointer"
+                        >
+                          {t('common.cancel')}
+                        </button>
+                      </div>
+                    </>
+                  )}
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  id="btn-telegram-login"
+                  disabled={loading || tgLoginState.status === 'starting'}
+                  onClick={() => void handleStartTelegramLogin()}
+                  className="w-full py-2.5 px-4 bg-white hover:bg-sky-50/70 text-neutral-800 border border-neutral-200 hover:border-sky-300 rounded-lg text-sm font-medium transition-colors flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+                >
+                  {tgLoginState.status === 'starting' ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin text-sky-600" />
+                      <span className="text-xs">{t('auth.telegramLoginStarting')}</span>
+                    </>
+                  ) : (
+                    <>
+                      <Send className="w-4 h-4 text-sky-600" />
+                      <span>{t('auth.telegramLoginBtn')}</span>
+                    </>
+                  )}
+                </button>
+              )}
+            </div>
+          )}
 
           {/* Toggle Switcher Link below form */}
           {mode !== 'forgot' && (

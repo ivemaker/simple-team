@@ -29,6 +29,7 @@ import {
   TgAccountRow,
   UserRoomInfo,
 } from './focus';
+import { checkTelegramUnlinkAllowed, provisionOrFindTelegramUser } from './auth';
 import { ensureUserInboxRoom } from './inbox';
 import {
   classifyExtractedUrls,
@@ -1136,6 +1137,67 @@ function registerHandlers(bot: Bot): void {
     if (!tgUserId || !chatId) return;
 
     const rawMatch = typeof ctx.match === 'string' ? ctx.match.trim() : '';
+    const loginMatch = rawMatch.match(/^login_([^\s]+)$/i);
+
+    if (loginMatch) {
+      const loginCode = loginMatch[1].trim();
+      const supabase = getSupabaseAdmin();
+      try {
+        const { data: codeRow, error: codeErr } = await supabase
+          .from('tg_link_codes')
+          .select('*')
+          .eq('code', loginCode)
+          .eq('purpose', 'login')
+          .maybeSingle();
+
+        const isExpired =
+          !codeRow ||
+          Boolean(codeRow.used_at) ||
+          (codeRow.expires_at && Date.parse(codeRow.expires_at) <= Date.now());
+
+        if (codeErr || isExpired) {
+          await ctx.reply(st(guessLang, 'tg.login_err_expired'));
+          return;
+        }
+
+        const account = await provisionOrFindTelegramUser(
+          {
+            id: tgUserId,
+            username: ctx.from?.username,
+            first_name: ctx.from?.first_name,
+            last_name: ctx.from?.last_name,
+            language_code: ctx.from?.language_code,
+          },
+          chatId
+        );
+
+        const { error: updErr } = await supabase
+          .from('tg_link_codes')
+          .update({
+            user_id: account.userId,
+            tg_user_id: tgUserId,
+            confirmed_at: new Date().toISOString(),
+          })
+          .eq('code', loginCode)
+          .eq('purpose', 'login')
+          .is('used_at', null);
+
+        if (updErr) {
+          await ctx.reply(st(guessLang, 'tg.login_err_failed'));
+          return;
+        }
+
+        const userLang = account.isNew ? guessLang : await getUserLang(account.userId);
+        await ctx.reply(
+          st(userLang, account.isNew ? 'tg.login_confirmed_new' : 'tg.login_confirmed_existing')
+        );
+      } catch (loginErr: any) {
+        console.error('/start login_<code> error:', loginErr?.message || loginErr);
+        await ctx.reply(st(guessLang, 'tg.login_err_failed'));
+      }
+      return;
+    }
+
     const linkMatch = rawMatch.match(/^link_([^\s]+)$/i);
 
     if (linkMatch) {
@@ -1268,6 +1330,22 @@ function registerHandlers(bot: Bot): void {
     const supabase = getSupabaseAdmin();
 
     try {
+      let profile: any = null;
+      const profRes = await supabase
+        .from('profiles')
+        .select('has_real_email, can_unlink_telegram, email')
+        .eq('id', existing.user_id)
+        .maybeSingle();
+
+      if (!profRes.error) {
+        profile = profRes.data;
+      }
+
+      if (!checkTelegramUnlinkAllowed(profile)) {
+        await ctx.reply(st(userLang, 'tg.unlink_blocked_no_email'));
+        return;
+      }
+
       await supabase.from('tg_outbox').delete().eq('user_id', existing.user_id);
       if (chatId) {
         await supabase.from('tg_outbox').delete().eq('chat_id', chatId);

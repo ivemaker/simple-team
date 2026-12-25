@@ -19,6 +19,7 @@ import { ShareRoomModal } from './ShareRoomModal';
 import { ProfileModal } from './ProfileModal';
 import { AuditLogModal } from './AuditLogModal';
 import { UserAvatar, getPersonLabel, getPersonTooltip, userColor } from '../utils/userColor';
+import { formatDisplayEmail, isSyntheticTelegramEmail } from '../utils/telegramWebApp';
 import {
   addRoomComment,
   buildCommentThreads,
@@ -1342,27 +1343,43 @@ export const Canvas: React.FC<CanvasProps> = ({
     if (!userId || isOfflineDemo) return;
     const supabase = getSupabase();
     if (!supabase) return;
-    supabase
-      .from('profiles')
-      .select('id, email, display_name, nickname, avatar_url, role')
-      .eq('id', userId)
-      .maybeSingle()
-      .then(({ data }) => {
-        if (data) {
-          setMyProfile({
-            id: data.id,
-            email: data.email || userEmail || null,
-            display_name: data.display_name || null,
-            nickname: data.nickname || null,
-            avatar_url: data.avatar_url || null,
-            role: data.role || null,
-            name: data.display_name || null,
-          });
-          if (data.role) {
-            setCurrentUserRole(data.role);
-          }
+    let cancelled = false;
+    const loadMyProfile = async () => {
+      let res: any = await supabase
+        .from('profiles')
+        .select('id, email, display_name, nickname, avatar_url, role, has_real_email, can_unlink_telegram')
+        .eq('id', userId)
+        .maybeSingle();
+      if (res.error) {
+        res = await supabase
+          .from('profiles')
+          .select('id, email, display_name, nickname, avatar_url, role')
+          .eq('id', userId)
+          .maybeSingle();
+      }
+      if (cancelled) return;
+      const data = res?.data;
+      if (data) {
+        setMyProfile({
+          id: data.id,
+          email: data.email || userEmail || null,
+          display_name: data.display_name || null,
+          nickname: data.nickname || null,
+          avatar_url: data.avatar_url || null,
+          role: data.role || null,
+          has_real_email: data.has_real_email ?? null,
+          can_unlink_telegram: data.can_unlink_telegram ?? null,
+          name: data.display_name || null,
+        });
+        if (data.role) {
+          setCurrentUserRole(data.role);
         }
-      });
+      }
+    };
+    void loadMyProfile();
+    return () => {
+      cancelled = true;
+    };
   }, [userId, userEmail, isOfflineDemo]);
 
   const [activePings, setActivePings] = useState<ActivePingMarker[]>([]);
@@ -17755,8 +17772,14 @@ export const Canvas: React.FC<CanvasProps> = ({
                 nickname: myProfile?.nickname,
                 avatar_url: myProfile?.avatar_url,
               };
-              const currentLabel = getPersonLabel(currentPerson, userEmail || t('canvas.profile'));
-              const currentTooltip = getPersonTooltip(currentPerson, userEmail || t('canvas.profile'));
+              const currentLabel = getPersonLabel(
+                currentPerson,
+                formatDisplayEmail(userEmail) || t('canvas.profile')
+              );
+              const currentTooltip = getPersonTooltip(
+                currentPerson,
+                formatDisplayEmail(userEmail) || t('canvas.profile')
+              );
 
               return (
               <div ref={profileMenuRef} className="relative z-50">
@@ -17839,7 +17862,7 @@ export const Canvas: React.FC<CanvasProps> = ({
                             @{myProfile.nickname}
                           </div>
                         )}
-                        {userEmail && (
+                        {userEmail && !isSyntheticTelegramEmail(userEmail) && (
                           <div className="text-[10px] text-neutral-400 truncate">
                             {userEmail}
                           </div>

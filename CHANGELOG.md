@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.21.0] — Бесшовная авторизация через Telegram (Mini App и веб-вход) и привязка email
+
+### Этап 3, шаг 3.1 (0.21.0)
+- Поднята версия клиента в `src/version.ts` до `'0.21.0'`.
+- **Серверный модуль Telegram Auth (`server/telegram/auth.ts`):**
+  - реализована криптографическая проверка `window.Telegram.WebApp.initData` (`verifyTelegramWebAppInitData`: `HMAC-SHA256('WebAppData', botToken)`, `crypto.timingSafeEqual`, проверка срока годности `auth_date` и защиты от будущего времени);
+  - добавлен сервис `provisionOrFindTelegramUser(tgUser, dmChatId?)`: находит существующий аккаунт по `tg_accounts` (и обновляет метаданные) либо создаёт новый аккаунт без почты через `supabase.auth.admin.createUser` с синтетическим адресом `tg_<id>@telegram.simpleteam.local` (`has_real_email: false`, `can_unlink_telegram: false`, подбор свободного `nickname` и сохранение корневой комнаты от триггера БД + `ensureUserInboxRoom`);
+  - добавлены `issueSupabaseSessionOtp` (`generateLink({ type: 'magiclink' })`), `isSyntheticTelegramEmail` и `checkTelegramUnlinkAllowed`.
+- **HTTP-эндпоинты и сценарии бота (`server/telegram/routes.ts`, `server/telegram/bot.ts`, `server/i18n/{ru,en}.ts`):**
+  - добавлены `POST /api/auth/telegram-webapp`, `POST /api/auth/telegram-login/start` и `GET /api/auth/telegram-login/poll` (с атомарной одноразовой пометкой `used_at` для защиты от повторного использования);
+  - в `/start login_<code>` реализовано подтверждение веб-входа в ЛС бота с авто-созданием или поиском аккаунта и выдачей подтверждения;
+  - `/unlink` и `POST /api/telegram/unlink` заблокированы (HTTP `403` / подсказка в ЛС), пока у пользователя не привязан и не подтверждён реальный email (`has_real_email === false` или `can_unlink_telegram === false`); `GET /api/telegram/status` возвращает `has_real_email` и `can_unlink_telegram`.
+- **Mini App, вход на сайте и профиль (`index.html`, `src/App.tsx`, `src/components/LoginView.tsx`, `src/components/ProfileModal.tsx`, `src/utils/telegramWebApp.ts`):**
+  - подключён `telegram-web-app.js`; при открытии внутри Telegram Mini App выполняется автоматический вход по `initData` через `verifyOtp` без мигания экрана логина и с развёртыванием вьюпорта (`ready()`, `expand()`);
+  - на экране входа добавлена кнопка «Войти через Telegram» (переход к боту без `window.open`, поллинг `1.5с` и кнопка отмены);
+  - в Профиле для Telegram-аккаунтов без реальной почты показывается мягкое предложение привязать email (+ опционально пароль) через `supabase.auth.updateUser` и синхронизация через RPC `sync_my_verified_email`; кнопка отвязки Telegram скрыта до подтверждения почты;
+  - синтетический email `@telegram.simpleteam.local` замаскирован во всём интерфейсе (`ProfileModal`, `Canvas`, `ShareRoomModal`, `userColor`).
+
+#### Для соцсетей / релиза
+- В SimpleTeam 0.21.0 появился вход через Telegram в один клик — как в веб-версии, так и автоматически внутри Telegram Mini App: новый аккаунт создаётся сам даже без почты, а при желании email и пароль можно привязать позже в Профиле.
+
 ## [0.20.5] — Создание комнат `create_room`, быстрый перевод карточек в Telegram, управление доступом по `@username` и упрощение удаления в ЛС
 
 ### Патч 0.20.5

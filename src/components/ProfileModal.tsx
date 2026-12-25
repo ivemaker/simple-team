@@ -29,9 +29,11 @@ import { ImageCropModal, GifCropResult } from './ImageCropModal';
 import {
   getLocalizedAuthErrorKey,
   hasEmailPasswordProvider,
+  isBasicValidEmail,
   MIN_PASSWORD_LENGTH,
   validateNewPasswordPair,
 } from '../utils/passwordAuth';
+import { isSyntheticTelegramEmail } from '../utils/telegramWebApp';
 
 interface ProfileModalProps {
   isOpen: boolean;
@@ -134,6 +136,8 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
     digest_time?: string;
     quiet_hours?: string | null;
     notify_settings?: Record<string, boolean>;
+    has_real_email?: boolean;
+    can_unlink_telegram?: boolean;
     botUsername: string | null;
   } | null>(null);
   const [tgLinkData, setTgLinkData] = useState<{
@@ -144,6 +148,14 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
   } | null>(null);
   const [tgNotice, setTgNotice] = useState<string | null>(null);
   const [tgError, setTgError] = useState<string | null>(null);
+
+  // Bind email state (for accounts provisioned via Telegram without real email)
+  const [bindEmailInput, setBindEmailInput] = useState('');
+  const [bindPasswordInput, setBindPasswordInput] = useState('');
+  const [showBindPassword, setShowBindPassword] = useState(false);
+  const [bindEmailSaving, setBindEmailSaving] = useState(false);
+  const [bindEmailError, setBindEmailError] = useState<string | null>(null);
+  const [bindEmailSuccess, setBindEmailSuccess] = useState<string | null>(null);
 
   // Password change state
   const [hasEmailProvider, setHasEmailProvider] = useState(false);
@@ -186,6 +198,8 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
         digest_time: typeof data.digest_time === 'string' ? data.digest_time : '09:00',
         quiet_hours: data.quiet_hours === null ? null : typeof data.quiet_hours === 'string' ? data.quiet_hours : '23:00-08:00',
         notify_settings: data.notify_settings && typeof data.notify_settings === 'object' ? data.notify_settings : undefined,
+        has_real_email: typeof data.has_real_email === 'boolean' ? data.has_real_email : undefined,
+        can_unlink_telegram: typeof data.can_unlink_telegram === 'boolean' ? data.can_unlink_telegram : undefined,
         botUsername: data.botUsername ?? null,
       });
       if (data.linked) {
@@ -263,6 +277,11 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
       setTgLinkData(null);
       setTgNotice(null);
       setTgError(null);
+      setBindEmailInput('');
+      setBindPasswordInput('');
+      setShowBindPassword(false);
+      setBindEmailError(null);
+      setBindEmailSuccess(null);
       setPasswordSectionOpen(false);
       setCurrentPassword('');
       setNewPassword('');
@@ -282,7 +301,8 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
             setHasEmailProvider(hasEmailPasswordProvider(data?.user));
           })
           .catch(() => {
-            setHasEmailProvider(Boolean(profile?.email || userEmail));
+            const fallbackEmail = profile?.email || userEmail;
+            setHasEmailProvider(Boolean(fallbackEmail) && !isSyntheticTelegramEmail(fallbackEmail));
           });
       }
     }
@@ -304,6 +324,20 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
   if (!isOpen) return null;
 
   const effectiveEmail = profile?.email || userEmail || '';
+  const hasSyntheticEmail = isSyntheticTelegramEmail(effectiveEmail);
+  const hasRealEmail =
+    tgStatus?.has_real_email !== undefined
+      ? tgStatus.has_real_email && !hasSyntheticEmail
+      : profile?.has_real_email !== undefined && profile?.has_real_email !== null
+      ? Boolean(profile.has_real_email) && !hasSyntheticEmail
+      : Boolean(effectiveEmail) && !hasSyntheticEmail;
+  const canUnlinkTelegram =
+    tgStatus?.can_unlink_telegram !== undefined
+      ? Boolean(tgStatus.can_unlink_telegram) && hasRealEmail
+      : profile?.can_unlink_telegram !== undefined && profile?.can_unlink_telegram !== null
+      ? Boolean(profile.can_unlink_telegram) && hasRealEmail
+      : hasRealEmail;
+
   const cleanNickPreview = nickname.trim().toLowerCase();
   const isNickValid = NICKNAME_REGEX.test(cleanNickPreview);
 
@@ -509,12 +543,84 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
     }
   };
 
+  const handleBindEmail = async () => {
+    if (bindEmailSaving) return;
+    setBindEmailError(null);
+    setBindEmailSuccess(null);
+
+    const cleanBindEmail = bindEmailInput.trim().toLowerCase();
+    if (!isBasicValidEmail(cleanBindEmail)) {
+      setBindEmailError(t('auth.errors.invalidEmail'));
+      return;
+    }
+
+    if (bindPasswordInput && bindPasswordInput.length < MIN_PASSWORD_LENGTH) {
+      setBindEmailError(t('auth.passwordMinChars'));
+      return;
+    }
+
+    const supabase = getSupabase();
+    if (!supabase) {
+      setBindEmailError(t('errors.generic'));
+      return;
+    }
+
+    setBindEmailSaving(true);
+    try {
+      const payload: { email: string; password?: string } = {
+        email: cleanBindEmail,
+      };
+      if (bindPasswordInput) {
+        payload.password = bindPasswordInput;
+      }
+
+      const { data, error } = await supabase.auth.updateUser(payload);
+      if (error) {
+        const key = getLocalizedAuthErrorKey(error, 'register');
+        setBindEmailError(
+          key === 'auth.errors.registerFailed' ? t('profile.bindEmailFailed') : t(key)
+        );
+        return;
+      }
+
+      const updatedUserEmail = data?.user?.email?.trim().toLowerCase() || '';
+      if (updatedUserEmail === cleanBindEmail && !isSyntheticTelegramEmail(updatedUserEmail)) {
+        await Promise.resolve(supabase.rpc('sync_my_verified_email')).catch(() => {});
+        onProfileUpdated({
+          email: cleanBindEmail,
+          has_real_email: true,
+          can_unlink_telegram: true,
+        });
+        setBindEmailSuccess(t('profile.bindEmailUpdatedToast'));
+        onShowToast?.(t('profile.bindEmailUpdatedToast'));
+        void fetchTelegramStatus(false);
+      } else {
+        setBindEmailSuccess(t('profile.bindEmailSent', { email: cleanBindEmail }));
+        onShowToast?.(t('profile.bindEmailSentToast'));
+      }
+      setBindPasswordInput('');
+      setShowBindPassword(false);
+    } catch (err: any) {
+      setBindEmailError(err?.message || t('profile.bindEmailFailed'));
+    } finally {
+      setBindEmailSaving(false);
+    }
+  };
+
+  const handleBindEmailKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      e.stopPropagation();
+      void handleBindEmail();
+    }
+  };
+
   const handleChangePassword = async () => {
     if (passwordSaving) return;
     setPasswordError(null);
     setPasswordSuccessMsg(null);
 
-    const requireCurrent = hasEmailProvider && Boolean(effectiveEmail);
+    const requireCurrent = hasEmailProvider && hasRealEmail;
     const validation = validateNewPasswordPair({
       newPassword,
       confirmPassword,
@@ -782,55 +888,57 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                 )}
               </div>
 
-              {/* Read-only Email */}
-              <div>
-                <label className="text-xs font-medium text-neutral-700 flex items-center gap-1.5 mb-1.5">
-                  <Mail className="w-3.5 h-3.5 text-neutral-400" />
-                  <span>{t('profile.emailLabel')}</span>
-                </label>
-                <div className="w-full px-3 py-2 text-sm rounded-xl border border-neutral-200/80 bg-neutral-50 text-neutral-500 select-all truncate">
-                  {effectiveEmail || '—'}
-                </div>
-              </div>
-
-              {/* Password Change Collapsible Block */}
-              <div className="rounded-xl border border-neutral-200/80 bg-neutral-50/40 overflow-hidden">
-                <button
-                  type="button"
-                  id="profile-password-toggle-btn"
-                  onClick={() => {
-                    setPasswordSectionOpen((prev) => !prev);
-                    setPasswordError(null);
-                    if (!passwordSectionOpen) {
-                      setPasswordSuccessMsg(null);
-                    }
-                  }}
-                  className="w-full px-3 py-2.5 flex items-center justify-between text-xs font-medium text-neutral-700 hover:bg-neutral-50 transition-colors cursor-pointer"
-                >
-                  <span className="flex items-center gap-1.5">
-                    <KeyRound className="w-3.5 h-3.5 text-neutral-400" />
-                    <span>{t('profile.changePasswordTitle')}</span>
-                  </span>
-                  {passwordSectionOpen ? (
-                    <ChevronUp className="w-3.5 h-3.5 text-neutral-400" />
-                  ) : (
-                    <ChevronDown className="w-3.5 h-3.5 text-neutral-400" />
-                  )}
-                </button>
-
-                {passwordSuccessMsg && !passwordSectionOpen && (
-                  <div
-                    id="profile-password-success"
-                    className="mx-3 mb-2.5 px-2.5 py-2 rounded-lg bg-emerald-50 border border-emerald-200/80 text-emerald-800 text-[11px] flex items-center gap-1.5"
-                  >
-                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0 text-emerald-600" />
-                    <span>{passwordSuccessMsg}</span>
+              {/* Email or Soft Email Binding Prompt */}
+              {hasRealEmail ? (
+                <>
+                  <div>
+                    <label className="text-xs font-medium text-neutral-700 flex items-center gap-1.5 mb-1.5">
+                      <Mail className="w-3.5 h-3.5 text-neutral-400" />
+                      <span>{t('profile.emailLabel')}</span>
+                    </label>
+                    <div className="w-full px-3 py-2 text-sm rounded-xl border border-neutral-200/80 bg-neutral-50 text-neutral-500 select-all truncate">
+                      {effectiveEmail || '—'}
+                    </div>
                   </div>
-                )}
 
-                {passwordSectionOpen && (
-                  <div className="px-3 pb-3 pt-1 border-t border-neutral-200/60 space-y-2.5 bg-white/70">
-                    {hasEmailProvider && Boolean(effectiveEmail) && (
+                  {/* Password Change Collapsible Block */}
+                  <div className="rounded-xl border border-neutral-200/80 bg-neutral-50/40 overflow-hidden">
+                    <button
+                      type="button"
+                      id="profile-password-toggle-btn"
+                      onClick={() => {
+                        setPasswordSectionOpen((prev) => !prev);
+                        setPasswordError(null);
+                        if (!passwordSectionOpen) {
+                          setPasswordSuccessMsg(null);
+                        }
+                      }}
+                      className="w-full px-3 py-2.5 flex items-center justify-between text-xs font-medium text-neutral-700 hover:bg-neutral-50 transition-colors cursor-pointer"
+                    >
+                      <span className="flex items-center gap-1.5">
+                        <KeyRound className="w-3.5 h-3.5 text-neutral-400" />
+                        <span>{t('profile.changePasswordTitle')}</span>
+                      </span>
+                      {passwordSectionOpen ? (
+                        <ChevronUp className="w-3.5 h-3.5 text-neutral-400" />
+                      ) : (
+                        <ChevronDown className="w-3.5 h-3.5 text-neutral-400" />
+                      )}
+                    </button>
+
+                    {passwordSuccessMsg && !passwordSectionOpen && (
+                      <div
+                        id="profile-password-success"
+                        className="mx-3 mb-2.5 px-2.5 py-2 rounded-lg bg-emerald-50 border border-emerald-200/80 text-emerald-800 text-[11px] flex items-center gap-1.5"
+                      >
+                        <CheckCircle2 className="w-3.5 h-3.5 shrink-0 text-emerald-600" />
+                        <span>{passwordSuccessMsg}</span>
+                      </div>
+                    )}
+
+                    {passwordSectionOpen && (
+                      <div className="px-3 pb-3 pt-1 border-t border-neutral-200/60 space-y-2.5 bg-white/70">
+                        {hasEmailProvider && hasRealEmail && (
                       <div>
                         <label
                           htmlFor="profile-current-password"
@@ -982,6 +1090,127 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                   </div>
                 )}
               </div>
+                </>
+              ) : (
+                <div
+                  id="profile-bind-email-card"
+                  className="rounded-xl border border-amber-200/90 bg-amber-50/45 p-3.5 space-y-2.5"
+                >
+                  <div className="flex items-start gap-2">
+                    <Mail className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-neutral-900">
+                        {t('profile.bindEmailTitle')}
+                      </div>
+                      <p className="text-[11px] text-neutral-600 leading-relaxed mt-0.5">
+                        {t('profile.bindEmailHint')}
+                      </p>
+                    </div>
+                  </div>
+
+                  {bindEmailSuccess && (
+                    <div
+                      id="profile-bind-email-success"
+                      className="px-2.5 py-2 rounded-lg bg-emerald-50 border border-emerald-200/80 text-emerald-800 text-[11px] flex items-start gap-1.5"
+                    >
+                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0 mt-0.5 text-emerald-600" />
+                      <span className="leading-relaxed">{bindEmailSuccess}</span>
+                    </div>
+                  )}
+
+                  <div className="space-y-2">
+                    <div>
+                      <label
+                        htmlFor="profile-bind-email-input"
+                        className="block text-[11px] font-medium text-neutral-700 mb-1"
+                      >
+                        {t('profile.bindEmailInputLabel')}
+                      </label>
+                      <input
+                        id="profile-bind-email-input"
+                        type="email"
+                        autoComplete="email"
+                        value={bindEmailInput}
+                        onKeyDown={handleBindEmailKeyDown}
+                        onChange={(e) => {
+                          setBindEmailInput(e.target.value);
+                          if (bindEmailError) setBindEmailError(null);
+                        }}
+                        placeholder={t('auth.emailPlaceholder')}
+                        className="w-full px-3 py-1.5 text-xs rounded-lg border border-neutral-200 bg-white text-neutral-900 placeholder:text-neutral-400 focus:outline-hidden focus:ring-2 focus:ring-neutral-200/70 focus:border-neutral-400"
+                      />
+                    </div>
+
+                    <div>
+                      <div className="flex items-center justify-between mb-1">
+                        <label
+                          htmlFor="profile-bind-password-input"
+                          className="block text-[11px] font-medium text-neutral-700"
+                        >
+                          {t('profile.bindEmailPasswordLabel')}
+                        </label>
+                        <span className="text-[10px] text-neutral-400">{t('auth.minChars')}</span>
+                      </div>
+                      <div className="relative">
+                        <input
+                          id="profile-bind-password-input"
+                          type={showBindPassword ? 'text' : 'password'}
+                          autoComplete="new-password"
+                          value={bindPasswordInput}
+                          onKeyDown={handleBindEmailKeyDown}
+                          onChange={(e) => {
+                            setBindPasswordInput(e.target.value);
+                            if (bindEmailError) setBindEmailError(null);
+                          }}
+                          placeholder={t('auth.passwordPlaceholder')}
+                          className="w-full pl-3 pr-9 py-1.5 text-xs rounded-lg border border-neutral-200 bg-white text-neutral-900 placeholder:text-neutral-400 focus:outline-hidden focus:ring-2 focus:ring-neutral-200/70 focus:border-neutral-400"
+                        />
+                        <button
+                          type="button"
+                          tabIndex={-1}
+                          onClick={() => setShowBindPassword((prev) => !prev)}
+                          aria-label={showBindPassword ? t('auth.hidePassword') : t('auth.showPassword')}
+                          className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-neutral-400 hover:text-neutral-700 cursor-pointer"
+                        >
+                          {showBindPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                        </button>
+                      </div>
+                      <p className="text-[10px] text-neutral-500 mt-1">
+                        {t('profile.bindEmailPasswordHint')}
+                      </p>
+                    </div>
+                  </div>
+
+                  {bindEmailError && (
+                    <p
+                      id="profile-bind-email-error"
+                      className="text-[11px] text-rose-600 flex items-center gap-1"
+                    >
+                      <AlertCircle className="w-3 h-3 shrink-0" />
+                      <span>{bindEmailError}</span>
+                    </p>
+                  )}
+
+                  <div className="flex justify-end">
+                    <button
+                      type="button"
+                      id="profile-bind-email-btn"
+                      disabled={bindEmailSaving || !bindEmailInput.trim()}
+                      onClick={() => void handleBindEmail()}
+                      className="px-3 py-1.5 text-xs font-medium bg-neutral-900 hover:bg-black text-white rounded-lg transition-colors cursor-pointer flex items-center gap-1.5 disabled:opacity-45"
+                    >
+                      {bindEmailSaving ? (
+                        <>
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          <span>{t('profile.bindEmailSaving')}</span>
+                        </>
+                      ) : (
+                        <span>{t('profile.bindEmailBtn')}</span>
+                      )}
+                    </button>
+                  </div>
+                </div>
+              )}
 
               {/* Telegram Connection Block */}
               <div className="pt-3 border-t border-neutral-100 space-y-2">
@@ -1017,50 +1246,59 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                           </div>
                         )}
                       </div>
-                      <button
-                        type="button"
-                        id="profile-telegram-unlink-btn"
-                        disabled={tgActionLoading}
-                        onClick={async () => {
-                          setTgError(null);
-                          setTgNotice(null);
-                          setTgActionLoading(true);
-                          try {
-                            const supabase = getSupabase();
-                            const token = (await supabase?.auth.getSession())?.data.session?.access_token;
-                            if (!token) throw new Error(t('errors.unauthorizedFileAction'));
+                      {canUnlinkTelegram ? (
+                        <button
+                          type="button"
+                          id="profile-telegram-unlink-btn"
+                          disabled={tgActionLoading}
+                          onClick={async () => {
+                            setTgError(null);
+                            setTgNotice(null);
+                            setTgActionLoading(true);
+                            try {
+                              const supabase = getSupabase();
+                              const token = (await supabase?.auth.getSession())?.data.session?.access_token;
+                              if (!token) throw new Error(t('errors.unauthorizedFileAction'));
 
-                            const res = await fetch('/api/telegram/unlink', {
-                              method: 'POST',
-                              headers: { Authorization: `Bearer ${token}` },
-                            });
-                            const data = await res.json().catch(() => ({}));
-                            if (!res.ok) {
-                              throw new Error(data?.error || t('profile.telegramError'));
+                              const res = await fetch('/api/telegram/unlink', {
+                                method: 'POST',
+                                headers: { Authorization: `Bearer ${token}` },
+                              });
+                              const data = await res.json().catch(() => ({}));
+                              if (!res.ok) {
+                                throw new Error(data?.error || t('profile.telegramError'));
+                              }
+                              setTgStatus((prev) =>
+                                prev
+                                  ? { ...prev, linked: false, username: null, first_name: null, blocked_at: null }
+                                  : null
+                              );
+                              onShowToast?.(t('profile.telegramUnlinked'));
+                            } catch (err: any) {
+                              setTgError(err?.message || t('profile.telegramError'));
+                            } finally {
+                              setTgActionLoading(false);
                             }
-                            setTgStatus((prev) =>
-                              prev
-                                ? { ...prev, linked: false, username: null, first_name: null, blocked_at: null }
-                                : null
-                            );
-                            onShowToast?.(t('profile.telegramUnlinked'));
-                          } catch (err: any) {
-                            setTgError(err?.message || t('profile.telegramError'));
-                          } finally {
-                            setTgActionLoading(false);
-                          }
-                        }}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded-lg text-rose-600 hover:bg-rose-50 border border-rose-200/70 transition-colors cursor-pointer disabled:opacity-50 shrink-0"
-                      >
-                        {tgActionLoading ? (
-                          <Loader2 className="w-3 h-3 animate-spin" />
-                        ) : (
-                          <Unlink className="w-3 h-3" />
-                        )}
-                        <span>
-                          {tgActionLoading ? t('profile.telegramUnlinking') : t('profile.telegramUnlink')}
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded-lg text-rose-600 hover:bg-rose-50 border border-rose-200/70 transition-colors cursor-pointer disabled:opacity-50 shrink-0"
+                        >
+                          {tgActionLoading ? (
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                          ) : (
+                            <Unlink className="w-3 h-3" />
+                          )}
+                          <span>
+                            {tgActionLoading ? t('profile.telegramUnlinking') : t('profile.telegramUnlink')}
+                          </span>
+                        </button>
+                      ) : (
+                        <span
+                          id="profile-telegram-primary-badge"
+                          className="text-[11px] text-neutral-500 text-right max-w-[180px] leading-tight shrink-0"
+                        >
+                          {t('profile.telegramPrimarySignIn')}
                         </span>
-                      </button>
+                      )}
                     </div>
 
                     {tgStatus.blocked_at && (

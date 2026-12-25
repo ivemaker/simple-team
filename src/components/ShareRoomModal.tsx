@@ -7,6 +7,7 @@ import { parseCardContent } from '../utils/cardMetadata';
 import { translateDbError } from '../i18n/dbErrors';
 import { RoomMemberInfo } from '../types';
 import { UserAvatar, getPersonLabel, getPersonTooltip } from '../utils/userColor';
+import { isSyntheticTelegramEmail } from '../utils/telegramWebApp';
 
 interface RoomAccessItem {
   access_id: string;
@@ -861,13 +862,19 @@ export const ShareRoomModal: React.FC<ShareRoomModalProps> = ({
                             >
                               {getPersonLabel(ownerMember, t('share.memberFallback'))}
                             </div>
-                            {(ownerMember.nickname || ownerMember.email) && (
-                              <div className="text-[10px] text-neutral-400 truncate">
-                                {ownerMember.display_name && ownerMember.nickname
-                                  ? `@${ownerMember.nickname}`
-                                  : ownerMember.email}
-                              </div>
-                            )}
+                            {(() => {
+                              const visibleOwnerEmail = !isSyntheticTelegramEmail(ownerMember.email)
+                                ? ownerMember.email
+                                : null;
+                              if (!ownerMember.nickname && !visibleOwnerEmail) return null;
+                              return (
+                                <div className="text-[10px] text-neutral-400 truncate">
+                                  {ownerMember.display_name && ownerMember.nickname
+                                    ? `@${ownerMember.nickname}`
+                                    : visibleOwnerEmail}
+                                </div>
+                              );
+                            })()}
                           </div>
                         </div>
                         <span className="text-[11px] font-medium px-2 py-0.5 rounded-md border shrink-0 bg-amber-50 text-amber-800 border-amber-200">
@@ -889,12 +896,18 @@ export const ShareRoomModal: React.FC<ShareRoomModalProps> = ({
                       nickname: item.nickname ?? matchedMember?.nickname ?? null,
                       avatar_url: item.avatar_url ?? matchedMember?.avatar_url ?? null,
                     };
+                    const visibleGrantedByEmail = !isSyntheticTelegramEmail(item.granted_by_email)
+                      ? item.granted_by_email
+                      : null;
                     const grantedByMember = item.granted_by
                       ? roomMembers.find((m) => m.user_id === item.granted_by)
                       : undefined;
                     const grantedByLabel = grantedByMember
-                      ? getPersonLabel(grantedByMember, item.granted_by_email || t('share.memberFallback'))
-                      : item.granted_by_email;
+                      ? getPersonLabel(grantedByMember, visibleGrantedByEmail || t('share.memberFallback'))
+                      : visibleGrantedByEmail;
+                    const visiblePersonEmail = !isSyntheticTelegramEmail(person.email)
+                      ? person.email
+                      : null;
 
                     return (
                       <div
@@ -915,9 +928,9 @@ export const ShareRoomModal: React.FC<ShareRoomModalProps> = ({
                             >
                               {getPersonLabel(person, t('share.memberFallback'))}
                             </div>
-                            {person.display_name && (person.nickname || person.email) && (
+                            {person.display_name && (person.nickname || visiblePersonEmail) && (
                               <div className="text-[10px] text-neutral-400 truncate">
-                                {person.nickname ? `@${person.nickname}` : person.email}
+                                {person.nickname ? `@${person.nickname}` : visiblePersonEmail}
                               </div>
                             )}
                             {grantedByLabel && (
@@ -1015,11 +1028,17 @@ export const ShareRoomModal: React.FC<ShareRoomModalProps> = ({
                           >
                             {getPersonLabel(m, t('share.memberFallback'))}
                           </div>
-                          {m.display_name && (m.nickname || m.email) && (
-                            <div className="text-[10px] text-neutral-400 truncate">
-                              {m.nickname ? `@${m.nickname}` : m.email}
-                            </div>
-                          )}
+                          {(() => {
+                            const visibleMemberEmail = !isSyntheticTelegramEmail(m.email)
+                              ? m.email
+                              : null;
+                            if (!m.display_name || (!m.nickname && !visibleMemberEmail)) return null;
+                            return (
+                              <div className="text-[10px] text-neutral-400 truncate">
+                                {m.nickname ? `@${m.nickname}` : visibleMemberEmail}
+                              </div>
+                            );
+                          })()}
                         </div>
                       </div>
                       <span

@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import i18n from '../i18n';
+import { isSyntheticTelegramEmail } from './telegramWebApp';
 
 export const USER_COLOR_PALETTE = [
   '#E5484D',
@@ -217,7 +218,8 @@ function getNormalizedPersonFields(person?: PersonLike | null) {
   const nickname =
     typeof rawNick === 'string' ? rawNick.trim().replace(/^@+/, '') : '';
   const rawEmail = person.email ?? person.author_email ?? '';
-  const email = typeof rawEmail === 'string' ? rawEmail.trim() : '';
+  const trimmedEmail = typeof rawEmail === 'string' ? rawEmail.trim() : '';
+  const email = isSyntheticTelegramEmail(trimmedEmail) ? '' : trimmedEmail;
   const rawAvatar = person.avatar_url ?? person.author_avatar_url ?? null;
   const avatarUrl =
     typeof rawAvatar === 'string' && rawAvatar.trim().length > 0
@@ -285,7 +287,7 @@ export function userInitial(
       if (cleanSource) return cleanSource[0].toUpperCase();
     }
   }
-  if (!labelOrEmail) return '?';
+  if (!labelOrEmail || isSyntheticTelegramEmail(labelOrEmail)) return '?';
   const clean = labelOrEmail.trim().replace(/^@+/, '');
   if (!clean) return '?';
   return clean[0].toUpperCase();
@@ -331,8 +333,8 @@ export const UserAvatar: React.FC<UserAvatarProps> = ({
     nickname !== undefined
       ? (nickname || '').trim().replace(/^@+/, '')
       : fromPerson.nickname;
-  const resolvedEmail =
-    email !== undefined ? email || '' : fromPerson.email;
+  const rawPropEmail = email !== undefined ? email || '' : fromPerson.email;
+  const resolvedEmail = isSyntheticTelegramEmail(rawPropEmail) ? '' : rawPropEmail;
   const resolvedAvatarUrl =
     avatarUrl !== undefined
       ? avatarUrl && avatarUrl.trim().length > 0

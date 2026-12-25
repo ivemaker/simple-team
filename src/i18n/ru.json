@@ -96,7 +96,18 @@
       "updatePasswordFailed": "Не удалось обновить пароль. Попробуйте запросить ссылку снова.",
       "samePassword": "Новый пароль должен отличаться от текущего",
       "supabaseNotConfigured": "Supabase не настроен. Добавьте VITE_SUPABASE_URL и VITE_SUPABASE_ANON_KEY в Secrets Manager."
-    }
+    },
+    "orDivider": "или",
+    "telegramLoginBtn": "Войти через Telegram",
+    "telegramLoginStarting": "Создаём ссылку…",
+    "telegramLoginWaitingTitle": "Подтвердите вход в Telegram",
+    "telegramLoginWaitingDesc": "Откройте бота и нажмите Start. Как только подтвердите — вход завершится автоматически.",
+    "telegramLoginOpenBot": "Открыть бота в Telegram",
+    "telegramLoginNoBotError": "Бот Telegram не настроен на сервере.",
+    "telegramLoginStartError": "Не удалось начать вход через Telegram. Попробуйте позже.",
+    "telegramLoginExpired": "Время ожидания входа истекло. Попробуйте ещё раз.",
+    "telegramLoginVerifyError": "Не удалось завершить вход через Telegram.",
+    "telegramMiniAppAuthenticating": "Вход через Telegram…"
   },
   "canvas": {
     "welcomeCardTitle": "Добро пожаловать в SimpleTeam",
@@ -1471,7 +1482,19 @@
     "currentPasswordWrong": "Неверный текущий пароль",
     "updatePasswordBtn": "Обновить пароль",
     "passwordChangedSuccess": "Пароль обновлён",
-    "passwordChangedToast": "Пароль успешно обновлён"
+    "passwordChangedToast": "Пароль успешно обновлён",
+    "bindEmailTitle": "Привяжите почту",
+    "bindEmailHint": "Аккаунт создан через Telegram без почты. Привяжите email, чтобы входить с любого устройства, сбрасывать пароль и при необходимости отвязать Telegram.",
+    "bindEmailInputLabel": "Электронная почта",
+    "bindEmailPasswordLabel": "Пароль (необязательно)",
+    "bindEmailPasswordHint": "Если зададите пароль сейчас, сможете сразу входить на сайте по email и паролю.",
+    "bindEmailBtn": "Привязать почту",
+    "bindEmailSaving": "Отправка…",
+    "bindEmailSent": "Письмо подтверждения отправлено на {{email}}. Перейдите по ссылке в письме, чтобы завершить привязку.",
+    "bindEmailUpdatedToast": "Почта успешно привязана",
+    "bindEmailSentToast": "Письмо подтверждения отправлено",
+    "bindEmailFailed": "Не удалось привязать почту. Проверьте адрес и попробуйте ещё раз.",
+    "telegramPrimarySignIn": "Основной способ входа — привяжите почту, чтобы отвязать"
   },
   "notifications": {
     "bellTooltip": "Уведомления",

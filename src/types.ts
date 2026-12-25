@@ -53,6 +53,8 @@ export interface Profile {
   name?: string | null;
   avatar_url?: string | null;
   role?: string | null;
+  has_real_email?: boolean | null;
+  can_unlink_telegram?: boolean | null;
   created_at?: string;
 }
 

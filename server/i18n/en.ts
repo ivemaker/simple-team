@@ -805,4 +805,16 @@ export const en: TranslationDict = {
   'access.failed': 'Failed to update access: {{message}}',
   'confirm.access_grant': 'grant {{role}} access to "{{room}}" for {{user}}',
   'confirm.access_revoke': 'revoke {{user}} access to "{{room}}"',
+
+  // Stage 3, step 3.1 — Telegram Auth & Web Login
+  'tg.login_confirmed_existing':
+    '✅ Web sign-in to SimpleTeam confirmed.\n\nYou can switch back to the browser tab — you will be signed in automatically.',
+  'tg.login_confirmed_new':
+    '✅ Welcome to SimpleTeam! Your account is ready and web sign-in is confirmed.\n\nYour "Inbox" room is set up. Here is what you can do right here:\n• Send tasks: "Create a task: prepare release by Friday"\n• Forward voice notes, photos, or files — I will save them into cards\n• Quick commands: /tasks, /today, /room, /help',
+  'tg.login_err_expired':
+    '⏳ This sign-in link has expired or was already used. Click "Sign in with Telegram" on the website to try again.',
+  'tg.login_err_failed':
+    'Could not confirm Telegram sign-in. Please generate a new link on the website.',
+  'tg.unlink_blocked_no_email':
+    'You cannot unlink Telegram yet because no email address is bound to your account. Bind an email (and optional password) in your Profile on SimpleTeam first so you do not lose access.',
 };

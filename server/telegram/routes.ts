@@ -1,7 +1,14 @@
 import crypto from 'crypto';
 import express, { Router } from 'express';
-import { getSupabaseAdmin, requireOwnerAdmin, requireUser } from '../supabase';
+import { getSupabaseAdmin, getUserLang, requireOwnerAdmin, requireUser } from '../supabase';
+import { st } from '../i18n';
 import { sleep } from '../gemini';
+import {
+  checkTelegramUnlinkAllowed,
+  issueSupabaseSessionOtp,
+  provisionOrFindTelegramUser,
+  verifyTelegramWebAppInitData,
+} from './auth';
 import { processTelegramBufferedBatch, processTelegramUpdate } from './bot';
 import { maybeRunDueAndDigestTick } from './digest';
 import { isForwardedMessage } from './media';
@@ -438,18 +445,171 @@ export function createTelegramRouter(): Router {
     }
   });
 
+  router.post('/api/auth/telegram-webapp', async (req, res) => {
+    try {
+      const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim();
+      if (!botToken) {
+        return res.status(503).json({ error: 'Telegram bot is not configured' });
+      }
+
+      const initData = typeof req.body?.initData === 'string' ? req.body.initData : '';
+      const parsed = verifyTelegramWebAppInitData(initData, botToken);
+      if (!parsed.valid) {
+        return res.status(401).json({
+          error: 'Invalid Telegram WebApp initData',
+          reason: 'reason' in parsed ? parsed.reason : 'invalid_init_data',
+        });
+      }
+
+      const account = await provisionOrFindTelegramUser(parsed.user);
+      const otp = await issueSupabaseSessionOtp(account.email);
+
+      return res.json({
+        ok: true,
+        tokenHash: otp.tokenHash,
+        email: otp.email,
+        startParam: parsed.startParam || null,
+        isNew: account.isNew,
+        tgUserId: parsed.user.id,
+      });
+    } catch (err: any) {
+      console.error('POST /api/auth/telegram-webapp error:', err);
+      return res.status(500).json({ error: err?.message || 'Telegram WebApp authentication failed' });
+    }
+  });
+
+  router.post('/api/auth/telegram-login/start', async (_req, res) => {
+    try {
+      const supabase = getSupabaseAdmin();
+      const code = crypto.randomBytes(8).toString('hex');
+      const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+
+      const { error: insErr } = await supabase.from('tg_link_codes').insert({
+        code,
+        user_id: null,
+        purpose: 'login',
+        expires_at: expiresAt,
+      });
+
+      if (insErr) {
+        console.error('POST /api/auth/telegram-login/start insert error:', insErr);
+        return res.status(500).json({ error: insErr.message || 'Failed to start Telegram login' });
+      }
+
+      const botInfo = await getBotInfoCached();
+      const botUsername = botInfo?.username ?? null;
+      const deepLink = botUsername ? `https://t.me/${botUsername}?start=login_${code}` : null;
+
+      return res.json({
+        code,
+        deepLink,
+        botUsername,
+        expiresAt,
+      });
+    } catch (err: any) {
+      console.error('POST /api/auth/telegram-login/start error:', err);
+      return res.status(500).json({ error: err?.message || 'Failed to start Telegram login' });
+    }
+  });
+
+  router.get('/api/auth/telegram-login/poll', async (req, res) => {
+    try {
+      const rawCode = typeof req.query?.code === 'string' ? req.query.code.trim() : '';
+      if (!/^[a-f0-9]{8,64}$/i.test(rawCode)) {
+        return res.status(400).json({ status: 'invalid', error: 'Invalid login code' });
+      }
+
+      const supabase = getSupabaseAdmin();
+      const { data: row, error: fetchErr } = await supabase
+        .from('tg_link_codes')
+        .select('*')
+        .eq('code', rawCode)
+        .eq('purpose', 'login')
+        .maybeSingle();
+
+      if (fetchErr) {
+        console.error('GET /api/auth/telegram-login/poll fetch error:', fetchErr);
+        return res.status(500).json({ error: 'Failed to check Telegram login status' });
+      }
+
+      if (!row || row.used_at || (row.expires_at && Date.parse(row.expires_at) <= Date.now())) {
+        return res.json({ status: 'expired' });
+      }
+
+      if (!row.confirmed_at || !row.user_id) {
+        return res.json({ status: 'pending' });
+      }
+
+      const { data: claimed, error: claimErr } = await supabase
+        .from('tg_link_codes')
+        .update({ used_at: new Date().toISOString() })
+        .eq('code', rawCode)
+        .eq('purpose', 'login')
+        .is('used_at', null)
+        .select('user_id')
+        .maybeSingle();
+
+      if (claimErr || !claimed?.user_id) {
+        return res.json({ status: 'expired' });
+      }
+
+      const userId = String(claimed.user_id);
+      let email = '';
+
+      const { data: prof } = await supabase
+        .from('profiles')
+        .select('email')
+        .eq('id', userId)
+        .maybeSingle();
+
+      if (typeof prof?.email === 'string' && prof.email.trim()) {
+        email = prof.email.trim();
+      } else {
+        const authUserRes = await supabase.auth.admin.getUserById(userId);
+        email = authUserRes?.data?.user?.email?.trim() || '';
+      }
+
+      if (!email) {
+        return res.status(500).json({ error: 'Account email not found for login' });
+      }
+
+      const otp = await issueSupabaseSessionOtp(email);
+      return res.json({
+        status: 'ready',
+        tokenHash: otp.tokenHash,
+        email: otp.email,
+      });
+    } catch (err: any) {
+      console.error('GET /api/auth/telegram-login/poll error:', err);
+      return res.status(500).json({ error: err?.message || 'Failed to poll Telegram login' });
+    }
+  });
+
   router.get('/api/telegram/status', async (req, res) => {
     try {
       const auth = await requireUser(req, res);
       if (!auth) return;
 
       const { user, supabase } = auth;
+      const loadProfile = async () => {
+        const first = await supabase
+          .from('profiles')
+          .select('timezone, language, has_real_email, can_unlink_telegram, email')
+          .eq('id', user.id)
+          .maybeSingle();
+        if (first.error && (first.error.code === '42703' || first.error.code === 'PGRST204')) {
+          return supabase.from('profiles').select('timezone, language').eq('id', user.id).maybeSingle();
+        }
+        return first;
+      };
+
       const [{ data: tgAcc }, { data: profile }, botInfo] = await Promise.all([
         supabase.from('tg_accounts').select('*').eq('user_id', user.id).maybeSingle(),
-        supabase.from('profiles').select('timezone, language').eq('id', user.id).maybeSingle(),
+        loadProfile(),
         getBotInfoCached(),
       ]);
 
+      const profAny = profile as any;
       return res.json({
         linked: Boolean(tgAcc),
         tg_user_id: tgAcc?.tg_user_id ?? null,
@@ -458,8 +618,10 @@ export function createTelegramRouter(): Router {
         blocked_at: tgAcc?.blocked_at ?? null,
         inbox_card_id: tgAcc?.inbox_card_id ?? null,
         linked_at: tgAcc?.linked_at ?? tgAcc?.created_at ?? null,
-        timezone: profile?.timezone ?? 'Europe/Moscow',
-        language: profile?.language === 'ru' ? 'ru' : 'en',
+        timezone: profAny?.timezone ?? 'Europe/Moscow',
+        language: profAny?.language === 'ru' ? 'ru' : 'en',
+        has_real_email: profAny?.has_real_email ?? true,
+        can_unlink_telegram: checkTelegramUnlinkAllowed(profAny),
         digest_time: normalizeDigestTime(tgAcc?.digest_time),
         quiet_hours:
           tgAcc?.quiet_hours === null
@@ -567,6 +729,25 @@ export function createTelegramRouter(): Router {
       if (!auth) return;
 
       const { user, supabase } = auth;
+      let profile: any = null;
+      const profRes = await supabase
+        .from('profiles')
+        .select('has_real_email, can_unlink_telegram, email')
+        .eq('id', user.id)
+        .maybeSingle();
+
+      if (!profRes.error) {
+        profile = profRes.data;
+      }
+
+      if (!checkTelegramUnlinkAllowed(profile)) {
+        const lang = await getUserLang(user.id);
+        return res.status(403).json({
+          error: st(lang, 'tg.unlink_blocked_no_email'),
+          code: 'UNLINK_BLOCKED_NO_EMAIL',
+        });
+      }
+
       await supabase.from('tg_outbox').delete().eq('user_id', user.id);
       await supabase.from('tg_link_codes').delete().eq('user_id', user.id);
       await supabase.from('tg_accounts').delete().eq('user_id', user.id);

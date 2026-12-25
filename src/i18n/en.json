@@ -96,7 +96,18 @@
       "updatePasswordFailed": "Could not update password. Please request a new reset link.",
       "samePassword": "New password must be different from your current password",
       "supabaseNotConfigured": "Supabase is not configured. Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY to your environment secrets."
-    }
+    },
+    "orDivider": "or",
+    "telegramLoginBtn": "Sign in with Telegram",
+    "telegramLoginStarting": "Preparing link…",
+    "telegramLoginWaitingTitle": "Confirm sign-in in Telegram",
+    "telegramLoginWaitingDesc": "Open the bot and press Start. Once confirmed, you will be signed in automatically.",
+    "telegramLoginOpenBot": "Open bot in Telegram",
+    "telegramLoginNoBotError": "Telegram bot is not configured on the server.",
+    "telegramLoginStartError": "Failed to start Telegram sign-in. Please try again later.",
+    "telegramLoginExpired": "Sign-in request expired. Please try again.",
+    "telegramLoginVerifyError": "Could not complete Telegram sign-in.",
+    "telegramMiniAppAuthenticating": "Signing in via Telegram…"
   },
   "canvas": {
     "welcomeCardTitle": "Welcome to SimpleTeam",
@@ -1459,7 +1470,19 @@
     "currentPasswordWrong": "Incorrect current password",
     "updatePasswordBtn": "Update password",
     "passwordChangedSuccess": "Password updated",
-    "passwordChangedToast": "Password updated successfully"
+    "passwordChangedToast": "Password updated successfully",
+    "bindEmailTitle": "Bind your email",
+    "bindEmailHint": "Your account was created via Telegram without an email. Bind an email to sign in from any device, reset your password, and unlink Telegram if needed.",
+    "bindEmailInputLabel": "Email address",
+    "bindEmailPasswordLabel": "Password (optional)",
+    "bindEmailPasswordHint": "Set a password now to also sign in on the web with email and password.",
+    "bindEmailBtn": "Bind email",
+    "bindEmailSaving": "Sending…",
+    "bindEmailSent": "A confirmation link has been sent to {{email}}. Open the link in your inbox to finish binding your email.",
+    "bindEmailUpdatedToast": "Email bound successfully",
+    "bindEmailSentToast": "Confirmation email sent",
+    "bindEmailFailed": "Could not bind email. Check the address and try again.",
+    "telegramPrimarySignIn": "Primary sign-in method — bind an email to unlink"
   },
   "notifications": {
     "bellTooltip": "Notifications",
