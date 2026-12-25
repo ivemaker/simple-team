@@ -253,12 +253,12 @@ export const AuditLogModal: React.FC<AuditLogModalProps> = ({
       data-no-canvas-zoom="true"
       data-card-popover-portal="true"
       onClick={onClose}
-      className="fixed inset-0 z-70 bg-black/45 backdrop-blur-xs flex items-center justify-center p-4 animate-in fade-in duration-150"
+      className="fixed inset-0 z-70 bg-black/45 backdrop-blur-xs flex items-center justify-center p-2 sm:p-4 animate-in fade-in duration-150"
     >
       <div
         id="audit-log-modal-content"
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-xl bg-white rounded-2xl shadow-2xl border border-neutral-200 overflow-hidden flex flex-col max-h-[86vh] animate-in zoom-in-95 duration-150"
+        className="w-full max-w-xl bg-white rounded-2xl shadow-2xl border border-neutral-200 overflow-hidden flex flex-col max-h-[90dvh] pb-safe animate-in zoom-in-95 duration-150"
       >
         {/* Header */}
         <div className="px-5 py-4 border-b border-neutral-100 flex items-center justify-between shrink-0 bg-neutral-50/60">

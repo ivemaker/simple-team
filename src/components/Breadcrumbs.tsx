@@ -280,7 +280,7 @@ export const Breadcrumbs: React.FC<BreadcrumbsProps> = ({
       className="inline-flex items-center gap-1 min-w-0"
     >
       <span
-        className="font-semibold text-neutral-900 truncate max-w-[220px] inline-flex items-center gap-1"
+        className="font-semibold text-neutral-900 truncate max-w-[140px] sm:max-w-[220px] inline-flex items-center gap-1"
         title={displayName}
       >
         {item.isShared && (

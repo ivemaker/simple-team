@@ -1,6 +1,6 @@
-# SimpleTeam — архитектурный обзор (релиз 0.21.2)
+# SimpleTeam — архитектурный обзор (релиз 0.22.0)
 
-Актуальная версия клиента: `0.21.2` (`src/version.ts`).
+Актуальная версия клиента: `0.22.0` (`src/version.ts`).
 
 ## 1. Текущая архитектура
 
@@ -26,7 +26,7 @@
 - `server/telegram/groups.ts` — привязка групп/форумов `/link`, матрица прав, авто-онбординг участников в `viewer` (с проверкой `getChatMember`), заявки только владельцу дерева, кнопка запроса прав редактора, анонимные админы, захват по reply `@бот в задачи`, зеркало в `agent_messages`, rate-limit 30/мин.
 - `server/telegram/bot.ts` & `routes.ts` — команды (`/start login_<code>`, `/start link_<code>`, `/unlink` и др.) и callback-ы `grammy`, роутер `createTelegramRouter()`, `GET/POST /api/rooms/:roomId/access-requests` и `tg_media_buffer`.
 - `server/{timezone,dbErrorTranslator,attachmentTitleUtils,metaTags}.ts` & `server/i18n/` — IANA-пояса, перевод ошибок БД/RLS, OpenGraph-теги, RU/EN-локализация.
-- **Ключевой UI (`src/components/` & `src/utils/`):** `telegramStartParam.ts` (`startapp`), `telegramWebApp.ts` (детект Mini App, `disableVerticalSwipes`, `openLink`), `App.tsx` (автовход Mini App, однократный переход по `start_param`, баннер нового аккаунта), `Canvas.tsx`, `CardItem.tsx`, `StickerItem.tsx`, `AgentChatPanel.tsx`, `AuditLogModal.tsx`, `LoginView.tsx`, `PasswordRecoveryModal.tsx`, `ProfileModal.tsx`, `ShareRoomModal.tsx` (входящие заявки из Telegram для владельца), `AdminDashboardView.tsx`.
+- **Ключевой UI (`src/components/` & `src/utils/`):** `canvasTouchMath.ts` (чистая математика pinch-zoom), `telegramStartParam.ts` (`startapp`), `telegramWebApp.ts` (детект Mini App, `disableVerticalSwipes`, `--tg-viewport-stable-height`, `openLink`), `App.tsx`, `Canvas.tsx` (нативный non-passive touch-обработчик + мобильный нижний док `< 640px`), `Breadcrumbs.tsx`, `FloatingSelectionMenu.tsx`, `Minimap.tsx`, `CardItem.tsx`, `StickerItem.tsx`, `AgentChatPanel.tsx`, `CommentsPanel.tsx`, `FavoritesPanel.tsx`, `TasksView.tsx`, `AuditLogModal.tsx`, `LoginView.tsx`, `PasswordRecoveryModal.tsx`, `ProfileModal.tsx`, `ShareRoomModal.tsx`, `AdminDashboardView.tsx`.
 
 ### HTTP-эндпоинты и ключевые таблицы/RPC БД
 - **Агент и контент (`server.ts`):** `POST /api/agent`, `POST /api/links/google{,/refresh}`, `POST /api/tables/{google,refresh}`, `POST /api/cards/summarize-merge`, `POST /api/storage/upload`, `POST /api/attachments/process`, `POST /api/translate{,-card,-comments}`, `POST /api/profile/avatar` (`DELETE`), `POST /api/admin/{embedding-status,reindex,reset}`.
@@ -43,24 +43,26 @@
 - **Инструменты агента и Telegram (`0.20.5`):** инструмент `create_room` + описание комнаты в `/link`, мгновенное удаление 1 обычной карточки в ЛС, серверный перевод карточек (`translateCardServer` + кнопка `🌐 Перевести`) и управление доступом по `@username`/email (`manage_room_access`).
 - **Telegram Auth (`0.21.0`):** бесшовный вход в Mini App по HMAC-SHA256 `initData`, веб-вход «Войти через Telegram» (`/start login_<code>` + поллинг), авто-создание аккаунта без почты (`@telegram.simpleteam.local`), привязка email в Профиле, маскировка синтетической почты и блокировка отвязки до подтверждения email.
 - **Mini App ссылки и свайпы (`0.21.1`):** общий модуль `telegramStartParam.ts`, перевод всех кнопок бота и дайджеста на `https://t.me/<bot>/app?startapp=...`, однократная навигация по `start_param`, `disableVerticalSwipes`, баннер нового аккаунта и «Открыть в браузере» в Профиле.
+- **Авто-онбординг групп и заявки владельцу (`0.21.2`):** `resolveRoomTreeOwnerId` / `checkIsRoomTreeOwner`, уведомления о заявках только владельцу дерева, авто-`viewer` в привязанных группах с `getChatMember` и кнопкой запроса прав редактора, блок входящих заявок в `ShareRoomModal.tsx`.
 
-## 3. Последнее изменение — Релиз `0.21.2` (Этап 3, шаг 3.3)
+## 3. Последнее изменение — Релиз `0.22.0` (мобильная адаптация и touch-жесты)
 
 > Правило ведения этого файла: сохранять компактную структуру (~120–150 строк) — обновлять разделы 1–2 точечно, а детали нового релиза описывать только в разделе 3, перенося прошлые релизы в одну строку архива.
 
 ### Что реализовано
-1. **Истинный владелец дерева комнаты и заявки только владельцу (`server/telegram/{focus,groups,notifications}.ts`):**
-   - В `focus.ts` добавлены `resolveRoomTreeOwnerId` (подъём по `rooms.parent_card_id -> cards.room_id` до 30 уровней с защитой от циклов для дочерних комнат с `owner_id = NULL`) и `checkIsRoomTreeOwner`.
-   - `handleGroupAccessRequestCallback` отправляет `access_request` **только владельцу дерева комнаты** (не редакторам), сохраняет `chat_id` и `thread_id` в `tg_access_requests`, позволяет `viewer` запрашивать повышение до `editor` (проверяя `user_can_edit_room`) и честно сообщает об ошибке, если владелец не найден или уведомление не отправлено.
-   - Общий резолвер `resolveAccessRequestServer` используется и callback-ами бота, и HTTP API: проверяет права владельца дерева комнаты, выставляет статусы `approved_viewer` / `approved_editor` / `denied`, обновляет `room_access` и шлёт `access_granted`.
-2. **Авто-онбординг участников привязанных групп (`server/telegram/{groups,bot}.ts`, `server/i18n/{ru,en}.ts`):**
-   - При обращении реального не-анонимного пользователя к боту в привязанной группе/теме проверяется членство через `getChatMember` (`'left'` / `'kicked'` / `is_member: false` отклоняются без создания аккаунта и прав).
-   - Для новых участников автоматически создаётся аккаунт SimpleTeam (`provisionOrFindTelegramUser`) и выдаётся `viewer` в `room_access` (`granted_by: treeOwnerId`, без понижения `editor`) с короткой одноразовой подсказкой в ответе; `/link` и `/unlink` не выдают авто-`viewer`.
-   - При попытке редактирования (`/task`, правки, `/undo`, голос на изменение, `undo:last`) `viewer` получает приватный ответ с кнопкой **«🔑 Запросить права редактора»** (`greq_acc:<roomId>`).
-3. **Входящие заявки в окне «Поделиться» (`server/telegram/routes.ts`, `src/components/ShareRoomModal.tsx`, `src/i18n/{ru,en}.json`):**
-   - Добавлены owner-only маршруты `GET /api/rooms/:roomId/access-requests` и `POST /api/rooms/:roomId/access-requests/:requestId` с маскировкой синтетических email `@telegram.simpleteam.local`.
-   - В `ShareRoomModal.tsx` для владельца добавлен блок **«Запросы доступа из Telegram»** с кнопками **«Читатель»**, **«Редактор»** и **«Отклонить»**.
-4. **Версия, чейнджлог и тесты:** обновлены `src/version.ts` (`'0.21.2'`), `CHANGELOG.md`, `server/__tests__/telegramGroups.test.ts` и `server/__tests__/telegramNotificationsAndDigest.test.ts`.
+1. **Мобильная основа и iOS / Telegram Mini App safe-area (`index.html`, `src/index.css`, `src/utils/telegramWebApp.ts`, `src/App.tsx`):**
+   - Добавлен `viewport-fit=cover` в viewport meta; в `index.css` — `.mobile-viewport-root` (`100dvh` + `var(--tg-viewport-stable-height, 100dvh)`), `.pt-safe`, `.pb-safe`, `.no-scrollbar`, `.desktop-pointer-only` и `font-size: 16px` на полях ввода `< 640px`.
+   - `initTelegramMiniAppViewport()` теперь синхронизирует `--tg-viewport-stable-height` по событию `viewportChanged`.
+2. **Чистая математика pinch-zoom и новый touch-обработчик холста (`src/utils/canvasTouchMath.ts`, `src/components/Canvas.tsx`):**
+   - Реализованы `getTouchDistance`, `getTouchMidpoint` и `computePinchTransform` (масштабирование строго вокруг мировой точки под серединой пальцев, кламп `[0.2, 2.5]`, защита от `NaN` / `Infinity` / нуля).
+   - Синтетические touch-обработчики заменены единым нативным `{ passive: false }` слушателем (`touchstart`/`touchmove`/`touchend`/`touchcancel` + блокировка `gesturestart`/`gesturechange`) поверх `e.touches`; 2 пальца в любом месте холста (включая карточки) отменяют активный драг/пан через `activeCardDragCancelRef` / `activePointerPanCancelRef`; отпускание 1 из 2 пальцев плавно переносит якорь без скачка.
+   - На touch-устройствах тап по невыбранной карточке только выделяет её без случайного перетаскивания (драг — для выделенной карточки или `[data-drag-handle="true"]`).
+3. **Мобильный UI `< 640px` (десктоп не изменён):**
+   - Верхняя панель (`Canvas.tsx`, `Breadcrumbs.tsx`) компактна в пределах `100vw-16px` без переполнения; боковые рейлы, `Minimap.tsx`, десктопные кнопки зума/версии и подсказки хоткеев скрыты на `< 640px`.
+   - Добавлен единый нижний док с safe-area (`+`, ИИ-чат, Задачи, Комментарии, `•••` с bottom-sheet меню для Стикера, Избранного, Карты памяти, Истории, Undo/Redo и зума).
+   - `FloatingSelectionMenu.tsx` ограничен `max-w-[calc(100vw-16px)]` + `overflow-x-auto`; в `CardItem.tsx` кнопки обложки аудио-карточки вынесены в строку над плеером.
+   - `AgentChatPanel`, `CommentsPanel`, `FavoritesPanel`, `TasksView`, `ProfileModal`, `ShareRoomModal`, `AuditLogModal` адаптированы под `w-full max-w-[100vw]`, `max-h-[90dvh]` и safe-area отступы.
+4. **Версия, чейнджлог и тесты:** обновлены `src/version.ts` (`'0.22.0'`), `CHANGELOG.md` и добавлен `src/__tests__/canvasTouchMath.test.ts`.
 
 ### Сборка и проверка
 - `npx tsc --noEmit`

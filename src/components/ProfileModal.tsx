@@ -704,13 +704,13 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
         <div
           id="profile-modal-overlay"
           data-no-canvas-zoom="true"
-          className="fixed inset-0 z-70 bg-black/45 backdrop-blur-xs flex items-center justify-center p-4 animate-in fade-in duration-150"
+          className="fixed inset-0 z-70 bg-black/45 backdrop-blur-xs flex items-center justify-center p-2 sm:p-4 animate-in fade-in duration-150"
           onClick={(e) => {
             if (e.target === e.currentTarget && !cropFile) onClose();
           }}
         >
           <div
-            className="w-full max-w-md max-h-[92vh] overflow-y-auto bg-white rounded-2xl shadow-2xl border border-neutral-200 animate-in zoom-in-95 duration-150"
+            className="w-full max-w-md max-h-[90dvh] pb-safe overflow-y-auto bg-white rounded-2xl shadow-2xl border border-neutral-200 animate-in zoom-in-95 duration-150"
             onClick={(e) => e.stopPropagation()}
           >
             {/* Header */}

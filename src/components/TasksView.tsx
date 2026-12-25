@@ -1509,16 +1509,16 @@ export const TasksView: React.FC<TasksViewProps> = ({
       className="fixed inset-0 bg-[#fbfbf9] z-50 flex flex-col select-none overflow-hidden"
     >
       {/* Top Navigation Bar */}
-      <header className="h-14 px-6 border-b border-neutral-200/80 bg-white/95 backdrop-blur-xs flex items-center justify-between gap-4 shrink-0">
-        <div className="flex items-center gap-4 min-w-0">
+      <header className="min-h-14 pt-safe px-3 sm:px-6 border-b border-neutral-200/80 bg-white/95 backdrop-blur-xs flex items-center justify-between gap-2 sm:gap-4 shrink-0">
+        <div className="flex items-center gap-2 sm:gap-4 min-w-0">
           <button
             type="button"
             id="btn-back-to-canvas"
             onClick={onClose}
-            className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-neutral-700 hover:text-neutral-950 bg-neutral-50 hover:bg-neutral-100 border border-neutral-200/90 rounded-lg transition-colors cursor-pointer shrink-0"
+            className="flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs font-medium text-neutral-700 hover:text-neutral-950 bg-neutral-50 hover:bg-neutral-100 border border-neutral-200/90 rounded-lg transition-colors cursor-pointer shrink-0"
           >
             <ArrowLeft className="w-3.5 h-3.5" />
-            <span>{t('tasks.backToCanvas')}</span>
+            <span className="hidden sm:inline">{t('tasks.backToCanvas')}</span>
           </button>
 
           <div className="h-4 w-px bg-neutral-200 shrink-0" />
@@ -1597,7 +1597,7 @@ export const TasksView: React.FC<TasksViewProps> = ({
       </header>
 
       {/* Tabs & Room Filters Bar */}
-      <div className="px-6 py-2.5 border-b border-neutral-200/70 bg-white/70 flex flex-wrap items-center justify-between gap-3 shrink-0">
+      <div className="px-3 sm:px-6 py-2.5 border-b border-neutral-200/70 bg-white/70 flex flex-wrap items-center justify-between gap-2 sm:gap-3 shrink-0">
         {/* Tabs */}
         <div role="tablist" className="inline-flex items-center gap-1 bg-neutral-100/90 p-0.5 rounded-lg border border-neutral-200/60">
           <button
@@ -1679,8 +1679,8 @@ export const TasksView: React.FC<TasksViewProps> = ({
         ref={ganttMainRef}
         className={
           viewMode === 'gantt'
-            ? 'flex-1 overflow-y-auto px-4 pt-4 pb-8 sm:px-6 sm:pt-5 sm:pb-8 touch-pan-y'
-            : 'flex-1 overflow-y-auto p-6 touch-pan-y overscroll-contain'
+            ? 'flex-1 overflow-y-auto px-3 pt-4 pb-safe sm:px-6 sm:pt-5 sm:pb-8 touch-pan-y'
+            : 'flex-1 overflow-y-auto p-3 sm:p-6 pb-safe touch-pan-y overscroll-contain'
         }
       >
         <div

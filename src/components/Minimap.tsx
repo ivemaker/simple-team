@@ -123,7 +123,7 @@ export const Minimap: React.FC<MinimapProps> = ({
   return (
     <div
       data-ui-chrome="right"
-      className="fixed right-5 z-30 flex flex-col items-end pointer-events-auto select-none"
+      className="hidden sm:flex fixed right-5 z-30 flex-col items-end pointer-events-auto select-none"
       style={{ top: `${topOffset}px` }}
     >
       {collapsed ? (

@@ -294,7 +294,7 @@ export default function App() {
   const renderMainView = () => {
     if (loading || tgWebAppLoading) {
       return (
-        <div className="min-h-screen w-full bg-[#fbfbf9] flex items-center justify-center">
+        <div className="mobile-viewport-root w-full bg-[#fbfbf9] flex items-center justify-center">
           <div className="flex items-center gap-2 text-neutral-400 text-xs font-light">
             <div className="w-1.5 h-1.5 rounded-full bg-neutral-400 animate-pulse" />
             <span>
@@ -379,7 +379,7 @@ export default function App() {
       {newTgAccountBannerOpen && session?.user && (
         <div
           id="tg-new-account-banner"
-          className="fixed bottom-4 left-1/2 -translate-x-1/2 z-[120] w-[calc(100%-2rem)] max-w-md px-3.5 py-2.5 rounded-2xl bg-sky-50/95 backdrop-blur border border-sky-200 shadow-lg text-sky-900 text-xs flex items-start gap-2.5"
+          className="fixed bottom-[max(1rem,env(safe-area-inset-bottom))] left-1/2 -translate-x-1/2 z-[120] w-[calc(100%-2rem)] max-w-md px-3.5 py-2.5 rounded-2xl bg-sky-50/95 backdrop-blur border border-sky-200 shadow-lg text-sky-900 text-xs flex items-start gap-2.5"
         >
           <span className="leading-snug flex-1">{i18n.t('auth.telegramNewAccountBanner')}</span>
           <button

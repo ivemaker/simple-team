@@ -4529,10 +4529,70 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                 })()
               ) : isMediaAudio ? (
                 <div
-                  className="px-3 py-2 bg-neutral-100/70 flex items-center"
+                  className="px-3 pt-2 pb-2 bg-neutral-100/70 flex flex-col gap-1.5"
                   data-drag-ignore="true"
                   onClick={(e) => e.stopPropagation()}
                 >
+                  {variant !== 'shared' && (
+                    <div className="flex items-center justify-end gap-1">
+                      {(canEditStructure || (isClaimed && canNormallyEdit)) && (
+                        <button
+                          type="button"
+                          data-drag-ignore="true"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (isClaimed) {
+                              onBlockedAction?.(card.id);
+                              return;
+                            }
+                            replaceCoverInputRef.current?.click();
+                          }}
+                          title={t("card.replaceCover")}
+                          className={`p-1 rounded-md bg-white/90 hover:bg-neutral-200 text-neutral-600 border border-neutral-200/80 transition-colors shadow-2xs ${
+                            isClaimed ? 'cursor-not-allowed' : 'cursor-pointer'
+                          }`}
+                        >
+                          <ImageUp className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        data-drag-ignore="true"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (onPreviewMedia) {
+                            onPreviewMedia(cardMedia);
+                          } else {
+                            setPreviewAttachment(cardMedia);
+                          }
+                        }}
+                        title={t("common.preview")}
+                        className="p-1 rounded-md bg-white/90 hover:bg-neutral-200 text-neutral-600 border border-neutral-200/80 transition-colors cursor-pointer shadow-2xs"
+                      >
+                        <Eye className="w-3.5 h-3.5" />
+                      </button>
+                      {(canEditStructure || (isClaimed && canNormallyEdit)) && (
+                        <button
+                          type="button"
+                          data-drag-ignore="true"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (isClaimed) {
+                              onBlockedAction?.(card.id);
+                              return;
+                            }
+                            handleDeleteAttachment(0);
+                          }}
+                          title={t("card.deleteMedia")}
+                          className={`p-1 rounded-md bg-white/90 hover:bg-red-50 hover:text-red-600 text-neutral-600 border border-neutral-200/80 transition-colors shadow-2xs ${
+                            isClaimed ? 'cursor-not-allowed' : 'cursor-pointer'
+                          }`}
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  )}
                   <VoiceAudioPlayer
                     src={cardMedia.url}
                     id={cardMedia.id || `card_audio_${card.id}`}
@@ -4608,8 +4668,8 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
               </div>
             )}
 
-            {/* 3. Cover action buttons: Crop (for image), Replace Cover (if canEdit), Preview (eye), Delete cross */}
-            {variant !== 'shared' && (
+            {/* 3. Cover action buttons: Crop (for image), Replace Cover (if canEdit), Preview (eye), Delete cross (audio cards render these above player) */}
+            {variant !== 'shared' && !isMediaAudio && (
               <div
                 className={`absolute top-2 right-2 flex items-center gap-1 z-10 transition-opacity ${
                   isTouchDevice

@@ -1294,10 +1294,10 @@ export const CommentsPanel: React.FC<CommentsPanelProps> = ({
       data-no-canvas-zoom="true"
       aria-label={t('comments.panelAria')}
       onPointerDown={(e) => e.stopPropagation()}
-      className="fixed top-0 right-0 bottom-0 w-[360px] max-w-full z-50 bg-white border-l border-neutral-200 shadow-[-4px_0_24px_rgba(0,0,0,0.06)] flex flex-col animate-in slide-in-from-right duration-200 ease-out overscroll-contain select-text"
+      className="fixed top-0 right-0 bottom-0 w-full sm:w-[360px] max-w-[100vw] z-50 bg-white border-l border-neutral-200 shadow-[-4px_0_24px_rgba(0,0,0,0.06)] flex flex-col animate-in slide-in-from-right duration-200 ease-out overscroll-contain select-text"
     >
       {/* Header */}
-      <div className="h-14 px-4 border-b border-neutral-100 flex items-center justify-between shrink-0 bg-white/95 backdrop-blur-xs select-none">
+      <div className="min-h-14 pt-safe px-4 border-b border-neutral-100 flex items-center justify-between shrink-0 bg-white/95 backdrop-blur-xs select-none">
         <div className="flex items-center gap-2.5 min-w-0">
           <div className="w-8 h-8 rounded-lg bg-neutral-900 text-white flex items-center justify-center shrink-0 shadow-xs">
             <MessageSquare className="w-4 h-4" />
@@ -1788,7 +1788,7 @@ export const CommentsPanel: React.FC<CommentsPanelProps> = ({
       </div>
 
       {/* Bottom Room Comment Composer */}
-      <div className="relative p-2.5 sm:p-3 border-t border-neutral-200 bg-white shrink-0">
+      <div className="relative p-2.5 sm:p-3 pb-safe border-t border-neutral-200 bg-white shrink-0">
         {renderMentionDropdown('new', 'above')}
         {newComment.length > COMMENT_COUNTER_THRESHOLD && (
           <div className="flex justify-end mb-1 px-1">

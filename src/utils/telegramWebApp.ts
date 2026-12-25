@@ -18,6 +18,9 @@ export interface TelegramWebAppObject {
   setHeaderColor?: (color: string) => void;
   setBackgroundColor?: (color: string) => void;
   openLink?: (url: string, options?: { try_instant_view?: boolean }) => void;
+  viewportStableHeight?: number;
+  onEvent?: (eventType: string, callback: () => void) => void;
+  offEvent?: (eventType: string, callback: () => void) => void;
 }
 
 export function isSyntheticTelegramEmail(email: string | null | undefined): boolean {
@@ -99,6 +102,22 @@ export function initTelegramMiniAppViewport(): void {
     wa.setBackgroundColor?.('#fbfbf9');
   } catch {
     // Older Telegram clients may not support hex colors here
+  }
+  const syncStableHeight = () => {
+    try {
+      const h = wa.viewportStableHeight;
+      if (typeof h === 'number' && Number.isFinite(h) && h > 0) {
+        document.documentElement.style.setProperty('--tg-viewport-stable-height', `${Math.round(h)}px`);
+      }
+    } catch {
+      // Non-critical CSS variable sync
+    }
+  };
+  syncStableHeight();
+  try {
+    wa.onEvent?.('viewportChanged', syncStableHeight);
+  } catch {
+    // Non-critical event subscription
   }
 }
 

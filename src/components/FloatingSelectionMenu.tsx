@@ -340,9 +340,9 @@ export const FloatingSelectionMenu: React.FC<FloatingSelectionMenuProps> = ({
         onPointerDown={(e) => e.stopPropagation()}
         onClick={(e) => e.stopPropagation()}
         style={FIXED_BAR_STYLE}
-        className="z-[39] select-none pointer-events-auto"
+        className="z-[39] select-none pointer-events-auto max-w-[calc(100vw-16px)]"
       >
-        <div className="relative bg-white/95 backdrop-blur-md border border-neutral-200/90 shadow-[0_4px_20px_rgba(0,0,0,0.12)] rounded-xl px-2 py-1.5 flex items-center gap-1 animate-in fade-in zoom-in-95 duration-150">
+        <div className="relative bg-white/95 backdrop-blur-md border border-neutral-200/90 shadow-[0_4px_20px_rgba(0,0,0,0.12)] rounded-xl px-2 py-1.5 flex items-center gap-1 max-w-full overflow-x-auto no-scrollbar animate-in fade-in zoom-in-95 duration-150">
           <button
             type="button"
             id="btn-leave-shared-room"
@@ -367,9 +367,9 @@ export const FloatingSelectionMenu: React.FC<FloatingSelectionMenuProps> = ({
         onPointerDown={(e) => e.stopPropagation()}
         onClick={(e) => e.stopPropagation()}
         style={FIXED_BAR_STYLE}
-        className="z-[39] select-none pointer-events-auto"
+        className="z-[39] select-none pointer-events-auto max-w-[calc(100vw-16px)]"
       >
-        <div className="relative bg-white/95 backdrop-blur-md border border-neutral-200/90 shadow-[0_4px_20px_rgba(0,0,0,0.12)] rounded-xl px-2 py-1.5 flex items-center gap-1 animate-in fade-in zoom-in-95 duration-150">
+        <div className="relative bg-white/95 backdrop-blur-md border border-neutral-200/90 shadow-[0_4px_20px_rgba(0,0,0,0.12)] rounded-xl px-2 py-1.5 flex items-center gap-1 max-w-full overflow-x-auto no-scrollbar animate-in fade-in zoom-in-95 duration-150">
           {onCommentCard && (
             <button
               type="button"
@@ -478,9 +478,9 @@ export const FloatingSelectionMenu: React.FC<FloatingSelectionMenuProps> = ({
         onPointerDown={(e) => e.stopPropagation()}
         onClick={(e) => e.stopPropagation()}
         style={FIXED_BAR_STYLE}
-        className="z-[39] select-none pointer-events-auto"
+        className="z-[39] select-none pointer-events-auto max-w-[calc(100vw-16px)]"
       >
-        <div className="relative bg-white/95 backdrop-blur-md border border-neutral-200/90 shadow-[0_4px_20px_rgba(0,0,0,0.12)] rounded-xl px-2 py-1.5 flex items-center gap-1 animate-in fade-in zoom-in-95 duration-150">
+        <div className="relative bg-white/95 backdrop-blur-md border border-neutral-200/90 shadow-[0_4px_20px_rgba(0,0,0,0.12)] rounded-xl px-2 py-1.5 flex items-center gap-1 max-w-full overflow-x-auto no-scrollbar animate-in fade-in zoom-in-95 duration-150">
           {/* Action 0: Comment */}
           {onCommentCard && (
             <button
@@ -600,9 +600,9 @@ export const FloatingSelectionMenu: React.FC<FloatingSelectionMenuProps> = ({
         onPointerDown={(e) => e.stopPropagation()}
         onClick={(e) => e.stopPropagation()}
         style={FIXED_BAR_STYLE}
-        className="z-[39] select-none pointer-events-auto"
+        className="z-[39] select-none pointer-events-auto max-w-[calc(100vw-16px)]"
       >
-        <div className="relative bg-white/95 backdrop-blur-md border border-neutral-200/90 shadow-[0_4px_20px_rgba(0,0,0,0.12)] rounded-xl px-2 py-1.5 flex items-center gap-1 animate-in fade-in zoom-in-95 duration-150">
+        <div className="relative bg-white/95 backdrop-blur-md border border-neutral-200/90 shadow-[0_4px_20px_rgba(0,0,0,0.12)] rounded-xl px-2 py-1.5 flex items-center gap-1 max-w-full overflow-x-auto no-scrollbar animate-in fade-in zoom-in-95 duration-150">
           {/* Count badge */}
           <span className="px-1.5 py-0.5 text-xs font-semibold text-neutral-600 bg-neutral-100 rounded-md mr-1 select-none">
             {selectedCards.length}

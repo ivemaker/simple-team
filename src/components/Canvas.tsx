@@ -21,6 +21,12 @@ import { AuditLogModal } from './AuditLogModal';
 import { UserAvatar, getPersonLabel, getPersonTooltip, userColor } from '../utils/userColor';
 import { formatDisplayEmail, isSyntheticTelegramEmail } from '../utils/telegramWebApp';
 import {
+  computePinchTransform,
+  getTouchDistance,
+  getTouchMidpoint,
+  type TouchPoint,
+} from '../utils/canvasTouchMath';
+import {
   addRoomComment,
   buildCommentThreads,
   deleteRoomComment,
@@ -143,7 +149,7 @@ import { ActivePingMarker, PingMarkersLayer } from './PingMarkersLayer';
 import { PingInvitePopover } from './PingInvitePopover';
 import { parsePingSignal, PingSignalType } from '../utils/pingSignals';
 import { parseGoogleLink } from '../utils/googleLinks';
-import { Minus, Plus, RotateCcw, RotateCw, LogOut, CheckSquare, ListTodo, Bot, UserPlus, Users, BarChart3, Network, Shield, Camera, X, Loader2, ChevronDown, Layers, Upload, Check, AlertCircle, HelpCircle, Keyboard, MousePointer, Zap, MessageSquare, User, Star, Link2, History } from 'lucide-react';
+import { Minus, Plus, RotateCcw, RotateCw, LogOut, CheckSquare, ListTodo, Bot, UserPlus, Users, BarChart3, Network, Shield, Camera, X, Loader2, ChevronDown, Layers, Upload, Check, AlertCircle, HelpCircle, Keyboard, MousePointer, Zap, MessageSquare, User, Star, Link2, History, MoreHorizontal } from 'lucide-react';
 import { APP_VERSION } from '../version';
 import {
   isCardTranslationRunning,
@@ -3260,10 +3266,24 @@ export const Canvas: React.FC<CanvasProps> = ({
   }, [snapshotTargetCardId, setCameraTransform]);
 
   const panStartRef = useRef<{ clientX: number; clientY: number; startX: number; startY: number } | null>(null);
-  const touchPointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
-  const initialPinchDistRef = useRef<number | null>(null);
-  const initialPinchScaleRef = useRef<number>(1);
-  const initialPinchCenterRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const activePointerPanCancelRef = useRef<(() => void) | null>(null);
+  const activeCardDragCancelRef = useRef<(() => void) | null>(null);
+  const pinchStartRef = useRef<{
+    zoom: number;
+    panX: number;
+    panY: number;
+    distance: number;
+    midpoint: TouchPoint;
+  } | null>(null);
+  const singleTouchPanRef = useRef<{
+    identifier: number;
+    clientX: number;
+    clientY: number;
+    startX: number;
+    startY: number;
+    didPan: boolean;
+  } | null>(null);
+  const [showMobileMoreSheet, setShowMobileMoreSheet] = useState(false);
 
   // ----------------------------------------------------
   // Demo offline storage mock
@@ -6409,6 +6429,12 @@ export const Canvas: React.FC<CanvasProps> = ({
       return;
     }
 
+    // Touch panning & pinch-zoom are handled exclusively by the native non-passive touch listener
+    // (keep sticker tool working on touch)
+    if (e.pointerType === 'touch' && activeTool !== 'sticker') {
+      return;
+    }
+
     // Right mouse button hold (>180ms) on empty canvas opens Ping Daisy Menu
     if (e.button === 2) {
       if (rightHoldTimerRef.current) {
@@ -6750,6 +6776,7 @@ export const Canvas: React.FC<CanvasProps> = ({
     };
 
     const handlePointerUp = () => {
+      activePointerPanCancelRef.current = null;
       isPanningRef.current = false;
       setIsPanning(false);
       panStartRef.current = null;
@@ -6760,6 +6787,16 @@ export const Canvas: React.FC<CanvasProps> = ({
       }
       commitTransformIfNeeded(transformRef.current, false);
       schedulePersistCamera();
+      window.removeEventListener('pointermove', handlePointerMove);
+      window.removeEventListener('pointerup', handlePointerUp);
+      window.removeEventListener('pointercancel', handlePointerUp);
+    };
+
+    activePointerPanCancelRef.current = () => {
+      activePointerPanCancelRef.current = null;
+      isPanningRef.current = false;
+      setIsPanning(false);
+      panStartRef.current = null;
       window.removeEventListener('pointermove', handlePointerMove);
       window.removeEventListener('pointerup', handlePointerUp);
       window.removeEventListener('pointercancel', handlePointerUp);
@@ -6837,129 +6874,326 @@ export const Canvas: React.FC<CanvasProps> = ({
     }
   }, [sendCursorLeave]);
 
-  const handleTouchStart = (e: React.TouchEvent) => {
-    lastTouchAtRef.current = Date.now();
-    cameraController.cancel();
-    for (let i = 0; i < e.changedTouches.length; i++) {
-      const t = e.changedTouches[i];
-      touchPointersRef.current.set(t.identifier, { x: t.clientX, y: t.clientY });
-    }
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
 
-    if (touchHoldTimerRef.current) {
-      window.clearTimeout(touchHoldTimerRef.current);
-      touchHoldTimerRef.current = null;
-    }
-    touchHoldStartPosRef.current = null;
-
-    if (touchPointersRef.current.size === 1 && e.touches.length === 1) {
-      const target = e.target as HTMLElement | null;
-      const isEmptyCanvas = Boolean(
-        target && (target === containerRef.current || target.dataset.canvasBg === 'true')
+    const isInsideOverlay = (target: EventTarget | null): boolean => {
+      const node = target as HTMLElement | null;
+      if (!node || typeof node.closest !== 'function') return false;
+      return Boolean(
+        node.closest('#agent-chat-panel') ||
+          node.closest('#comments-panel') ||
+          node.closest('#favorites-panel') ||
+          node.closest('#my-tasks-screen') ||
+          node.closest('#tasks-screen') ||
+          node.closest('#my-tasks-modal') ||
+          node.closest('#ai-usage-dashboard-screen') ||
+          node.closest('#shortcuts-modal') ||
+          node.closest('#share-room-modal-overlay') ||
+          node.closest('#profile-modal-overlay') ||
+          node.closest('#audit-log-modal-overlay') ||
+          node.closest('[data-no-canvas-zoom="true"]') ||
+          node.closest('[data-ui-chrome]')
       );
-      if (isEmptyCanvas && !isSnapshotMode && !isOfflineDemo && userId && currentRoomId) {
-        const touch = e.touches[0];
-        const startX = touch.clientX;
-        const startY = touch.clientY;
-        const rect = containerRef.current?.getBoundingClientRect();
-        const localX = rect ? startX - rect.left : startX;
-        const localY = rect ? startY - rect.top : startY;
-        const tr = transformRef.current;
-        const worldX = (localX - tr.x) / tr.scale;
-        const worldY = (localY - tr.y) / tr.scale;
+    };
 
-        touchHoldStartPosRef.current = { x: startX, y: startY };
-        touchHoldTimerRef.current = window.setTimeout(() => {
-          touchHoldTimerRef.current = null;
-          touchHoldStartPosRef.current = null;
-          panStartRef.current = null;
-          setIsPanning(false);
-          setPingDaisy({
-            screenX: startX,
-            screenY: startY,
-            worldX,
-            worldY,
-            mode: 'touch',
-          });
-        }, 500);
-      }
-    } else if (touchPointersRef.current.size === 2) {
-      const touches = Array.from(touchPointersRef.current.values()) as Array<{ x: number; y: number }>;
-      const dist = Math.hypot(touches[0].x - touches[1].x, touches[0].y - touches[1].y);
-      initialPinchDistRef.current = dist;
-      initialPinchScaleRef.current = transformRef.current.scale;
-      initialPinchCenterRef.current = {
-        x: (touches[0].x + touches[1].x) / 2,
-        y: (touches[0].y + touches[1].y) / 2,
-      };
-    }
-  };
-
-  const handleTouchMove = (e: React.TouchEvent) => {
-    lastTouchAtRef.current = Date.now();
-    for (let i = 0; i < e.changedTouches.length; i++) {
-      const t = e.changedTouches[i];
-      touchPointersRef.current.set(t.identifier, { x: t.clientX, y: t.clientY });
-    }
-
-    if (touchHoldTimerRef.current) {
-      if (touchPointersRef.current.size >= 2) {
+    const clearTouchHold = () => {
+      if (touchHoldTimerRef.current) {
         window.clearTimeout(touchHoldTimerRef.current);
         touchHoldTimerRef.current = null;
-        touchHoldStartPosRef.current = null;
-      } else if (e.touches.length === 1 && touchHoldStartPosRef.current) {
-        const touch = e.touches[0];
-        if (
-          Math.hypot(
-            touch.clientX - touchHoldStartPosRef.current.x,
-            touch.clientY - touchHoldStartPosRef.current.y
-          ) > 10
-        ) {
-          window.clearTimeout(touchHoldTimerRef.current);
-          touchHoldTimerRef.current = null;
-          touchHoldStartPosRef.current = null;
-        }
       }
-    }
+      touchHoldStartPosRef.current = null;
+    };
 
-    if (touchPointersRef.current.size === 2 && initialPinchDistRef.current && initialPinchCenterRef.current) {
-      e.preventDefault();
-      const touches = Array.from(touchPointersRef.current.values()) as Array<{ x: number; y: number }>;
-      const currentDist = Math.hypot(touches[0].x - touches[1].x, touches[0].y - touches[1].y);
-      const ratio = currentDist / initialPinchDistRef.current;
-      const targetScale = Math.min(Math.max(initialPinchScaleRef.current * ratio, 0.2), 2.5);
-
-      const centerX = initialPinchCenterRef.current.x;
-      const centerY = initialPinchCenterRef.current.y;
-
-      scheduleTransform((prev) => {
-        const newX = centerX - (centerX - prev.x) * (targetScale / prev.scale);
-        const newY = centerY - (centerY - prev.y) * (targetScale / prev.scale);
-        return { x: newX, y: newY, scale: targetScale };
-      });
-    }
-  };
-
-  const handleTouchEnd = (e: React.TouchEvent) => {
-    if (touchHoldTimerRef.current) {
-      window.clearTimeout(touchHoldTimerRef.current);
-      touchHoldTimerRef.current = null;
-    }
-    touchHoldStartPosRef.current = null;
-    for (let i = 0; i < e.changedTouches.length; i++) {
-      touchPointersRef.current.delete(e.changedTouches[i].identifier);
-    }
-    if (touchPointersRef.current.size < 2) {
-      initialPinchDistRef.current = null;
-      initialPinchCenterRef.current = null;
+    const flushAndPersistCamera = () => {
       if (transformRafRef.current !== null) {
         cancelAnimationFrame(transformRafRef.current);
         transformRafRef.current = null;
         applyCameraToDom(transformRef.current);
-        commitTransformIfNeeded(transformRef.current, false);
-        schedulePersistCamera();
       }
-    }
-  };
+      commitTransformIfNeeded(transformRef.current, false);
+      schedulePersistCamera();
+    };
+
+    const beginPinchFromTouches = (touches: TouchList) => {
+      if (touches.length < 2) return;
+      const rect = el.getBoundingClientRect();
+      const p1: TouchPoint = { x: touches[0].clientX - rect.left, y: touches[0].clientY - rect.top };
+      const p2: TouchPoint = { x: touches[1].clientX - rect.left, y: touches[1].clientY - rect.top };
+      const dist = getTouchDistance(p1, p2);
+      if (dist <= 0) return;
+      const mid = getTouchMidpoint(p1, p2);
+      pinchStartRef.current = {
+        zoom: transformRef.current.scale,
+        panX: transformRef.current.x,
+        panY: transformRef.current.y,
+        distance: dist,
+        midpoint: mid,
+      };
+    };
+
+    const onTouchStart = (e: TouchEvent) => {
+      lastTouchAtRef.current = Date.now();
+      if (isInsideOverlay(e.target)) return;
+
+      // Two or more fingers anywhere on the canvas (even over cards/text) always belong to the camera
+      if (e.touches.length >= 2) {
+        e.preventDefault();
+        clearTouchHold();
+        cameraController.cancel();
+        if (cameraAnimRef.current) {
+          cancelAnimationFrame(cameraAnimRef.current);
+          cameraAnimRef.current = null;
+        }
+        resolveCameraAnim();
+        activeCardDragCancelRef.current?.();
+        activePointerPanCancelRef.current?.();
+        singleTouchPanRef.current = null;
+        isPanningRef.current = true;
+        setIsPanning(true);
+        beginPinchFromTouches(e.touches);
+        return;
+      }
+
+      if (e.touches.length === 1) {
+        const touch = e.touches[0];
+        const target = e.target as HTMLElement | null;
+        const isEmptyCanvas = Boolean(
+          target && (target === el || target.dataset?.canvasBg === 'true')
+        );
+
+        clearTouchHold();
+
+        if (!isEmptyCanvas) {
+          // Single touch on a card/control: allow normal tap/selection/button handling
+          return;
+        }
+
+        if (activeTool === 'sticker') {
+          return;
+        }
+
+        cameraController.cancel();
+        if (cameraAnimRef.current) {
+          cancelAnimationFrame(cameraAnimRef.current);
+          cameraAnimRef.current = null;
+        }
+        resolveCameraAnim();
+
+        const startX = touch.clientX;
+        const startY = touch.clientY;
+
+        singleTouchPanRef.current = {
+          identifier: touch.identifier,
+          clientX: startX,
+          clientY: startY,
+          startX: transformRef.current.x,
+          startY: transformRef.current.y,
+          didPan: false,
+        };
+        panStartRef.current = {
+          clientX: startX,
+          clientY: startY,
+          startX: transformRef.current.x,
+          startY: transformRef.current.y,
+        };
+
+        if (!isSnapshotMode && !isOfflineDemo && userId && currentRoomId) {
+          const rect = el.getBoundingClientRect();
+          const localX = startX - rect.left;
+          const localY = startY - rect.top;
+          const tr = transformRef.current;
+          const worldX = (localX - tr.x) / tr.scale;
+          const worldY = (localY - tr.y) / tr.scale;
+
+          touchHoldStartPosRef.current = { x: startX, y: startY };
+          touchHoldTimerRef.current = window.setTimeout(() => {
+            touchHoldTimerRef.current = null;
+            touchHoldStartPosRef.current = null;
+            singleTouchPanRef.current = null;
+            panStartRef.current = null;
+            isPanningRef.current = false;
+            setIsPanning(false);
+            setPingDaisy({
+              screenX: startX,
+              screenY: startY,
+              worldX,
+              worldY,
+              mode: 'touch',
+            });
+          }, 500);
+        }
+      }
+    };
+
+    const onTouchMove = (e: TouchEvent) => {
+      lastTouchAtRef.current = Date.now();
+
+      if (e.touches.length >= 2) {
+        if (isInsideOverlay(e.target) && !pinchStartRef.current) return;
+        e.preventDefault();
+        clearTouchHold();
+        activeCardDragCancelRef.current?.();
+        activePointerPanCancelRef.current?.();
+        singleTouchPanRef.current = null;
+
+        if (!pinchStartRef.current) {
+          beginPinchFromTouches(e.touches);
+          return;
+        }
+
+        const start = pinchStartRef.current;
+        const rect = el.getBoundingClientRect();
+        const p1: TouchPoint = { x: e.touches[0].clientX - rect.left, y: e.touches[0].clientY - rect.top };
+        const p2: TouchPoint = { x: e.touches[1].clientX - rect.left, y: e.touches[1].clientY - rect.top };
+        const nextDist = getTouchDistance(p1, p2);
+        const nextMid = getTouchMidpoint(p1, p2);
+
+        const next = computePinchTransform({
+          prevZoom: start.zoom,
+          prevPanX: start.panX,
+          prevPanY: start.panY,
+          prevDistance: start.distance,
+          prevMidpoint: start.midpoint,
+          nextDistance: nextDist,
+          nextMidpoint: nextMid,
+          minZoom: 0.2,
+          maxZoom: 2.5,
+        });
+
+        scheduleTransform(() => ({
+          x: Math.round(next.panX * 10) / 10,
+          y: Math.round(next.panY * 10) / 10,
+          scale: next.zoom,
+        }));
+        return;
+      }
+
+      if (e.touches.length === 1 && singleTouchPanRef.current) {
+        const pan = singleTouchPanRef.current;
+        const touch = Array.from(e.touches).find((t) => t.identifier === pan.identifier) || e.touches[0];
+        const dx = touch.clientX - pan.clientX;
+        const dy = touch.clientY - pan.clientY;
+        const dist = Math.hypot(dx, dy);
+
+        if (touchHoldTimerRef.current && touchHoldStartPosRef.current) {
+          if (
+            Math.hypot(
+              touch.clientX - touchHoldStartPosRef.current.x,
+              touch.clientY - touchHoldStartPosRef.current.y
+            ) > 10
+          ) {
+            clearTouchHold();
+          }
+        }
+
+        if (!pan.didPan && dist >= 4) {
+          pan.didPan = true;
+          isPanningRef.current = true;
+          setIsPanning(true);
+          setSelectedCardId((prev) => (prev === null ? prev : null));
+          setSelectedCardIds((prev) => (prev.size === 0 ? prev : new Set()));
+        }
+
+        if (pan.didPan) {
+          e.preventDefault();
+          const nextX = Math.round(pan.startX + dx);
+          const nextY = Math.round(pan.startY + dy);
+          scheduleTransform((prev) => ({
+            ...prev,
+            x: nextX,
+            y: nextY,
+          }));
+        }
+      }
+    };
+
+    const onTouchEnd = (e: TouchEvent) => {
+      clearTouchHold();
+
+      if (e.touches.length >= 2) {
+        // Still pinching with remaining 2+ fingers: re-anchor cleanly
+        beginPinchFromTouches(e.touches);
+        return;
+      }
+
+      if (pinchStartRef.current) {
+        pinchStartRef.current = null;
+        flushAndPersistCamera();
+        if (e.touches.length === 1) {
+          // Smooth handoff after lifting 1 of 2 fingers: re-anchor to remaining finger with zero jump
+          const remaining = e.touches[0];
+          singleTouchPanRef.current = {
+            identifier: remaining.identifier,
+            clientX: remaining.clientX,
+            clientY: remaining.clientY,
+            startX: transformRef.current.x,
+            startY: transformRef.current.y,
+            didPan: true,
+          };
+          panStartRef.current = {
+            clientX: remaining.clientX,
+            clientY: remaining.clientY,
+            startX: transformRef.current.x,
+            startY: transformRef.current.y,
+          };
+          return;
+        }
+      }
+
+      if (e.touches.length === 0) {
+        const pan = singleTouchPanRef.current;
+        const wasPanning = Boolean(pan?.didPan || isPanningRef.current);
+        if (pan && !pan.didPan && !isInsideOverlay(e.target)) {
+          const target = e.target as HTMLElement | null;
+          if (target && (target === el || target.dataset?.canvasBg === 'true')) {
+            setSelectedCardId((prev) => (prev === null ? prev : null));
+            setSelectedCardIds((prev) => (prev.size === 0 ? prev : new Set()));
+          }
+        }
+        singleTouchPanRef.current = null;
+        panStartRef.current = null;
+        isPanningRef.current = false;
+        setIsPanning(false);
+        if (wasPanning) {
+          flushAndPersistCamera();
+        }
+      }
+    };
+
+    const onGestureEvent = (e: Event) => {
+      if (isInsideOverlay(e.target)) return;
+      e.preventDefault();
+    };
+
+    el.addEventListener('touchstart', onTouchStart, { passive: false });
+    el.addEventListener('touchmove', onTouchMove, { passive: false });
+    el.addEventListener('touchend', onTouchEnd, { passive: false });
+    el.addEventListener('touchcancel', onTouchEnd, { passive: false });
+    el.addEventListener('gesturestart', onGestureEvent, { passive: false });
+    el.addEventListener('gesturechange', onGestureEvent, { passive: false });
+
+    return () => {
+      clearTouchHold();
+      el.removeEventListener('touchstart', onTouchStart);
+      el.removeEventListener('touchmove', onTouchMove);
+      el.removeEventListener('touchend', onTouchEnd);
+      el.removeEventListener('touchcancel', onTouchEnd);
+      el.removeEventListener('gesturestart', onGestureEvent);
+      el.removeEventListener('gesturechange', onGestureEvent);
+    };
+  }, [
+    activeTool,
+    applyCameraToDom,
+    commitTransformIfNeeded,
+    currentRoomId,
+    isOfflineDemo,
+    isSnapshotMode,
+    schedulePersistCamera,
+    scheduleTransform,
+    userId,
+  ]);
 
   // Smooth camera animation using the same cubic-bezier easing curve
   const animateCameraTo = useCallback(
@@ -6974,9 +7208,9 @@ export const Canvas: React.FC<CanvasProps> = ({
 
       // 2. Programmatic camera animation completely decouples from manual drag state
       panStartRef.current = null;
+      singleTouchPanRef.current = null;
       setIsPanning(false);
-      initialPinchDistRef.current = null;
-      initialPinchCenterRef.current = null;
+      pinchStartRef.current = null;
 
       const prefersReducedMotion =
         typeof window !== 'undefined' &&
@@ -12327,6 +12561,11 @@ export const Canvas: React.FC<CanvasProps> = ({
         setSelectedCardIds(activeCardIds);
         setSelectedCardId(cardId);
         shouldNarrowOnPointerUp = false;
+        // On touch devices, tapping an unselected card selects it without accidentally starting a drag
+        // unless the user explicitly grabbed a drag handle.
+        if (e.pointerType === 'touch' && !target.closest('[data-drag-handle="true"]')) {
+          return;
+        }
       }
 
       // Snapshot effective cards before drag starts so column cards start from their visual positions
@@ -13046,6 +13285,7 @@ export const Canvas: React.FC<CanvasProps> = ({
       };
 
       const handlePointerUp = async (upEv: PointerEvent) => {
+        activeCardDragCancelRef.current = null;
         if (dragRafId !== null) {
           cancelAnimationFrame(dragRafId);
           dragRafId = null;
@@ -13970,6 +14210,32 @@ export const Canvas: React.FC<CanvasProps> = ({
         } finally {
           extractLockIds.forEach((lid) => pendingCardsRef.current.delete(lid));
         }
+      };
+
+      activeCardDragCancelRef.current = () => {
+        activeCardDragCancelRef.current = null;
+        if (dragRafId !== null) {
+          cancelAnimationFrame(dragRafId);
+          dragRafId = null;
+        }
+        window.removeEventListener('pointermove', handlePointerMove);
+        window.removeEventListener('pointerup', handlePointerUp);
+        window.removeEventListener('pointercancel', handlePointerUp);
+        if (hoverTimer) {
+          window.clearTimeout(hoverTimer);
+          hoverTimer = null;
+        }
+        activeCardDragHoverTargetRef.current = null;
+        setActiveCardDragHoverTarget(null);
+        dragLayoutLockRef.current = null;
+        hideSnapGuides();
+        snapTargetsRef.current = EMPTY_SNAP_TARGETS;
+        clearDragDomTransforms();
+        draggingCardIdsRef.current.clear();
+        setDraggingCardIds(new Set());
+        setHighlightedStickerId(null);
+        setDragProjectedBounds(null);
+        setColumnDropIndicator(null);
       };
 
       window.addEventListener('pointermove', handlePointerMove);
@@ -16706,10 +16972,6 @@ export const Canvas: React.FC<CanvasProps> = ({
         }
       }}
       onDoubleClick={handleCanvasDoubleClick}
-      onTouchStart={handleTouchStart}
-      onTouchMove={handleTouchMove}
-      onTouchEnd={handleTouchEnd}
-      onTouchCancel={handleTouchEnd}
       onDragOver={handleCanvasDragOver}
       onDragLeave={handleCanvasDragLeave}
       onDrop={handleCanvasDrop}
@@ -16719,7 +16981,7 @@ export const Canvas: React.FC<CanvasProps> = ({
         backgroundSize: `${gridSpacing}px ${gridSpacing}px`,
         backgroundPosition: `${bgOffsetX}px ${bgOffsetY}px`,
       }}
-      className={`relative w-screen h-screen overflow-hidden bg-[#fbfbf9] select-none touch-none ${
+      className={`relative w-screen mobile-viewport-root overflow-hidden bg-[#fbfbf9] select-none touch-none overscroll-none ${
         activeTool === 'sticker'
           ? 'cursor-crosshair'
           : isModifierHeld
@@ -17593,11 +17855,11 @@ export const Canvas: React.FC<CanvasProps> = ({
 
       {/* Top Header Bar with Breadcrumbs, SimpleTeam & Navigation Actions */}
       {!isSnapshotMode && (
-        <div className={`absolute top-4 left-5 right-5 flex items-center justify-between pointer-events-none ${showProfileMenu || showNotificationsMenu ? 'z-[60]' : 'z-40'}`}>
+        <div className={`absolute top-[max(0.5rem,env(safe-area-inset-top))] sm:top-4 left-2 right-2 sm:left-5 sm:right-5 flex items-center justify-between gap-1.5 sm:gap-2 pointer-events-none ${showProfileMenu || showNotificationsMenu ? 'z-[60]' : 'z-40'}`}>
           {/* Left: SimpleTeam, Breadcrumbs & Share */}
           <div
             data-ui-chrome="top"
-            className="flex items-center gap-2.5 bg-white/90 backdrop-blur-xs px-3.5 py-2 rounded-lg border border-neutral-200/80 shadow-[0_1px_3px_rgba(0,0,0,0.02)] pointer-events-auto"
+            className="flex items-center gap-1.5 sm:gap-2.5 bg-white/90 backdrop-blur-xs px-2 sm:px-3.5 py-1.5 sm:py-2 rounded-lg border border-neutral-200/80 shadow-[0_1px_3px_rgba(0,0,0,0.02)] pointer-events-auto min-w-0 max-w-[calc(100vw-16px)] flex-1 sm:flex-initial"
           >
             <button
               type="button"
@@ -17606,12 +17868,12 @@ export const Canvas: React.FC<CanvasProps> = ({
                   handleNavigateBreadcrumb(breadcrumbs[0].roomId);
                 }
               }}
-              className="text-sm font-medium tracking-tight text-neutral-900 hover:text-neutral-600 transition-colors cursor-pointer whitespace-nowrap"
+              className="hidden sm:inline text-sm font-medium tracking-tight text-neutral-900 hover:text-neutral-600 transition-colors cursor-pointer whitespace-nowrap"
             >
               SimpleTeam
             </button>
 
-            <span className="w-1 h-1 rounded-full bg-neutral-300 shrink-0" />
+            <span className="hidden sm:block w-1 h-1 rounded-full bg-neutral-300 shrink-0" />
 
             {/* Breadcrumbs Navigation with Back button */}
             {breadcrumbs.length > 0 && (
@@ -17635,18 +17897,18 @@ export const Canvas: React.FC<CanvasProps> = ({
 
             {/* Viewer Role Badge */}
             {isViewer && (
-              <span className="px-2 py-0.5 rounded text-[10px] font-medium bg-neutral-100 text-neutral-500 border border-neutral-200/80 select-none whitespace-nowrap shrink-0">
+              <span className="hidden sm:inline-flex px-2 py-0.5 rounded text-[10px] font-medium bg-neutral-100 text-neutral-500 border border-neutral-200/80 select-none whitespace-nowrap shrink-0">
                 {t('canvas.onlyViewer')}
               </span>
             )}
 
-            <span className="w-1 h-1 rounded-full bg-neutral-300 shrink-0" />
+            <span className="hidden sm:block w-1 h-1 rounded-full bg-neutral-300 shrink-0" />
 
             {/* Online Presence Avatars (up to 5 + "+N", left of Share/Members button) */}
             {!isOfflineDemo && onlineUsers.length > 0 && (
               <>
                 <div
-                  className="flex items-center -space-x-1.5 shrink-0"
+                  className="hidden sm:flex items-center -space-x-1.5 shrink-0"
                   aria-label={t('presence.onlineUsersAria')}
                 >
                   {onlineUsers.slice(0, 5).map((person) => {
@@ -17702,7 +17964,7 @@ export const Canvas: React.FC<CanvasProps> = ({
                     );
                   })()}
                 </div>
-                <span className="w-1 h-1 rounded-full bg-neutral-300 shrink-0" />
+                <span className="hidden sm:block w-1 h-1 rounded-full bg-neutral-300 shrink-0" />
               </>
             )}
 
@@ -17713,10 +17975,10 @@ export const Canvas: React.FC<CanvasProps> = ({
                 id="btn-share-room"
                 onClick={handleShareRoom}
                 title={t('canvas.shareRoomTooltip')}
-                className="flex items-center gap-1.5 text-xs font-medium text-neutral-700 hover:text-neutral-950 transition-colors cursor-pointer whitespace-nowrap"
+                className="flex items-center justify-center gap-1.5 text-xs font-medium text-neutral-700 hover:text-neutral-950 transition-colors cursor-pointer whitespace-nowrap shrink-0 p-1 sm:p-0"
               >
                 <UserPlus className="w-3.5 h-3.5 text-neutral-500 shrink-0" />
-                <span>{t('share.share', t('canvas.share'))}</span>
+                <span className="hidden sm:inline">{t('share.share', t('canvas.share'))}</span>
               </button>
             ) : (
               <button
@@ -17724,24 +17986,24 @@ export const Canvas: React.FC<CanvasProps> = ({
                 id="btn-room-members"
                 onClick={handleShareRoom}
                 title={t('canvas.roomMembersTooltip')}
-                className="flex items-center gap-1.5 text-xs font-medium text-neutral-700 hover:text-neutral-950 transition-colors cursor-pointer whitespace-nowrap"
+                className="flex items-center justify-center gap-1.5 text-xs font-medium text-neutral-700 hover:text-neutral-950 transition-colors cursor-pointer whitespace-nowrap shrink-0 p-1 sm:p-0"
               >
                 <Users className="w-3.5 h-3.5 text-neutral-500 shrink-0" />
-                <span>{t('share.members', t('canvas.members'))}</span>
+                <span className="hidden sm:inline">{t('share.members', t('canvas.members'))}</span>
               </button>
             )}
 
             {/* Room Audit Log History Button (strictly hidden for viewers) */}
             {canEditRoom && !isOfflineDemo && currentRoomId && (
               <>
-                <span className="w-1 h-1 rounded-full bg-neutral-300 shrink-0" />
+                <span className="hidden sm:block w-1 h-1 rounded-full bg-neutral-300 shrink-0" />
                 <button
                   type="button"
                   id="btn-room-audit-log"
                   onClick={handleOpenRoomAuditLog}
                   title={t('auditLog.title')}
                   aria-label={t('auditLog.title')}
-                  className="p-1 rounded-md text-neutral-500 hover:text-neutral-900 hover:bg-neutral-100 opacity-45 hover:opacity-100 transition-all cursor-pointer shrink-0"
+                  className="hidden sm:inline-flex p-1 rounded-md text-neutral-500 hover:text-neutral-900 hover:bg-neutral-100 opacity-45 hover:opacity-100 transition-all cursor-pointer shrink-0"
                 >
                   <History className="w-3.5 h-3.5" />
                 </button>
@@ -17826,7 +18088,7 @@ export const Canvas: React.FC<CanvasProps> = ({
                     title={currentTooltip || t('canvas.profileMenu')}
                   >
                     {currentLabel && (
-                      <span className="max-w-[170px] truncate font-medium">{currentLabel}</span>
+                      <span className="hidden sm:inline max-w-[170px] truncate font-medium">{currentLabel}</span>
                     )}
                     <ChevronDown className={`w-3.5 h-3.5 text-neutral-400 transition-transform ${showProfileMenu ? 'rotate-180' : ''}`} />
                   </button>
@@ -17840,7 +18102,7 @@ export const Canvas: React.FC<CanvasProps> = ({
                           onOpenAdmin?.();
                         }}
                         title={t('canvas.adminPanelTooltip')}
-                        className="text-amber-600 hover:text-amber-800 hover:bg-amber-50 p-1 rounded transition-colors cursor-pointer"
+                        className="hidden sm:inline-flex text-amber-600 hover:text-amber-800 hover:bg-amber-50 p-1 rounded transition-colors cursor-pointer"
                       >
                         <Shield className="w-3.5 h-3.5" />
                       </button>
@@ -17850,7 +18112,7 @@ export const Canvas: React.FC<CanvasProps> = ({
                       id="btn-sign-out"
                       onClick={onSignOut}
                       title={t('canvas.signOut')}
-                      className="text-neutral-400 hover:text-neutral-700 p-1 rounded hover:bg-neutral-100 transition-colors cursor-pointer"
+                      className="hidden sm:inline-flex text-neutral-400 hover:text-neutral-700 p-1 rounded hover:bg-neutral-100 transition-colors cursor-pointer"
                     >
                       <LogOut className="w-3.5 h-3.5" />
                     </button>
@@ -17987,7 +18249,7 @@ export const Canvas: React.FC<CanvasProps> = ({
       {!isSnapshotMode && (
         <div
           data-ui-chrome="left"
-          className="fixed left-4 top-1/2 -translate-y-1/2 z-40 flex flex-col items-center gap-1 bg-white/90 backdrop-blur-xs p-1 rounded-xl border border-neutral-200/80 shadow-[0_2px_8px_rgba(0,0,0,0.04)] pointer-events-auto"
+          className="hidden sm:flex fixed left-4 top-1/2 -translate-y-1/2 z-40 flex-col items-center gap-1 bg-white/90 backdrop-blur-xs p-1 rounded-xl border border-neutral-200/80 shadow-[0_2px_8px_rgba(0,0,0,0.04)] pointer-events-auto"
         >
           {/* Sticker */}
           {canEditRoom && (
@@ -18109,7 +18371,7 @@ export const Canvas: React.FC<CanvasProps> = ({
       {!isSnapshotMode && (
         <div
           data-ui-chrome="right"
-          className="fixed right-4 top-1/2 -translate-y-1/2 z-40 flex flex-col items-center gap-1 bg-white/90 backdrop-blur-xs p-1 rounded-xl border border-neutral-200/80 shadow-[0_2px_8px_rgba(0,0,0,0.04)] pointer-events-auto"
+          className="hidden sm:flex fixed right-4 top-1/2 -translate-y-1/2 z-40 flex-col items-center gap-1 bg-white/90 backdrop-blur-xs p-1 rounded-xl border border-neutral-200/80 shadow-[0_2px_8px_rgba(0,0,0,0.04)] pointer-events-auto"
         >
           {/* Tasks */}
           <div className="relative group flex items-center">
@@ -18218,7 +18480,7 @@ export const Canvas: React.FC<CanvasProps> = ({
       {!isSnapshotMode && (
         <div
           data-ui-chrome="bottom"
-          className="absolute bottom-5 right-5 flex items-center gap-1.5 bg-white/90 backdrop-blur-xs p-1 rounded-lg border border-neutral-200/80 shadow-[0_1px_3px_rgba(0,0,0,0.02)] pointer-events-auto z-40"
+          className="hidden sm:flex absolute bottom-5 right-5 items-center gap-1.5 bg-white/90 backdrop-blur-xs p-1 rounded-lg border border-neutral-200/80 shadow-[0_1px_3px_rgba(0,0,0,0.02)] pointer-events-auto z-40"
         >
           <button
             id="btn-undo-action"
@@ -18271,9 +18533,9 @@ export const Canvas: React.FC<CanvasProps> = ({
         </div>
       )}
 
-      {/* Site Version Badge (Bottom Left) */}
+      {/* Site Version Badge (Bottom Left, desktop only) */}
       {!isSnapshotMode && (
-        <div data-ui-chrome="bottom" className="fixed bottom-4 left-4 z-40 pointer-events-auto">
+        <div data-ui-chrome="bottom" className="hidden sm:block fixed bottom-4 left-4 z-40 pointer-events-auto">
           <div className="flex items-center gap-1.5 bg-white/90 backdrop-blur-xs px-2.5 py-1.5 rounded-xl border border-neutral-200/80 shadow-[0_2px_8px_rgba(0,0,0,0.04)] text-xs font-medium text-neutral-600 select-none">
             <span className="font-semibold text-neutral-800 hidden xs:inline">SimpleTeam 2027</span>
             <span className="font-semibold text-neutral-800 xs:hidden">SimpleTeam</span>
@@ -18283,11 +18545,11 @@ export const Canvas: React.FC<CanvasProps> = ({
         </div>
       )}
 
-      {/* Center Hints Pill Badge */}
+      {/* Center Hints Pill Badge (desktop pointer only) */}
       {!isSnapshotMode && (
         <div
           data-ui-chrome="bottom"
-          className="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 pointer-events-auto flex items-center gap-2 bg-white/90 backdrop-blur-xs px-3 py-1.5 rounded-xl border border-neutral-200/80 shadow-[0_2px_8px_rgba(0,0,0,0.04)] text-xs text-neutral-600 select-none"
+          className="hidden sm:flex desktop-pointer-only fixed bottom-4 left-1/2 -translate-x-1/2 z-40 pointer-events-auto items-center gap-2 bg-white/90 backdrop-blur-xs px-3 py-1.5 rounded-xl border border-neutral-200/80 shadow-[0_2px_8px_rgba(0,0,0,0.04)] text-xs text-neutral-600 select-none"
         >
           <span className="font-medium text-neutral-700 truncate max-w-[220px] sm:max-w-none">
             {t(`canvas.hints.${randomHintKey}`)}
@@ -18302,6 +18564,288 @@ export const Canvas: React.FC<CanvasProps> = ({
             <HelpCircle className="w-4 h-4 text-neutral-500 hover:text-neutral-800 transition-colors" />
           </button>
         </div>
+      )}
+
+      {/* Unified Mobile Bottom Dock (< 640px) */}
+      {!isSnapshotMode && (
+        <>
+          <div
+            data-ui-chrome="bottom"
+            className="sm:hidden fixed bottom-[max(8px,env(safe-area-inset-bottom))] left-1/2 -translate-x-1/2 z-40 max-w-[calc(100vw-16px)] flex items-center gap-1 bg-white/95 backdrop-blur-md px-1.5 py-1 rounded-2xl border border-neutral-200/90 shadow-[0_4px_20px_rgba(0,0,0,0.10)] pointer-events-auto"
+          >
+            {canEditRoom && (
+              <button
+                type="button"
+                id="btn-mobile-create-card"
+                onClick={() => {
+                  const rect = containerRef.current?.getBoundingClientRect();
+                  const centerX = rect ? rect.width / 2 : window.innerWidth / 2;
+                  const centerY = rect ? rect.height / 2 : window.innerHeight / 2;
+                  const tr = transformRef.current;
+                  const worldX = Math.round((centerX - tr.x) / tr.scale);
+                  const worldY = Math.round((centerY - tr.y) / tr.scale);
+                  void createNoteCardAt(worldX, worldY, null);
+                }}
+                aria-label={t('card.newCard')}
+                title={t('card.newCard')}
+                className="min-w-[44px] h-10 rounded-xl bg-neutral-900 text-white active:scale-95 transition-transform flex items-center justify-center cursor-pointer shadow-xs shrink-0"
+              >
+                <Plus className="w-5 h-5" />
+              </button>
+            )}
+
+            <button
+              type="button"
+              id="btn-mobile-agent-chat"
+              onClick={() => {
+                setShowMobileMoreSheet(false);
+                setShowAgentChat((prev) => {
+                  const next = !prev;
+                  if (next) {
+                    setShowCommentsPanel(false);
+                    setShowFavoritesPanel(false);
+                  }
+                  return next;
+                });
+              }}
+              aria-label={t('canvas.agentChat')}
+              title={t('canvas.agentChat')}
+              className={`min-w-[44px] h-10 rounded-xl transition-colors flex items-center justify-center cursor-pointer shrink-0 ${
+                showAgentChat
+                  ? 'bg-neutral-900 text-white shadow-xs'
+                  : 'text-neutral-700 hover:bg-neutral-100'
+              }`}
+            >
+              <Bot className="w-5 h-5" />
+            </button>
+
+            <button
+              type="button"
+              id="btn-mobile-my-tasks"
+              onClick={() => {
+                setShowMobileMoreSheet(false);
+                setShowMyTasks(true);
+              }}
+              aria-label={t('canvas.tasks')}
+              title={t('canvas.tasks')}
+              className="min-w-[44px] h-10 rounded-xl text-neutral-700 hover:bg-neutral-100 transition-colors flex items-center justify-center cursor-pointer shrink-0"
+            >
+              <CheckSquare className="w-5 h-5" />
+            </button>
+
+            <button
+              type="button"
+              id="btn-mobile-comments"
+              onClick={() => {
+                setShowMobileMoreSheet(false);
+                if (showCommentsPanel) {
+                  setShowCommentsPanel(false);
+                  setCommentFocusCardId(null);
+                } else {
+                  setCommentFocusCardId(null);
+                  setShowAgentChat(false);
+                  setShowFavoritesPanel(false);
+                  setShowCommentsPanel(true);
+                }
+              }}
+              aria-label={t('canvas.comments')}
+              title={t('canvas.comments')}
+              className={`relative min-w-[44px] h-10 rounded-xl transition-colors flex items-center justify-center cursor-pointer shrink-0 ${
+                showCommentsPanel
+                  ? 'bg-neutral-900 text-white shadow-xs'
+                  : 'text-neutral-700 hover:bg-neutral-100'
+              }`}
+            >
+              <MessageSquare className="w-5 h-5" />
+              {openCommentsCount > 0 && (
+                <span className="absolute top-1 right-1.5 min-w-[16px] h-[16px] px-1 rounded-full text-[9px] font-semibold bg-neutral-900 text-white border border-white flex items-center justify-center leading-none">
+                  {openCommentsCount > 99 ? '99+' : openCommentsCount}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              id="btn-mobile-more-menu"
+              onClick={() => setShowMobileMoreSheet((prev) => !prev)}
+              aria-label={t('common.more', 'More')}
+              title={t('common.more', 'More')}
+              className={`min-w-[44px] h-10 rounded-xl transition-colors flex items-center justify-center cursor-pointer shrink-0 ${
+                showMobileMoreSheet || activeTool === 'sticker' || showFavoritesPanel
+                  ? 'bg-neutral-900 text-white shadow-xs'
+                  : 'text-neutral-700 hover:bg-neutral-100'
+              }`}
+            >
+              <MoreHorizontal className="w-5 h-5" />
+            </button>
+          </div>
+
+          {showMobileMoreSheet && (
+            <div
+              data-no-canvas-zoom="true"
+              data-ui-chrome="bottom"
+              className="sm:hidden fixed inset-0 z-50 bg-black/30 backdrop-blur-[2px] flex items-end justify-center p-2 pb-[max(10px,env(safe-area-inset-bottom))]"
+              onClick={() => setShowMobileMoreSheet(false)}
+            >
+              <div
+                className="w-full max-w-[100vw] bg-white rounded-2xl border border-neutral-200 shadow-2xl p-3 flex flex-col gap-2 max-h-[80dvh] overflow-y-auto"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="flex items-center justify-between px-1 pb-2 border-b border-neutral-100">
+                  <span className="text-xs font-semibold text-neutral-800">
+                    SimpleTeam <span className="font-mono text-[10px] text-neutral-400">v.{APP_VERSION}</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowMobileMoreSheet(false)}
+                    className="p-1.5 rounded-lg text-neutral-400 hover:text-neutral-700 hover:bg-neutral-100"
+                    aria-label={t('common.close')}
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                {/* Quick zoom & undo/redo row */}
+                <div className="flex items-center justify-between gap-1 bg-neutral-50 border border-neutral-200/70 rounded-xl p-1">
+                  <div className="flex items-center gap-0.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        handleUndo();
+                      }}
+                      disabled={!canUndo}
+                      className="min-w-[40px] h-9 flex items-center justify-center rounded-lg text-neutral-700 disabled:opacity-35 hover:bg-white"
+                      aria-label={t('canvas.undoTooltip')}
+                    >
+                      <RotateCcw className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        handleRedo();
+                      }}
+                      disabled={!canRedo}
+                      className="min-w-[40px] h-9 flex items-center justify-center rounded-lg text-neutral-700 disabled:opacity-35 hover:bg-white"
+                      aria-label={t('canvas.redoTooltip')}
+                    >
+                      <RotateCw className="w-4 h-4" />
+                    </button>
+                  </div>
+                  <div className="flex items-center gap-0.5">
+                    <button
+                      type="button"
+                      onClick={zoomOut}
+                      className="min-w-[40px] h-9 flex items-center justify-center rounded-lg text-neutral-700 hover:bg-white"
+                      aria-label={t('canvas.zoomOut')}
+                    >
+                      <Minus className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        resetView();
+                        setShowMobileMoreSheet(false);
+                      }}
+                      className="px-2 h-9 text-xs font-mono text-neutral-700 hover:bg-white rounded-lg"
+                    >
+                      <ZoomIndicator />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={zoomIn}
+                      className="min-w-[40px] h-9 flex items-center justify-center rounded-lg text-neutral-700 hover:bg-white"
+                      aria-label={t('canvas.zoomIn')}
+                    >
+                      <Plus className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+
+                {/* Action grid */}
+                <div className="grid grid-cols-2 gap-1.5">
+                  {canEditRoom && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveTool((prev) => (prev === 'sticker' ? 'select' : 'sticker'));
+                        setSelectedCardIds(new Set());
+                        setSelectedCardId(null);
+                        setShowMobileMoreSheet(false);
+                      }}
+                      className={`h-11 px-3 rounded-xl border text-xs font-medium flex items-center gap-2 ${
+                        activeTool === 'sticker'
+                          ? 'bg-neutral-900 text-white border-neutral-900'
+                          : 'bg-white text-neutral-700 border-neutral-200'
+                      }`}
+                    >
+                      <Layers className="w-4 h-4 shrink-0" />
+                      <span className="truncate">{t('canvas.stickerTool')}</span>
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowAgentChat(false);
+                      setShowCommentsPanel(false);
+                      setCommentFocusCardId(null);
+                      setShowFavoritesPanel(true);
+                      void loadMyFavorites(favoritesLoadedOnce);
+                      setShowMobileMoreSheet(false);
+                    }}
+                    className="h-11 px-3 rounded-xl border border-neutral-200 bg-white text-neutral-700 text-xs font-medium flex items-center gap-2"
+                  >
+                    <Star className="w-4 h-4 shrink-0 text-amber-500" />
+                    <span className="truncate">{t('favorites.title')}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowMobileMoreSheet(false);
+                      if (currentRoomId) {
+                        saveCurrentCameraNow();
+                        onOpenMemoryMap?.(currentRoomId, currentRoomTitle);
+                      }
+                    }}
+                    className="h-11 px-3 rounded-xl border border-neutral-200 bg-white text-neutral-700 text-xs font-medium flex items-center gap-2"
+                  >
+                    <Network className="w-4 h-4 shrink-0" />
+                    <span className="truncate">{t('canvas.memoryMap')}</span>
+                  </button>
+
+                  {canEditRoom && !isOfflineDemo && currentRoomId && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowMobileMoreSheet(false);
+                        handleOpenRoomAuditLog();
+                      }}
+                      className="h-11 px-3 rounded-xl border border-neutral-200 bg-white text-neutral-700 text-xs font-medium flex items-center gap-2"
+                    >
+                      <History className="w-4 h-4 shrink-0" />
+                      <span className="truncate">{t('auditLog.title')}</span>
+                    </button>
+                  )}
+
+                  {(currentUserRole === 'owner' || isOfflineDemo) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowMobileMoreSheet(false);
+                        setShowAiDashboard(true);
+                      }}
+                      className="h-11 px-3 rounded-xl border border-neutral-200 bg-white text-neutral-700 text-xs font-medium flex items-center gap-2"
+                    >
+                      <BarChart3 className="w-4 h-4 shrink-0" />
+                      <span className="truncate">{t('canvas.aiCosts')}</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+        </>
       )}
 
       {/* Shortcuts & Hints Modal */}
