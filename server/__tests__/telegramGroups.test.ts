@@ -80,6 +80,7 @@ import {
   resetAuditCleanupThrottleForTests,
 } from '../telegram/outbox';
 import {
+  sendEphemeralMessageSafe,
   sendGroupPrivateReply,
   setRawTelegramApiHandlerForTests,
   syncTelegramBotCommands,
@@ -2051,6 +2052,306 @@ describe('Telegram Group Chats & Forum Supergroups (Stage 2, Step 2.1)', () => {
     const welcomesFor890 = publicMessages.filter((m) => m.chat_id === -100890);
     expect(welcomesFor890).toHaveLength(1);
     expect(welcomesFor890[0].text).toContain('/link');
+  });
+
+  it('handles Bot API 10.3-10.4 ephemeral responses where message_id is 0 and ephemeral_message_id is positive', async () => {
+    const ROOT_ID = '50505050-5050-4050-8050-505050505050';
+    const CHILD_CARD_ID = '60606060-6060-4060-8060-606060606060';
+    const SUB_ROOM_ID = '70707070-7070-4070-8070-707070707070';
+
+    const roomRows = Array.from({ length: 10 }, (_, idx) => ({
+      room_id: `80808080-0000-4000-8000-0000000000${String(idx + 1).padStart(2, '0')}`,
+      title: `Проект ${idx + 1}`,
+      path: `Проект ${idx + 1}`,
+      can_edit: true,
+      parent_card_id: null,
+    }));
+    roomRows.push({
+      room_id: SUB_ROOM_ID,
+      title: 'Подпроект 9.1',
+      path: 'Проект 9 › Подпроект 9.1',
+      can_edit: true,
+      parent_card_id: CHILD_CARD_ID,
+    });
+
+    const mapRows = new Map<string, any>();
+    const apiCalls: Array<{ method: string; payload: any }> = [];
+    const callbackAnswers: any[] = [];
+    const publicMessages: any[] = [];
+
+    mockCallTelegramApi.mockImplementationOnce(async () => ({
+      message_id: 0,
+      ephemeral_message_id: 777123,
+      chat: { id: -100778 },
+    }));
+    const directRes = await sendEphemeralMessageSafe({
+      chatId: -100778,
+      receiverUserId: 7001,
+      text: 'Прямой тест ID',
+    });
+    expect(directRes.ok).toBe(true);
+    expect(directRes.messageId).toBe(777123);
+
+    mockGetSupabaseAdmin.mockImplementation(() => ({
+      from: (table: string) => {
+        if (table === 'tg_accounts') {
+          return {
+            select: () =>
+              makeSelectChain(async () => ({
+                data: { user_id: USER_EDITOR, tg_user_id: 7001 },
+                error: null,
+              })),
+          };
+        }
+        if (table === 'rooms') {
+          return {
+            select: () =>
+              makeSelectChain(async (filters) => {
+                const isNullParent = filters.some(
+                  (f) => f.op === 'is' && f.col === 'parent_card_id' && f.val === null
+                );
+                if (isNullParent) {
+                  return { data: { id: ROOT_ID, title: 'Мой рут' }, error: null };
+                }
+                return { data: null, error: null };
+              }),
+          };
+        }
+        if (table === 'cards') {
+          return {
+            select: () =>
+              makeSelectChain(async (filters) => {
+                const inFilter = filters.find((f) => f.op === 'in' && f.col === 'id')?.val;
+                if (Array.isArray(inFilter)) {
+                  return {
+                    data: [{ id: CHILD_CARD_ID, room_id: roomRows[8].room_id }],
+                    error: null,
+                  };
+                }
+                return { data: [], error: null };
+              }),
+          };
+        }
+        if (table === 'tg_message_map') {
+          return {
+            upsert: async (row: any) => {
+              mapRows.set(`${row.chat_id}:${row.message_id}`, row);
+              return { error: null };
+            },
+            select: () =>
+              makeSelectChain(async (filters) => {
+                const cid = filters.find((f) => f.col === 'chat_id')?.val;
+                const mid = filters.find((f) => f.col === 'message_id')?.val;
+                return { data: mapRows.get(`${cid}:${mid}`) || null, error: null };
+              }),
+            delete: () => ({
+              eq: (_c1: string, cid: any) => ({
+                eq: async (_c2: string, mid: any) => {
+                  mapRows.delete(`${cid}:${mid}`);
+                  return { error: null };
+                },
+              }),
+            }),
+          };
+        }
+        return { select: () => makeSelectChain(async () => ({ data: null, error: null })) };
+      },
+      rpc: async (fn: string, args: any) => {
+        if (fn === 'tg_list_user_rooms') {
+          return { data: roomRows, error: null };
+        }
+        if (fn === 'user_can_edit_room') {
+          return { data: args.uid === USER_EDITOR, error: null };
+        }
+        return { data: null, error: null };
+      },
+    }));
+
+    mockCallTelegramApi.mockImplementation(async (method, payload) => {
+      apiCalls.push({ method, payload });
+      if (method === 'sendMessage' && payload?.ephemeral_message_parameters) {
+        return {
+          message_id: 0,
+          ephemeral_message_id: 777123,
+          chat: { id: payload.chat_id },
+        };
+      }
+      return true;
+    });
+
+    setTelegramBotApiTransformerForTests(async (_prev, method, payload) => {
+      if (method === 'getMe') {
+        return {
+          ok: true,
+          result: { id: BOT_ID, is_bot: true, first_name: 'SimpleTeam', username: BOT_USERNAME },
+        } as any;
+      }
+      if (method === 'answerCallbackQuery') {
+        callbackAnswers.push(payload);
+        return { ok: true, result: true } as any;
+      }
+      if (method === 'sendMessage') {
+        publicMessages.push(payload);
+        return { ok: true, result: { message_id: 990 + publicMessages.length, chat: { id: (payload as any).chat_id } } } as any;
+      }
+      return { ok: true, result: true } as any;
+    });
+
+    // 1. /link stores ephemeral_message_id 777123 (never 0) in tg_message_map
+    await processTelegramUpdate({
+      update_id: 7301,
+      message: {
+        message_id: 1,
+        date: 1700000600,
+        chat: { id: -100778, type: 'supergroup', title: 'Large Workspace' },
+        from: { id: 7001, is_bot: false, first_name: 'Editor', language_code: 'ru' },
+        text: '/link',
+        entities: [{ type: 'bot_command', offset: 0, length: 5 }],
+      },
+    });
+    expect(mapRows.has('-100778:0')).toBe(false);
+    expect(mapRows.has('-100778:777123')).toBe(true);
+
+    // 2. glink_pg:1 with message: { message_id: 0, ephemeral_message_id: 777123 } works and shows page 2 (Проект 9, Проект 10)
+    await processTelegramUpdate({
+      update_id: 7302,
+      callback_query: {
+        id: 'cb-eph-pg',
+        from: { id: 7001, is_bot: false, first_name: 'Editor', language_code: 'ru' },
+        message: {
+          message_id: 0,
+          ephemeral_message_id: 777123,
+          is_ephemeral: true,
+          date: 1700000601,
+          chat: { id: -100778, type: 'supergroup' },
+        },
+        chat_instance: 'ci',
+        data: 'glink_pg:1',
+      } as any,
+    });
+    const pageEdit = apiCalls.filter((c) => c.method === 'editEphemeralMessageText').pop();
+    expect(pageEdit).toBeDefined();
+    expect(pageEdit!.payload.ephemeral_message_id).toBe(777123);
+    expect(JSON.stringify(pageEdit!.payload.reply_markup)).toContain('Проект 9');
+    expect(callbackAnswers.some((a) => String(a.text || '').includes('устарело'))).toBe(false);
+
+    // Extract node index for Проект 9 from page 2 markup
+    const pageButtons = pageEdit!.payload.reply_markup.inline_keyboard.flat();
+    const project9Btn = pageButtons.find((b: any) => String(b.text || '').includes('Проект 9'));
+    expect(project9Btn).toBeDefined();
+    const navMatch = /^glink_nav:(\d+)$/.exec(project9Btn.callback_data);
+    expect(navMatch).toBeTruthy();
+
+    // 3. glink_nav:<idx> drills into Проект 9 using { message_id: 0, ephemeral_message_id: 777123 }
+    await processTelegramUpdate({
+      update_id: 7303,
+      callback_query: {
+        id: 'cb-eph-nav',
+        from: { id: 7001, is_bot: false, first_name: 'Editor', language_code: 'ru' },
+        message: {
+          message_id: 0,
+          ephemeral_message_id: 777123,
+          is_ephemeral: true,
+          date: 1700000602,
+          chat: { id: -100778, type: 'supergroup' },
+        },
+        chat_instance: 'ci',
+        data: `glink_nav:${navMatch![1]}`,
+      } as any,
+    });
+    const navEdit = apiCalls.filter((c) => c.method === 'editEphemeralMessageText').pop();
+    expect(navEdit!.payload.ephemeral_message_id).toBe(777123);
+    expect(navEdit!.payload.text).toContain('Мой рут › Проект 9');
+    expect(JSON.stringify(navEdit!.payload.reply_markup)).toContain('Подпроект 9.1');
+
+    // 4. glink_new switches to awaiting_new_room_name prompt
+    await processTelegramUpdate({
+      update_id: 7304,
+      callback_query: {
+        id: 'cb-eph-new',
+        from: { id: 7001, is_bot: false, first_name: 'Editor', language_code: 'ru' },
+        message: {
+          message_id: 0,
+          ephemeral_message_id: 777123,
+          is_ephemeral: true,
+          date: 1700000603,
+          chat: { id: -100778, type: 'supergroup' },
+        },
+        chat_instance: 'ci',
+        data: 'glink_new',
+      } as any,
+    });
+    const newEdit = apiCalls.filter((c) => c.method === 'editEphemeralMessageText').pop();
+    expect(newEdit!.payload.ephemeral_message_id).toBe(777123);
+    expect(newEdit!.payload.text).toContain('Проект 9');
+
+    // 5. glink_cancel deletes ephemeral message 777123 cleanly
+    await processTelegramUpdate({
+      update_id: 7305,
+      callback_query: {
+        id: 'cb-eph-cancel',
+        from: { id: 7001, is_bot: false, first_name: 'Editor', language_code: 'ru' },
+        message: {
+          message_id: 0,
+          ephemeral_message_id: 777123,
+          is_ephemeral: true,
+          date: 1700000604,
+          chat: { id: -100778, type: 'supergroup' },
+        },
+        chat_instance: 'ci',
+        data: 'glink_cancel',
+      } as any,
+    });
+    expect(
+      apiCalls.some((c) => c.method === 'deleteEphemeralMessage' && c.payload.ephemeral_message_id === 777123)
+    ).toBe(true);
+    expect(mapRows.has('-100778:777123')).toBe(false);
+    expect(callbackAnswers.some((a) => String(a.text || '').includes('устарело'))).toBe(false);
+
+    // 6. Confirm callback in bot.ts also works with { message_id: 0, ephemeral_message_id: 777555 }
+    mapRows.set('-100778:777555', {
+      chat_id: -100778,
+      message_id: 777555,
+      user_id: USER_EDITOR,
+      entity_type: 'confirm',
+      room_id: ROOM_A,
+      expires_at: new Date(Date.now() + 60_000).toISOString(),
+      payload: {
+        action: 'delete_all_cards_in_room',
+        params: { cardIds: ['c1'] },
+        summary: 'Удалить 1 карточку',
+        cardIds: ['c1'],
+        roomId: ROOM_A,
+        fromGroupChatId: -100778,
+        isEphemeral: true,
+      },
+    });
+    mockExecuteConfirmedAgentAction.mockResolvedValueOnce({
+      reply: 'Удалена 1 карточка.',
+      mutated: true,
+      cardDeleted: true,
+    });
+    await processTelegramUpdate({
+      update_id: 7306,
+      callback_query: {
+        id: 'cb-eph-confirm',
+        from: { id: 7001, is_bot: false, first_name: 'Editor', language_code: 'ru' },
+        message: {
+          message_id: 0,
+          ephemeral_message_id: 777555,
+          is_ephemeral: true,
+          date: 1700000605,
+          chat: { id: -100778, type: 'supergroup' },
+        },
+        chat_instance: 'ci',
+        data: 'confirm:yes',
+      } as any,
+    });
+    expect(
+      apiCalls.some((c) => c.method === 'deleteEphemeralMessage' && c.payload.ephemeral_message_id === 777555)
+    ).toBe(true);
+    expect(mockExecuteConfirmedAgentAction).toHaveBeenCalledTimes(1);
+    expect(publicMessages[publicMessages.length - 1].text).toContain('Удалена 1 карточка.');
   });
 });
 

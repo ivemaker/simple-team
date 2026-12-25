@@ -452,10 +452,10 @@ export async function sendEphemeralMessageSafe(params: {
   try {
     const res = await callTelegramApi<any>('sendMessage', payload, { timeoutMs: 6000 });
     const messageId =
-      typeof res?.message_id === 'number'
-        ? res.message_id
-        : typeof res?.ephemeral_message_id === 'number'
+      typeof res?.ephemeral_message_id === 'number' && res.ephemeral_message_id > 0
         ? res.ephemeral_message_id
+        : typeof res?.message_id === 'number' && res.message_id > 0
+        ? res.message_id
         : null;
     return { ok: true, messageId };
   } catch (err: any) {
@@ -537,18 +537,18 @@ export function getCallbackPrivateTarget(ctx: Context): CallbackPrivateTarget | 
   const cbMsg: any = cbq?.message;
   const mapChatId = cbMsg?.chat?.id ?? ctx.chat?.id ?? tgUserId;
   const msgId =
-    typeof cbMsg?.ephemeral_message_id === 'number'
+    typeof cbMsg?.ephemeral_message_id === 'number' && cbMsg.ephemeral_message_id > 0
       ? cbMsg.ephemeral_message_id
-      : typeof cbMsg?.message_id === 'number'
-      ? cbMsg.message_id
-      : typeof cbq?.ephemeral_message_id === 'number'
+      : typeof cbq?.ephemeral_message_id === 'number' && cbq.ephemeral_message_id > 0
       ? cbq.ephemeral_message_id
+      : typeof cbMsg?.message_id === 'number' && cbMsg.message_id > 0
+      ? cbMsg.message_id
       : 0;
   if (!tgUserId || !mapChatId || !msgId) return null;
   const isEphemeral = Boolean(
     cbMsg?.is_ephemeral ||
-      typeof cbMsg?.ephemeral_message_id === 'number' ||
-      typeof cbq?.ephemeral_message_id === 'number'
+      (typeof cbMsg?.ephemeral_message_id === 'number' && cbMsg.ephemeral_message_id > 0) ||
+      (typeof cbq?.ephemeral_message_id === 'number' && cbq.ephemeral_message_id > 0)
   );
   return {
     mapChatId: Number(mapChatId),

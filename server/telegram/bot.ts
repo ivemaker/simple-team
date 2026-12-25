@@ -51,13 +51,14 @@ import {
   TelegramProgressTracker,
 } from './progress';
 import {
-  deleteEphemeralMessageSafe,
-  editEphemeralMessageTextSafe,
+  dismissCallbackPrivateMessage,
   escapeTelegramHtml,
   getBotInfoCached,
+  getCallbackPrivateTarget,
   markdownToTelegramHtml,
   sendGroupPrivateReply,
   sendMessageDraftSafe,
+  updateCallbackPrivateMessage,
 } from './rawApi';
 import {
   handleGroupAccessRequestCallback,
@@ -1804,15 +1805,13 @@ function registerHandlers(bot: Bot): void {
   // Confirmation Yes / No callback (stored in tg_message_map)
   bot.callbackQuery(/^confirm:(yes|no)$/, async (ctx) => {
     const tgUserId = ctx.from?.id;
-    const cbMsg: any = ctx.callbackQuery?.message;
-    const chatId = cbMsg?.chat?.id ?? ctx.chat?.id ?? tgUserId;
-    const msgId = cbMsg?.message_id ?? (ctx.callbackQuery as any)?.ephemeral_message_id ?? 0;
-    const isEphemeral = Boolean(cbMsg?.is_ephemeral || (ctx.callbackQuery as any)?.ephemeral_message_id);
+    const target = getCallbackPrivateTarget(ctx);
     const guessLang = guessTelegramLang(ctx);
-    if (!tgUserId || !chatId || !msgId) {
+    if (!tgUserId || !target) {
       await ctx.answerCallbackQuery();
       return;
     }
+    const { mapChatId: chatId, msgId, isEphemeral } = target;
 
     const acc = await resolveTelegramAccount(tgUserId);
     if (!acc) {
@@ -1824,7 +1823,16 @@ function registerHandlers(bot: Bot): void {
 
     if (!mapRow || mapRow.entity_type !== 'confirm' || isMapExpired(mapRow)) {
       await ctx.answerCallbackQuery({ text: st(userLang, 'tg.confirm_expired'), show_alert: true });
-      if (!isEphemeral) {
+      if (isEphemeral) {
+        await dismissCallbackPrivateMessage({
+          ctx,
+          chatId,
+          receiverUserId: tgUserId,
+          messageId: msgId,
+          isEphemeral: true,
+          fallbackText: st(userLang, 'tg.confirm_expired'),
+        });
+      } else {
         try {
           await ctx.editMessageReplyMarkup({ reply_markup: undefined });
         } catch {}
@@ -1845,10 +1853,14 @@ function registerHandlers(bot: Bot): void {
     const decision = ctx.match[1];
     await deleteTelegramMessageMap(chatId, msgId);
     if (payloadEphemeral) {
-      await deleteEphemeralMessageSafe({
+      await dismissCallbackPrivateMessage({
+        ctx,
         chatId,
         receiverUserId: tgUserId,
-        ephemeralMessageId: msgId,
+        messageId: msgId,
+        isEphemeral: true,
+        fallbackText: decision === 'no' ? st(userLang, 'tg.confirm_canceled') : '✅',
+        threadId: fromGroupThreadId,
       });
     } else {
       try {
@@ -1948,15 +1960,13 @@ function registerHandlers(bot: Bot): void {
   // Ambiguity disambiguation choice callback
   bot.callbackQuery(/^choice:(0|1|2|none)$/, async (ctx) => {
     const tgUserId = ctx.from?.id;
-    const cbMsg: any = ctx.callbackQuery?.message;
-    const chatId = cbMsg?.chat?.id ?? ctx.chat?.id ?? tgUserId;
-    const msgId = cbMsg?.message_id ?? (ctx.callbackQuery as any)?.ephemeral_message_id ?? 0;
-    const isEphemeral = Boolean(cbMsg?.is_ephemeral || (ctx.callbackQuery as any)?.ephemeral_message_id);
+    const target = getCallbackPrivateTarget(ctx);
     const guessLang = guessTelegramLang(ctx);
-    if (!tgUserId || !chatId || !msgId) {
+    if (!tgUserId || !target) {
       await ctx.answerCallbackQuery();
       return;
     }
+    const { mapChatId: chatId, msgId, isEphemeral } = target;
 
     const acc = await resolveTelegramAccount(tgUserId);
     if (!acc) {
@@ -1968,7 +1978,16 @@ function registerHandlers(bot: Bot): void {
 
     if (!mapRow || mapRow.entity_type !== 'choice' || isMapExpired(mapRow)) {
       await ctx.answerCallbackQuery({ text: st(userLang, 'tg.choice_expired'), show_alert: true });
-      if (!isEphemeral) {
+      if (isEphemeral) {
+        await dismissCallbackPrivateMessage({
+          ctx,
+          chatId,
+          receiverUserId: tgUserId,
+          messageId: msgId,
+          isEphemeral: true,
+          fallbackText: st(userLang, 'tg.choice_expired'),
+        });
+      } else {
         try {
           await ctx.editMessageReplyMarkup({ reply_markup: undefined });
         } catch {}
@@ -1986,12 +2005,17 @@ function registerHandlers(bot: Bot): void {
     const fromGroupThreadId = typeof payloadMeta.fromGroupThreadId === 'number' ? payloadMeta.fromGroupThreadId : null;
     const payloadEphemeral = isEphemeral || Boolean(payloadMeta.isEphemeral);
 
+    const pick = ctx.match[1];
     await deleteTelegramMessageMap(chatId, msgId);
     if (payloadEphemeral) {
-      await deleteEphemeralMessageSafe({
+      await dismissCallbackPrivateMessage({
+        ctx,
         chatId,
         receiverUserId: tgUserId,
-        ephemeralMessageId: msgId,
+        messageId: msgId,
+        isEphemeral: true,
+        fallbackText: pick === 'none' ? st(userLang, 'tg.choice_canceled') : '✅',
+        threadId: fromGroupThreadId,
       });
     } else {
       try {
@@ -1999,7 +2023,6 @@ function registerHandlers(bot: Bot): void {
       } catch {}
     }
 
-    const pick = ctx.match[1];
     if (pick === 'none') {
       await ctx.answerCallbackQuery({ text: st(userLang, 'tg.choice_canceled') });
       if (!fromGroupChatId && !payloadEphemeral) {
@@ -2110,13 +2133,13 @@ function registerHandlers(bot: Bot): void {
   // Inline Undo button callback
   bot.callbackQuery(/^undo:last$/, async (ctx) => {
     const tgUserId = ctx.from?.id;
-    const chatId = ctx.chat?.id;
-    const msgId = ctx.callbackQuery?.message?.message_id;
+    const target = getCallbackPrivateTarget(ctx);
     const guessLang = guessTelegramLang(ctx);
-    if (!tgUserId || !chatId || !msgId) {
+    if (!tgUserId || !target) {
       await ctx.answerCallbackQuery();
       return;
     }
+    const { mapChatId: chatId, msgId, isEphemeral } = target;
 
     const acc = await resolveTelegramAccount(tgUserId);
     if (!acc) {
@@ -2150,31 +2173,44 @@ function registerHandlers(bot: Bot): void {
 
     await ctx.answerCallbackQuery({ text: undoRes.message });
     if (undoRes.undone) {
-      try {
-        const kb = roomId
-          ? new InlineKeyboard().url(
-              st(userLang, 'tg.btn_open_simpleteam'),
-              buildSimpleTeamWebLink(roomId, mapRow?.entity_id || null)
-            )
-          : undefined;
-        await ctx.editMessageReplyMarkup({ reply_markup: kb });
-      } catch {}
+      const kb = roomId
+        ? new InlineKeyboard().url(
+            st(userLang, 'tg.btn_open_simpleteam'),
+            buildSimpleTeamWebLink(roomId, mapRow?.entity_id || null)
+          )
+        : undefined;
+      if (isEphemeral) {
+        const cbThreadId = (ctx.callbackQuery?.message as any)?.message_thread_id;
+        await updateCallbackPrivateMessage({
+          ctx,
+          chatId,
+          receiverUserId: tgUserId,
+          messageId: msgId,
+          isEphemeral: true,
+          text: undoRes.message,
+          replyMarkup: kb ?? null,
+          threadId: typeof cbThreadId === 'number' ? cbThreadId : null,
+        });
+      } else {
+        try {
+          await ctx.editMessageReplyMarkup({ reply_markup: kb });
+        } catch {}
+      }
     }
   });
 
   // Inline task buttons: Done / +1 day
   bot.callbackQuery(/^(tdone|tplus1):(\d+)$/, async (ctx) => {
     const tgUserId = ctx.from?.id;
+    const target = getCallbackPrivateTarget(ctx);
     const cbMsg: any = ctx.callbackQuery?.message;
-    const chatId = cbMsg?.chat?.id ?? ctx.chat?.id ?? tgUserId;
-    const msgId = cbMsg?.message_id ?? (ctx.callbackQuery as any)?.ephemeral_message_id ?? 0;
-    const isEphemeral = Boolean(cbMsg?.is_ephemeral || (ctx.callbackQuery as any)?.ephemeral_message_id);
     const inGroupChat = isGroupChatType(ctx.chat?.type) || isGroupChatType(cbMsg?.chat?.type);
     const guessLang = guessTelegramLang(ctx);
-    if (!tgUserId || !chatId || !msgId) {
+    if (!tgUserId || !target) {
       await ctx.answerCallbackQuery();
       return;
     }
+    const { mapChatId: chatId, msgId, isEphemeral } = target;
 
     const acc = await resolveTelegramAccount(tgUserId);
     if (!acc) {
@@ -2205,11 +2241,19 @@ function registerHandlers(bot: Bot): void {
       return;
     }
 
+    const threadId =
+      typeof cbMsg?.message_thread_id === 'number'
+        ? cbMsg.message_thread_id
+        : typeof mapRow.payload?.fromGroupThreadId === 'number'
+        ? mapRow.payload.fromGroupThreadId
+        : null;
+
     const notifyTaskResult = async (textMsg: string) => {
       if (inGroupChat || isEphemeral) {
         await sendGroupPrivateReply({
           api: ctx.api,
           chatId: Number(mapRow.payload?.fromGroupChatId || chatId),
+          threadId,
           tgUserId,
           isLinkedUser: true,
           lang: userLang,
@@ -2230,28 +2274,44 @@ function registerHandlers(bot: Bot): void {
       await ctx.answerCallbackQuery({ text: res.message, show_alert: !res.ok });
       if (res.ok) {
         const remaining = tasks.filter((_, i) => i !== idx);
-        await saveTelegramMessageMap({
-          chatId,
-          messageId: msgId,
-          userId: acc.user_id,
-          entityType: 'task_actions',
-          expiresAt: mapRow.expires_at || new Date(Date.now() + TASK_BUTTONS_TTL_MS).toISOString(),
-          payload: { ...mapRow.payload, tasks: remaining },
-        });
         const nextKb = buildStandardFooterKeyboard({
           tasks: remaining,
           roomId: task.roomId,
           lang: userLang,
         });
+        const expiresAt = mapRow.expires_at || new Date(Date.now() + TASK_BUTTONS_TTL_MS).toISOString();
         if (isEphemeral) {
-          await editEphemeralMessageTextSafe({
+          const upd = await updateCallbackPrivateMessage({
+            ctx,
             chatId,
             receiverUserId: tgUserId,
-            ephemeralMessageId: msgId,
+            messageId: msgId,
+            isEphemeral: true,
             text: res.message,
             replyMarkup: nextKb ?? null,
+            threadId,
+          });
+          const finalMsgId = upd.messageId || msgId;
+          if (finalMsgId !== msgId) {
+            await deleteTelegramMessageMap(chatId, msgId);
+          }
+          await saveTelegramMessageMap({
+            chatId,
+            messageId: finalMsgId,
+            userId: acc.user_id,
+            entityType: 'task_actions',
+            expiresAt,
+            payload: { ...mapRow.payload, tasks: remaining },
           });
         } else {
+          await saveTelegramMessageMap({
+            chatId,
+            messageId: msgId,
+            userId: acc.user_id,
+            entityType: 'task_actions',
+            expiresAt,
+            payload: { ...mapRow.payload, tasks: remaining },
+          });
           try {
             await ctx.editMessageReplyMarkup({ reply_markup: nextKb });
           } catch {}

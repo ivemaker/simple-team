@@ -1419,10 +1419,11 @@ export async function handleGroupAccessRequestCallback(
   roomId: string
 ): Promise<void> {
   const tgUserId = ctx.from?.id;
+  const target = getCallbackPrivateTarget(ctx);
   const cbMsg: any = ctx.callbackQuery?.message;
-  const mapChatId = cbMsg?.chat?.id ?? ctx.chat?.id ?? tgUserId;
-  const msgId = cbMsg?.message_id ?? (ctx.callbackQuery as any)?.ephemeral_message_id ?? 0;
-  const isEphemeral = Boolean(cbMsg?.is_ephemeral || (ctx.callbackQuery as any)?.ephemeral_message_id);
+  const mapChatId = target?.mapChatId ?? ctx.chat?.id ?? tgUserId;
+  const msgId = target?.msgId ?? 0;
+  const isEphemeral = Boolean(target?.isEphemeral);
   const guessLang = guessLangFromTelegramUser(ctx.from);
 
   if (!tgUserId || !isValidUuid(roomId)) {

@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.20.4] — Исправление ID эфемерных сообщений Bot API 10.3–10.4, унификация callback-ов и компактный формат `docs/review.md`
+
+### Патч 0.20.4
+- Поднята версия клиента в `src/version.ts` до `'0.20.4'`.
+- **Исправление ID эфемерных сообщений (`server/telegram/rawApi.ts`):**
+  - в `sendEphemeralMessageSafe` при разборе ответа `sendMessage` теперь проверяется `ephemeral_message_id > 0` **первым** и только затем `message_id > 0` (исправлен критический баг Bot API 10.3–10.4, когда Telegram возвращает `message_id: 0` и `ephemeral_message_id > 0`, из-за чего в `tg_message_map` записывался `0` и все кнопки `/link` отвечали «Меню привязки устарело»);
+  - аналогичная проверка `> 0` с приоритетом `ephemeral_message_id` над `message_id` применена в `getCallbackPrivateTarget(ctx)`.
+- **Унификация callback-обработчиков (`server/telegram/groups.ts`, `server/telegram/bot.ts`):**
+  - `handleGroupAccessRequestCallback`, `confirm:(yes|no)`, `choice:(0|1|2|none)`, `undo:last` и `(tdone|tplus1):(\d+)` переведены на единый `getCallbackPrivateTarget(ctx)` и безопасные хелперы `updateCallbackPrivateMessage` / `dismissCallbackPrivateMessage` для корректного обновления и закрытия эфемерных сообщений.
+- **Документация и регрессионный тест (`docs/review.md`, `server/__tests__/telegramGroups.test.ts`):**
+  - введён постоянный компактный формат `docs/review.md` (~120–150 строк: текущая архитектура, краткий архив прошлых этапов со ссылкой на `CHANGELOG.md` и детальное описание последнего изменения);
+  - добавлен регрессионный тест на ответ Bot API 10.3–10.4 `{ message_id: 0, ephemeral_message_id: 777123 }` при открытии `/link`, пагинации `glink_pg:1`, навигации `glink_nav:*`, создании комнаты `glink_new` и отмене `glink_cancel`.
+
+#### Для соцсетей / релиза
+- В SimpleTeam 0.20.4 исправлена ошибка с кнопками эфемерных меню Telegram Bot API 10.3–10.4 (пагинация, навигация по папкам и отмена в `/link`, подтверждения и быстрые кнопки задач в группах теперь стабильно работают без ложного «меню устарело»).
+
 ## [0.20.3] — Навигация по дереву комнат в `/link`, создание комнаты на лету, эфемерные кнопки и приветствие в группах
 
 ### Патч 0.20.3
