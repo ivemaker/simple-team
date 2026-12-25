@@ -16,6 +16,8 @@ const {
   mockTranslateCardServer,
   mockCheckCardOffersTranslation,
   mockFormatTranslatedCardForTelegram,
+  mockProvisionOrFindTelegramUser,
+  mockRequireUser,
 } = vi.hoisted(() => ({
   mockGetSupabaseAdmin: vi.fn(),
   mockGetUserLang: vi.fn(),
@@ -32,13 +34,15 @@ const {
   mockTranslateCardServer: vi.fn(),
   mockCheckCardOffersTranslation: vi.fn(),
   mockFormatTranslatedCardForTelegram: vi.fn(),
+  mockProvisionOrFindTelegramUser: vi.fn(),
+  mockRequireUser: vi.fn(),
 }));
 
 vi.mock('../supabase', () => ({
   getSupabaseAdmin: mockGetSupabaseAdmin,
   getUserLang: mockGetUserLang,
   invalidateUserLangCache: vi.fn(),
-  requireUser: vi.fn(),
+  requireUser: mockRequireUser,
   requireOwnerAdmin: vi.fn(),
 }));
 
@@ -87,11 +91,22 @@ vi.mock('../services/translator', async (importOriginal) => {
   };
 });
 
+vi.mock('../telegram/auth', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../telegram/auth')>();
+  return {
+    ...actual,
+    provisionOrFindTelegramUser: mockProvisionOrFindTelegramUser,
+  };
+});
+
+import express from 'express';
 import {
   getEffectiveThreadId,
   parseGroupNewRoomInput,
   shouldProcessGroupMessage,
 } from '../telegram/groups';
+import { resolveRoomTreeOwnerId } from '../telegram/focus';
+import { createTelegramRouter } from '../telegram/routes';
 import {
   cleanupOldUpdates,
   resetAuditCleanupThrottleForTests,
@@ -113,6 +128,7 @@ const USER_EDITOR = '11111111-1111-4111-8111-111111111111';
 const USER_VIEWER = '22222222-2222-4222-8222-222222222222';
 const USER_STRANGER = '33333333-3333-4333-8333-333333333333';
 const USER_OWNER = '44444444-4444-4444-8444-444444444444';
+const USER_UNLINKED_AUTO = '55555555-5555-4555-8555-555555555555';
 
 const ROOM_A = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const ROOM_B = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
@@ -896,7 +912,17 @@ describe('Telegram Group Chats & Forum Supergroups (Stage 2, Step 2.1)', () => {
       return { ok: true, result: true } as any;
     });
 
-    // 1. Unlinked user -> private reply, no public leak, no agent
+    // 1. Unlinked user in a bound group -> auto-provisioned & auto-granted viewer
+    mockProvisionOrFindTelegramUser.mockResolvedValueOnce({
+      userId: USER_UNLINKED_AUTO,
+      email: 'tg_7999@telegram.simpleteam.local',
+      isNew: true,
+    });
+    mockRunRoomAgentTurn.mockResolvedValueOnce({
+      payload: { reply: 'В работе 1 задача.' },
+      shouldCompress: false,
+      userLang: 'ru',
+    });
     await processTelegramUpdate({
       update_id: 4001,
       message: {
@@ -907,11 +933,12 @@ describe('Telegram Group Chats & Forum Supergroups (Stage 2, Step 2.1)', () => {
         text: `@${BOT_USERNAME} какие задачи?`,
       },
     });
-    expect(publicGroupMessages.length).toBe(0);
-    expect(ephemeralMessages[0].ephemeral_message_parameters.receiver_user_id).toBe(7999);
-    expect(mockRunRoomAgentTurn).not.toHaveBeenCalled();
+    expect(mockProvisionOrFindTelegramUser).toHaveBeenCalledTimes(1);
+    expect(roomAccessStore.some((r) => r.user_id === USER_UNLINKED_AUTO && r.role === 'viewer')).toBe(true);
+    expect(publicGroupMessages[0].text).toContain('Вам открыт просмотр комнаты');
 
     // 2. Personal /tasks in group -> strictly private via ephemeral, never public
+    const pubBeforeTasks = publicGroupMessages.length;
     await processTelegramUpdate({
       update_id: 4002,
       message: {
@@ -923,10 +950,15 @@ describe('Telegram Group Chats & Forum Supergroups (Stage 2, Step 2.1)', () => {
         entities: [{ type: 'bot_command', offset: 0, length: 6 }],
       },
     });
-    expect(publicGroupMessages.length).toBe(0);
-    expect(ephemeralMessages[1].text).toContain('Личная секретная задача');
+    expect(publicGroupMessages.length).toBe(pubBeforeTasks);
+    expect(ephemeralMessages[0].text).toContain('Личная секретная задача');
 
-    // 3. Stranger without room access -> private refusal + greq_acc button + 1h dedup + owner approval
+    // 3. Stranger without room access -> auto-granted viewer; write attempt shows greq_acc button -> 1h dedup -> owner-only notification & approval
+    mockRunRoomAgentTurn.mockResolvedValueOnce({
+      payload: { reply: 'Сейчас всё по плану.' },
+      shouldCompress: false,
+      userLang: 'ru',
+    });
     await processTelegramUpdate({
       update_id: 4003,
       message: {
@@ -937,7 +969,22 @@ describe('Telegram Group Chats & Forum Supergroups (Stage 2, Step 2.1)', () => {
         text: `@${BOT_USERNAME} что в работе?`,
       },
     });
-    const noAccessMsg = ephemeralMessages[2];
+    expect(roomAccessStore.some((r) => r.user_id === USER_STRANGER && r.role === 'viewer')).toBe(true);
+
+    // Stranger (now viewer) attempts /task -> private refusal with greq_acc button
+    const ephBeforeReq = ephemeralMessages.length;
+    await processTelegramUpdate({
+      update_id: 40031,
+      message: {
+        message_id: 31,
+        date: 1700000002,
+        chat: { id: -100777, type: 'supergroup', title: 'Work' },
+        from: { id: 7003, is_bot: false, first_name: 'Stranger', language_code: 'ru' },
+        text: '/task Новая задача',
+        entities: [{ type: 'bot_command', offset: 0, length: 5 }],
+      },
+    });
+    const noAccessMsg = ephemeralMessages[ephBeforeReq];
     expect(noAccessMsg.reply_markup.inline_keyboard[0][0].callback_data).toBe(`greq_acc:${ROOM_A}`);
 
     await processTelegramUpdate({
@@ -951,7 +998,8 @@ describe('Telegram Group Chats & Forum Supergroups (Stage 2, Step 2.1)', () => {
       },
     });
     expect(tgAccessRequests.length).toBe(1);
-    expect(notificationsPushed.length).toBe(2); // owner + editor
+    expect(notificationsPushed.length).toBe(1); // ONLY room tree owner (never editors)
+    expect(notificationsPushed[0].p_user_id).toBe(USER_OWNER);
 
     // Duplicate click within 1 hour -> blocked
     await processTelegramUpdate({
@@ -965,7 +1013,7 @@ describe('Telegram Group Chats & Forum Supergroups (Stage 2, Step 2.1)', () => {
       },
     });
     expect(tgAccessRequests.length).toBe(1);
-    expect(notificationsPushed.length).toBe(2);
+    expect(notificationsPushed.length).toBe(1);
 
     // Owner approves access request via notif_acc:<REQ_ID>:editor
     mapStore.set('7004:888', {
@@ -986,12 +1034,13 @@ describe('Telegram Group Chats & Forum Supergroups (Stage 2, Step 2.1)', () => {
         data: `notif_acc:${REQ_ID}:editor`,
       },
     });
-    expect(tgAccessRequests[0].status).toBe('approved');
+    expect(tgAccessRequests[0].status).toBe('approved_editor');
     expect(roomAccessStore.some((r) => r.user_id === USER_STRANGER && r.role === 'editor')).toBe(true);
     expect(notificationsPushed.some((n) => n.p_kind === 'access_granted' && n.p_user_id === USER_STRANGER)).toBe(true);
 
     // 4. Viewer role:
-    // 4a. Write attempt (/task) -> private refusal, no agent call
+    // 4a. Write attempt (/task) -> private refusal with greq_acc button, no new agent call
+    const agentCallsBeforeViewer = mockRunRoomAgentTurn.mock.calls.length;
     const ephBeforeViewer = ephemeralMessages.length;
     await processTelegramUpdate({
       update_id: 4007,
@@ -1006,7 +1055,7 @@ describe('Telegram Group Chats & Forum Supergroups (Stage 2, Step 2.1)', () => {
     });
     expect(ephemeralMessages.length).toBe(ephBeforeViewer + 1);
     expect(ephemeralMessages[ephBeforeViewer].text).toContain('Зритель');
-    expect(mockRunRoomAgentTurn).not.toHaveBeenCalled();
+    expect(mockRunRoomAgentTurn).toHaveBeenCalledTimes(agentCallsBeforeViewer);
 
     // 4b. Comment -> add_room_comment + public reply
     const pubBeforeComment = publicGroupMessages.length;
@@ -2561,5 +2610,387 @@ describe('Telegram 0.20.5 (/link room description + inline tr_card translation)'
     expect(ephemeralMessages[0].text).toContain('Дорожная карта Q3');
   });
 });
+
+describe('Telegram 0.21.2 (tree owner resolution, auto-viewer onboarding, left/kicked guard, access-requests HTTP API)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    resetTelegramBotForTests();
+    mockGetUserLang.mockResolvedValue('ru');
+    mockGetBotInfoCached.mockResolvedValue({ id: BOT_ID, username: BOT_USERNAME, firstName: 'SimpleTeam' });
+    mockCheckCardOffersTranslation.mockResolvedValue(false);
+    mockProvisionOrFindTelegramUser.mockReset();
+    mockRequireUser.mockReset();
+    setRawTelegramApiHandlerForTests((method, payload) => mockCallTelegramApi(method, payload));
+  });
+
+  afterEach(() => {
+    setTelegramBotApiTransformerForTests(null);
+    setRawTelegramApiHandlerForTests(null);
+  });
+
+  it('resolveRoomTreeOwnerId walks parent_card_id -> cards.room_id and stops on cycles', async () => {
+    const rooms: Record<string, any> = {
+      'root-room': { id: 'root-room', owner_id: USER_OWNER, parent_card_id: null },
+      'mid-room': { id: 'mid-room', owner_id: null, parent_card_id: 'card-root' },
+      'leaf-room': { id: 'leaf-room', owner_id: null, parent_card_id: 'card-mid' },
+      'cycle-a': { id: 'cycle-a', owner_id: null, parent_card_id: 'card-cycle-b' },
+      'cycle-b': { id: 'cycle-b', owner_id: null, parent_card_id: 'card-cycle-a' },
+    };
+    const cards: Record<string, any> = {
+      'card-root': { room_id: 'root-room' },
+      'card-mid': { room_id: 'mid-room' },
+      'card-cycle-a': { room_id: 'cycle-a' },
+      'card-cycle-b': { room_id: 'cycle-b' },
+    };
+    const fakeSupabase: any = {
+      from: (table: string) => ({
+        select: () => ({
+          eq: (_col: string, id: string) => ({
+            maybeSingle: async () => ({
+              data: table === 'rooms' ? rooms[id] || null : cards[id] || null,
+              error: null,
+            }),
+          }),
+        }),
+      }),
+    };
+
+    await expect(resolveRoomTreeOwnerId(fakeSupabase, 'leaf-room')).resolves.toBe(USER_OWNER);
+    await expect(resolveRoomTreeOwnerId(fakeSupabase, 'cycle-a')).resolves.toBeNull();
+  });
+
+  it('notifies ONLY the root tree owner (not editors) for nested child room with owner_id: null and saves chat_id/thread_id', async () => {
+    const insertedReqs: any[] = [];
+    const pushedNotifs: any[] = [];
+    const ephemeralMessages: any[] = [];
+    const ROOM_ROOT = 'aaaaaaaa-0000-4000-8000-000000000001';
+    const ROOM_CHILD = 'bbbbbbbb-0000-4000-8000-000000000002';
+
+    mockGetSupabaseAdmin.mockImplementation(() => ({
+      from: (table: string) => {
+        if (table === 'tg_accounts') {
+          return {
+            select: () =>
+              makeSelectChain(async () => ({
+                data: { user_id: USER_VIEWER, tg_user_id: 8002 },
+                error: null,
+              })),
+          };
+        }
+        if (table === 'rooms') {
+          return {
+            select: () =>
+              makeSelectChain(async (filters) => {
+                const id = filters.find((f) => f.col === 'id')?.val;
+                if (id === ROOM_CHILD) return { data: { id: ROOM_CHILD, title: 'Subroom', owner_id: null, parent_card_id: 'card-door' }, error: null };
+                if (id === ROOM_ROOT) return { data: { id: ROOM_ROOT, title: 'Root', owner_id: USER_OWNER, parent_card_id: null }, error: null };
+                return { data: null, error: null };
+              }),
+          };
+        }
+        if (table === 'cards') {
+          return {
+            select: () =>
+              makeSelectChain(async () => ({ data: { room_id: ROOM_ROOT }, error: null })),
+          };
+        }
+        if (table === 'tg_access_requests') {
+          return {
+            select: () => makeSelectChain(async () => ({ data: [], error: null })),
+            insert: (row: any) => {
+              insertedReqs.push(row);
+              return {
+                select: () => ({
+                  single: async () => ({ data: { id: REQ_ID }, error: null }),
+                }),
+              };
+            },
+          };
+        }
+        if (table === 'tg_message_map') {
+          return {
+            select: () =>
+              makeSelectChain(async () => ({
+                data: {
+                  chat_id: -100999,
+                  message_id: 501,
+                  payload: { groupChatId: -100999, threadId: 42, groupTitle: 'Forum' },
+                },
+                error: null,
+              })),
+            delete: () => ({
+              eq: () => ({ eq: async () => ({ error: null }) }),
+            }),
+          };
+        }
+        return { select: () => makeSelectChain(async () => ({ data: null, error: null })) };
+      },
+      rpc: async (fn: string, args: any) => {
+        if (fn === 'user_can_edit_room') return { data: false, error: null };
+        if (fn === 'user_has_room_access') return { data: true, error: null };
+        if (fn === 'push_notification') {
+          pushedNotifs.push(args);
+          return { data: 'notif-owner-1', error: null };
+        }
+        return { data: null, error: null };
+      },
+    }));
+
+    mockCallTelegramApi.mockImplementation(async (method, payload) => {
+      if (method === 'editEphemeralMessageText' || method === 'deleteEphemeralMessage') {
+        ephemeralMessages.push({ method, ...payload });
+        return true;
+      }
+      return {};
+    });
+
+    setTelegramBotApiTransformerForTests(async (_prev, method) => {
+      if (method === 'getMe') {
+        return { ok: true, result: { id: BOT_ID, is_bot: true, first_name: 'SimpleTeam', username: BOT_USERNAME } } as any;
+      }
+      return { ok: true, result: true } as any;
+    });
+
+    await processTelegramUpdate({
+      update_id: 9201,
+      callback_query: {
+        id: 'cb-child-req',
+        from: { id: 8002, is_bot: false, first_name: 'Viewer', language_code: 'ru' },
+        message: {
+          message_id: 501,
+          is_ephemeral: true,
+          date: 1700001000,
+          chat: { id: -100999, type: 'supergroup', is_forum: true },
+          message_thread_id: 42,
+        },
+        chat_instance: 'ci',
+        data: `greq_acc:${ROOM_CHILD}`,
+      } as any,
+    });
+
+    expect(insertedReqs).toHaveLength(1);
+    expect(insertedReqs[0]).toMatchObject({
+      room_id: ROOM_CHILD,
+      requester_user_id: USER_VIEWER,
+      chat_id: -100999,
+      thread_id: 42,
+      status: 'pending',
+    });
+    expect(pushedNotifs).toHaveLength(1);
+    expect(pushedNotifs[0].p_user_id).toBe(USER_OWNER);
+    expect(pushedNotifs[0].p_payload.request_type).toBe('editor');
+  });
+
+  it('blocks left/kicked users from auto-provisioning or receiving viewer access', async () => {
+    const roomAccessInserts: any[] = [];
+    const ephemeralMessages: any[] = [];
+
+    mockGetSupabaseAdmin.mockImplementation(() => ({
+      from: (table: string) => {
+        if (table === 'tg_chats') {
+          return {
+            select: () =>
+              makeSelectChain(async () => ({
+                data: { id: 'tc-1', chat_id: -100555, thread_id: null, room_id: ROOM_A },
+                error: null,
+              })),
+          };
+        }
+        if (table === 'room_access') {
+          return {
+            insert: async (row: any) => {
+              roomAccessInserts.push(row);
+              return { error: null };
+            },
+          };
+        }
+        return { select: () => makeSelectChain(async () => ({ data: null, error: null })) };
+      },
+      rpc: async () => ({ data: null, error: null }),
+    }));
+
+    mockCallTelegramApi.mockImplementation(async (method, payload) => {
+      if (method === 'sendMessage' && payload?.ephemeral_message_parameters) {
+        ephemeralMessages.push(payload);
+        return { message_id: 77, chat: { id: payload.chat_id } };
+      }
+      return {};
+    });
+
+    setTelegramBotApiTransformerForTests(async (_prev, method) => {
+      if (method === 'getMe') {
+        return { ok: true, result: { id: BOT_ID, is_bot: true, first_name: 'SimpleTeam', username: BOT_USERNAME } } as any;
+      }
+      if (method === 'getChatMember') {
+        return { ok: true, result: { status: 'left', user: { id: 9099 } } } as any;
+      }
+      return { ok: true, result: true } as any;
+    });
+
+    await processTelegramUpdate({
+      update_id: 9301,
+      message: {
+        message_id: 1,
+        date: 1700001100,
+        chat: { id: -100555, type: 'supergroup', title: 'Closed' },
+        from: { id: 9099, is_bot: false, first_name: 'LeftUser', language_code: 'ru' },
+        text: `@${BOT_USERNAME} статус?`,
+      },
+    });
+
+    expect(mockProvisionOrFindTelegramUser).not.toHaveBeenCalled();
+    expect(roomAccessInserts).toHaveLength(0);
+    expect(ephemeralMessages[0]?.text).toContain('участников группы');
+  });
+
+  it('serves owner-only GET/POST /api/rooms/:roomId/access-requests and masks synthetic emails', async () => {
+    const reqStore: any[] = [
+      {
+        id: REQ_ID,
+        room_id: ROOM_A,
+        requester_user_id: USER_STRANGER,
+        status: 'pending',
+        chat_id: -100777,
+        thread_id: null,
+        created_at: '2026-12-25T10:00:00.000Z',
+      },
+    ];
+    const accessStore: any[] = [];
+    let currentUserId = USER_EDITOR;
+
+    mockRequireUser.mockImplementation(async () => ({
+      user: { id: currentUserId },
+      supabase: {},
+    }));
+
+    mockGetSupabaseAdmin.mockImplementation(() => ({
+      from: (table: string) => {
+        if (table === 'rooms') {
+          return {
+            select: () =>
+              makeSelectChain(async () => ({
+                data: { id: ROOM_A, title: 'Продукт', owner_id: USER_OWNER, parent_card_id: null },
+                error: null,
+              })),
+          };
+        }
+        if (table === 'tg_access_requests') {
+          return {
+            select: () =>
+              makeSelectChain(async (filters) => {
+                const idF = filters.find((f) => f.col === 'id')?.val;
+                if (idF) return { data: reqStore.find((r) => r.id === idF) || null, error: null };
+                return { data: reqStore.filter((r) => r.status === 'pending'), error: null };
+              }),
+            update: (patch: any) => ({
+              eq: async (_c: string, id: string) => {
+                const row = reqStore.find((r) => r.id === id);
+                if (row) Object.assign(row, patch);
+                return { error: null };
+              },
+            }),
+          };
+        }
+        if (table === 'profiles') {
+          return {
+            select: () => ({
+              in: async () => ({
+                data: [
+                  {
+                    id: USER_STRANGER,
+                    display_name: 'TG Guest',
+                    nickname: 'tgguest',
+                    avatar_url: null,
+                    email: 'tg_7003@telegram.simpleteam.local',
+                  },
+                ],
+                error: null,
+              }),
+            }),
+          };
+        }
+        if (table === 'tg_accounts') {
+          return {
+            select: () => ({
+              in: async () => ({
+                data: [{ user_id: USER_STRANGER, username: 'tg_guest', first_name: 'Guest' }],
+                error: null,
+              }),
+            }),
+          };
+        }
+        if (table === 'room_access') {
+          return {
+            select: () =>
+              makeSelectChain(async () => ({
+                data: accessStore.find((r) => r.user_id === USER_STRANGER) || null,
+                error: null,
+              })),
+            insert: async (row: any) => {
+              accessStore.push({ id: 'ra-new', ...row });
+              return { error: null };
+            },
+          };
+        }
+        return { select: () => makeSelectChain(async () => ({ data: null, error: null })) };
+      },
+      rpc: async (fn: string) => {
+        if (fn === 'push_notification') return { data: 'notif-granted-1', error: null };
+        return { data: null, error: null };
+      },
+    }));
+
+    const app = express();
+    app.use(express.json());
+    app.use(createTelegramRouter());
+    const server = await new Promise<import('http').Server>((resolve) => {
+      const s = app.listen(0, () => resolve(s));
+    });
+    const port = (server.address() as import('net').AddressInfo).port;
+    const base = `http://127.0.0.1:${port}`;
+
+    try {
+      // 1. Editor (non-owner) gets 403
+      currentUserId = USER_EDITOR;
+      const forbiddenGet = await fetch(`${base}/api/rooms/${ROOM_A}/access-requests`);
+      expect(forbiddenGet.status).toBe(403);
+
+      const forbiddenPost = await fetch(`${base}/api/rooms/${ROOM_A}/access-requests/${REQ_ID}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ decision: 'viewer' }),
+      });
+      expect(forbiddenPost.status).toBe(403);
+
+      // 2. Owner sees pending request with synthetic email masked
+      currentUserId = USER_OWNER;
+      const okGet = await fetch(`${base}/api/rooms/${ROOM_A}/access-requests`);
+      expect(okGet.status).toBe(200);
+      const getJson: any = await okGet.json();
+      expect(getJson.requests).toHaveLength(1);
+      expect(getJson.requests[0].email).toBeNull();
+      expect(getJson.requests[0].tg_username).toBe('tg_guest');
+
+      // 3. Owner approves as viewer
+      const okPost = await fetch(`${base}/api/rooms/${ROOM_A}/access-requests/${REQ_ID}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ decision: 'viewer' }),
+      });
+      expect(okPost.status).toBe(200);
+      expect(reqStore[0].status).toBe('approved_viewer');
+      expect(accessStore).toHaveLength(1);
+      expect(accessStore[0]).toMatchObject({
+        room_id: ROOM_A,
+        user_id: USER_STRANGER,
+        role: 'viewer',
+        granted_by: USER_OWNER,
+      });
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+});
+
 
 

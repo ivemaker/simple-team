@@ -2425,6 +2425,38 @@ function registerHandlers(bot: Bot): void {
           text: st(userLang, 'tg.group_viewer_no_edit'),
           show_alert: true,
         });
+        const reqKb = new InlineKeyboard().text(
+          st(userLang, 'tg.btn_request_editor_access'),
+          `greq_acc:${roomId}`
+        );
+        const cbThreadId = (ctx.callbackQuery?.message as any)?.message_thread_id;
+        const delivery = await sendGroupPrivateReply({
+          api: ctx.api,
+          chatId,
+          threadId: typeof cbThreadId === 'number' ? cbThreadId : null,
+          tgUserId,
+          isLinkedUser: true,
+          lang: userLang,
+          text: st(userLang, 'tg.group_viewer_no_edit'),
+          replyMarkup: reqKb,
+          botUsername: ctx.me?.username || null,
+        }).catch(() => null);
+        if (delivery?.messageId) {
+          await saveTelegramMessageMap({
+            chatId: delivery.chatId,
+            messageId: delivery.messageId,
+            userId: acc.user_id,
+            entityType: 'group_access_req',
+            roomId,
+            payload: {
+              groupChatId: chatId,
+              threadId: typeof cbThreadId === 'number' ? cbThreadId : null,
+              groupTitle: String((ctx.chat as any)?.title || ''),
+              isEphemeral: delivery.delivery === 'ephemeral',
+              requestType: 'editor',
+            },
+          }).catch(() => {});
+        }
         return;
       }
     }

@@ -608,7 +608,11 @@
     "linkPreviewRoomDescFallback": "Room in SimpleTeam",
     "linkPreviewDemoDisabled": "Link preview settings are unavailable in demo mode",
     "linkPreviewUpdatedOn": "Link previews enabled",
-    "linkPreviewUpdatedOff": "Link previews disabled"
+    "linkPreviewUpdatedOff": "Link previews disabled",
+    "telegramAccessRequestsHeader": "Telegram access requests",
+    "denyAccessRequest": "Deny",
+    "accessRequestDenied": "Request denied",
+    "failedToResolveRequest": "Failed to process access request"
   },
   "tasks": {
     "title": "My Tasks",

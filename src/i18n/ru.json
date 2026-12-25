@@ -611,7 +611,11 @@
     "linkPreviewRoomDescFallback": "Комната в SimpleTeam",
     "linkPreviewDemoDisabled": "В демо-режиме настройка превью недоступна",
     "linkPreviewUpdatedOn": "Превью ссылок включено",
-    "linkPreviewUpdatedOff": "Превью ссылок выключено"
+    "linkPreviewUpdatedOff": "Превью ссылок выключено",
+    "telegramAccessRequestsHeader": "Запросы доступа из Telegram",
+    "denyAccessRequest": "Отклонить",
+    "accessRequestDenied": "Запрос отклонён",
+    "failedToResolveRequest": "Не удалось обработать запрос доступа"
   },
   "tasks": {
     "title": "Мои задачи",

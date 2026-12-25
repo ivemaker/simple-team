@@ -12,6 +12,7 @@ import {
 import {
   buildTelegramOpenButtonUrl,
   buildTelegramOpenButtonUrlSync,
+  checkIsRoomTreeOwner,
   setUserFocusRoom,
 } from './focus';
 import { escapeTelegramHtml } from './rawApi';
@@ -1281,25 +1282,48 @@ export async function handleNotifPingGoCallback(params: {
   await ctx.reply(msg);
 }
 
-export async function handleNotifAccessRequestCallback(params: {
-  ctx: Context;
-  userId: string;
-  userLang: ServerLang;
-  mapRow: Record<string, any> | null;
-  reqRef: string;
+export interface ResolveAccessRequestResult {
+  ok: boolean;
+  status: number;
+  code?: 'INVALID_INPUT' | 'NOT_FOUND' | 'FORBIDDEN' | 'ALREADY_RESOLVED' | 'FAILED';
+  message: string;
   decision: 'viewer' | 'editor' | 'deny';
-}): Promise<void> {
-  const { ctx, userId, userLang, mapRow, reqRef, decision } = params;
+  requestStatus?: 'approved_viewer' | 'approved_editor' | 'denied';
+  roomId?: string | null;
+  requesterId?: string | null;
+}
+
+/**
+ * Shared server-side resolver for incoming Telegram room access requests
+ * (used by both the bot inline buttons and the ShareRoomModal HTTP API).
+ * Strictly enforces that ONLY the room tree owner can approve or deny requests.
+ */
+export async function resolveAccessRequestServer(params: {
+  requestId?: string | null;
+  roomId?: string | null;
+  requesterId?: string | null;
+  roomTitle?: string | null;
+  resolverUserId: string;
+  decision: 'viewer' | 'editor' | 'deny';
+  lang?: ServerLang;
+}): Promise<ResolveAccessRequestResult> {
+  const { resolverUserId, decision } = params;
+  const lang: ServerLang = params.lang === 'ru' ? 'ru' : 'en';
+
   if (decision !== 'viewer' && decision !== 'editor' && decision !== 'deny') {
-    await ctx.answerCallbackQuery({ text: st(userLang, 'tg.notif_action_failed'), show_alert: true });
-    return;
+    return {
+      ok: false,
+      status: 400,
+      code: 'INVALID_INPUT',
+      message: st(lang, 'tg.notif_action_failed'),
+      decision,
+    };
   }
 
   const supabase = getSupabaseAdmin();
-  const payload = (mapRow?.payload && typeof mapRow.payload === 'object' ? mapRow.payload : {}) as Record<string, any>;
-  let roomId = (payload.room_id || mapRow?.room_id || null) as string | null;
-  let requesterId = (payload.requester_id || null) as string | null;
-  const reqId = reqRef !== 'map' && isValidUuid(reqRef) ? reqRef : (payload.req_id as string | null) || null;
+  let roomId = params.roomId && isValidUuid(params.roomId) ? params.roomId : null;
+  let requesterId = params.requesterId && isValidUuid(params.requesterId) ? params.requesterId : null;
+  const reqId = params.requestId && isValidUuid(params.requestId) ? params.requestId : null;
 
   let tgReqRow: Record<string, any> | null = null;
   if (reqId) {
@@ -1310,14 +1334,23 @@ export async function handleNotifAccessRequestCallback(params: {
         .eq('id', reqId)
         .maybeSingle();
       if (tgRes.error && (tgRes.error.code === 'PGRST204' || tgRes.error.code === '42703')) {
-        tgRes = await supabase
+        tgRes = (await supabase
           .from('tg_access_requests')
           .select('id, room_id, requester_id, user_id, status')
           .eq('id', reqId)
-          .maybeSingle() as any;
+          .maybeSingle()) as any;
       }
       if (!tgRes.error && tgRes.data) {
         tgReqRow = tgRes.data as Record<string, any>;
+        if (roomId && tgReqRow.room_id && String(tgReqRow.room_id) !== roomId) {
+          return {
+            ok: false,
+            status: 404,
+            code: 'NOT_FOUND',
+            message: st(lang, 'tg.notif_action_failed'),
+            decision,
+          };
+        }
         roomId = tgReqRow.room_id || roomId;
         requesterId =
           tgReqRow.requester_user_id ||
@@ -1331,41 +1364,65 @@ export async function handleNotifAccessRequestCallback(params: {
   }
 
   if ((!roomId || !requesterId) && reqId && !tgReqRow) {
-    const { data: reqRow } = await supabase
-      .from('access_requests')
-      .select('id, room_id, requester_id, user_id')
-      .eq('id', reqId)
-      .maybeSingle();
-    if (reqRow) {
-      roomId = roomId || reqRow.room_id || null;
-      requesterId = requesterId || reqRow.requester_id || reqRow.user_id || null;
+    try {
+      const { data: reqRow } = await supabase
+        .from('access_requests')
+        .select('id, room_id, requester_id, user_id')
+        .eq('id', reqId)
+        .maybeSingle();
+      if (reqRow) {
+        roomId = roomId || reqRow.room_id || null;
+        requesterId = requesterId || reqRow.requester_id || reqRow.user_id || null;
+      }
+    } catch {
+      // Ignore if legacy access_requests table is absent
     }
   }
 
   if (!roomId || !isValidUuid(roomId)) {
-    await ctx.answerCallbackQuery({ text: st(userLang, 'tg.notif_action_failed'), show_alert: true });
-    return;
+    return {
+      ok: false,
+      status: 404,
+      code: 'NOT_FOUND',
+      message: st(lang, 'tg.notif_action_failed'),
+      decision,
+    };
   }
 
-  const { data: canEdit } = await supabase.rpc('user_can_edit_room', {
-    target_room_id: roomId,
-    uid: userId,
-  });
-  if (canEdit !== true) {
-    await ctx.answerCallbackQuery({
-      text: st(userLang, 'tg.notif_access_forbidden'),
-      show_alert: true,
-    });
-    return;
+  const ownerCheck = await checkIsRoomTreeOwner(supabase, roomId, resolverUserId);
+  if (!ownerCheck.isOwner) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'FORBIDDEN',
+      message: st(lang, 'tg.notif_access_forbidden'),
+      decision,
+      roomId,
+    };
   }
+
+  const requestStatus: 'approved_viewer' | 'approved_editor' | 'denied' =
+    decision === 'deny' ? 'denied' : decision === 'editor' ? 'approved_editor' : 'approved_viewer';
 
   let handled = false;
   if (tgReqRow && reqId) {
+    if (tgReqRow.status && tgReqRow.status !== 'pending') {
+      return {
+        ok: false,
+        status: 409,
+        code: 'ALREADY_RESOLVED',
+        message: st(lang, 'tg.notif_action_failed'),
+        decision,
+        roomId,
+        requesterId,
+      };
+    }
+
     const nowIso = new Date().toISOString();
     if (decision === 'deny') {
       const { error: updErr } = await supabase
         .from('tg_access_requests')
-        .update({ status: 'denied', resolved_by: userId, resolved_at: nowIso })
+        .update({ status: 'denied', resolved_by: resolverUserId, resolved_at: nowIso })
         .eq('id', reqId);
       if (!updErr) handled = true;
     } else if (requesterId && isValidUuid(requesterId)) {
@@ -1379,7 +1436,7 @@ export async function handleNotifAccessRequestCallback(params: {
       if (existingAcc?.id) {
         const { error: updAccErr } = await supabase
           .from('room_access')
-          .update({ role: decision, granted_by: userId })
+          .update({ role: decision, granted_by: resolverUserId })
           .eq('id', existingAcc.id);
         if (!updAccErr) handled = true;
       } else {
@@ -1387,7 +1444,7 @@ export async function handleNotifAccessRequestCallback(params: {
           room_id: roomId,
           user_id: requesterId,
           role: decision,
-          granted_by: userId,
+          granted_by: resolverUserId,
         });
         if (!insAccErr) handled = true;
       }
@@ -1395,17 +1452,31 @@ export async function handleNotifAccessRequestCallback(params: {
       if (handled) {
         await supabase
           .from('tg_access_requests')
-          .update({ status: 'approved', resolved_by: userId, resolved_at: nowIso })
+          .update({ status: requestStatus, resolved_by: resolverUserId, resolved_at: nowIso })
           .eq('id', reqId);
+
+        let roomTitle = params.roomTitle || null;
+        if (!roomTitle) {
+          try {
+            const { data: roomRow } = await supabase
+              .from('rooms')
+              .select('title')
+              .eq('id', roomId)
+              .maybeSingle();
+            if (typeof roomRow?.title === 'string' && roomRow.title.trim()) {
+              roomTitle = roomRow.title.trim();
+            }
+          } catch {}
+        }
 
         await pushNotificationServer({
           userId: requesterId,
           kind: 'access_granted',
           roomId,
-          actorId: userId,
+          actorId: resolverUserId,
           payload: {
             role: decision,
-            room_title: payload.room_title || null,
+            room_title: roomTitle,
           },
         });
       }
@@ -1415,7 +1486,7 @@ export async function handleNotifAccessRequestCallback(params: {
       const { error: rpcErr } = await supabase.rpc('resolve_access_request', {
         p_request_id: reqId,
         p_decision: decision,
-        p_user_id: userId,
+        p_user_id: resolverUserId,
       });
       if (!rpcErr) {
         handled = true;
@@ -1452,7 +1523,7 @@ export async function handleNotifAccessRequestCallback(params: {
             room_id: roomId,
             user_id: requesterId,
             role: decision,
-            granted_by: userId,
+            granted_by: resolverUserId,
           });
           if (!insErr) handled = true;
         }
@@ -1466,10 +1537,10 @@ export async function handleNotifAccessRequestCallback(params: {
             userId: requesterId,
             kind: 'access_granted',
             roomId,
-            actorId: userId,
+            actorId: resolverUserId,
             payload: {
               role: decision,
-              room_title: payload.room_title || null,
+              room_title: params.roomTitle || null,
             },
           });
         }
@@ -1478,20 +1549,66 @@ export async function handleNotifAccessRequestCallback(params: {
   }
 
   if (!handled) {
-    await ctx.answerCallbackQuery({ text: st(userLang, 'tg.notif_action_failed'), show_alert: true });
+    return {
+      ok: false,
+      status: 500,
+      code: 'FAILED',
+      message: st(lang, 'tg.notif_action_failed'),
+      decision,
+      roomId,
+      requesterId,
+    };
+  }
+
+  const message =
+    decision === 'deny'
+      ? st(lang, 'tg.notif_access_denied_ok')
+      : st(lang, 'tg.notif_access_granted_ok', { role: getRoleLabel(decision, lang) });
+
+  return {
+    ok: true,
+    status: 200,
+    message,
+    decision,
+    requestStatus,
+    roomId,
+    requesterId,
+  };
+}
+
+export async function handleNotifAccessRequestCallback(params: {
+  ctx: Context;
+  userId: string;
+  userLang: ServerLang;
+  mapRow: Record<string, any> | null;
+  reqRef: string;
+  decision: 'viewer' | 'editor' | 'deny';
+}): Promise<void> {
+  const { ctx, userId, userLang, mapRow, reqRef, decision } = params;
+  const payload = (mapRow?.payload && typeof mapRow.payload === 'object' ? mapRow.payload : {}) as Record<string, any>;
+  const reqId = reqRef !== 'map' && isValidUuid(reqRef) ? reqRef : (payload.req_id as string | null) || null;
+
+  const result = await resolveAccessRequestServer({
+    requestId: reqId,
+    roomId: (payload.room_id || mapRow?.room_id || null) as string | null,
+    requesterId: (payload.requester_id || null) as string | null,
+    roomTitle: typeof payload.room_title === 'string' ? payload.room_title : null,
+    resolverUserId: userId,
+    decision,
+    lang: userLang,
+  });
+
+  if (!result.ok) {
+    await ctx.answerCallbackQuery({ text: result.message, show_alert: true });
     return;
   }
 
   const ids = getNotificationIdsFromMap(mapRow);
   if (ids.length > 0) await markNotificationsReadServer(userId, ids);
 
-  const msg =
-    decision === 'deny'
-      ? st(userLang, 'tg.notif_access_denied_ok')
-      : st(userLang, 'tg.notif_access_granted_ok', { role: getRoleLabel(decision, userLang) });
-  await ctx.answerCallbackQuery({ text: msg });
+  await ctx.answerCallbackQuery({ text: result.message });
   try {
     await ctx.editMessageReplyMarkup({ reply_markup: preserveOpenButtonOnly(mapRow, userLang) });
   } catch {}
-  await ctx.reply(msg);
+  await ctx.reply(result.message);
 }

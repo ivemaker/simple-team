@@ -546,3 +546,89 @@ export async function resolveEffectiveDmTarget(params: {
     rooms,
   };
 }
+
+/**
+ * Walks up the room hierarchy (`rooms.parent_card_id -> cards.room_id`) up to 30 levels
+ * (with cycle detection) to find the true `owner_id` of the room tree.
+ * Child rooms may have `owner_id = NULL`, so querying only the target room is unreliable.
+ */
+export async function resolveRoomTreeOwnerId(
+  supabase: ReturnType<typeof getSupabaseAdmin>,
+  roomId: string | null | undefined
+): Promise<string | null> {
+  if (!roomId || typeof roomId !== 'string') return null;
+  const startId = roomId.trim();
+  if (!startId) return null;
+
+  let currentRoomId: string | null = startId;
+  const visited = new Set<string>();
+
+  for (let depth = 0; depth < 30 && currentRoomId; depth++) {
+    if (visited.has(currentRoomId)) return null;
+    visited.add(currentRoomId);
+
+    const { data: roomRow, error: roomErr } = await supabase
+      .from('rooms')
+      .select('id, owner_id, parent_card_id')
+      .eq('id', currentRoomId)
+      .maybeSingle();
+
+    if (roomErr || !roomRow) return null;
+
+    if (typeof roomRow.owner_id === 'string' && roomRow.owner_id.trim()) {
+      return roomRow.owner_id.trim();
+    }
+
+    const parentCardId =
+      typeof roomRow.parent_card_id === 'string' && roomRow.parent_card_id.trim()
+        ? roomRow.parent_card_id.trim()
+        : null;
+    if (!parentCardId) return null;
+
+    const { data: cardRow, error: cardErr } = await supabase
+      .from('cards')
+      .select('room_id')
+      .eq('id', parentCardId)
+      .maybeSingle();
+
+    if (cardErr || !cardRow || typeof cardRow.room_id !== 'string' || !cardRow.room_id.trim()) {
+      return null;
+    }
+
+    currentRoomId = cardRow.room_id.trim();
+  }
+
+  return null;
+}
+
+/**
+ * Verifies whether `userId` is the true owner of the room tree.
+ * Prefers `resolveRoomTreeOwnerId`; falls back to `is_room_tree_owner` RPC when the
+ * tree lookup returns null (e.g. minimal DB mocks or legacy triggers).
+ */
+export async function checkIsRoomTreeOwner(
+  supabase: ReturnType<typeof getSupabaseAdmin>,
+  roomId: string | null | undefined,
+  userId: string | null | undefined
+): Promise<{ isOwner: boolean; ownerId: string | null }> {
+  if (!roomId || !userId) return { isOwner: false, ownerId: null };
+  const ownerId = await resolveRoomTreeOwnerId(supabase, roomId);
+  if (ownerId) {
+    return { isOwner: ownerId === userId, ownerId };
+  }
+
+  try {
+    const { data: rpcOwner, error: rpcErr } = await supabase.rpc('is_room_tree_owner', {
+      target_room_id: roomId,
+      uid: userId,
+    });
+    if (!rpcErr && rpcOwner === true) {
+      return { isOwner: true, ownerId: userId };
+    }
+  } catch {
+    // Ignore RPC unavailability in minimal environments
+  }
+
+  return { isOwner: false, ownerId: null };
+}
+

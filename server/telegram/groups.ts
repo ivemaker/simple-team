@@ -22,6 +22,7 @@ import {
   performTelegramUndo,
   runTelegramDmTurn,
 } from './dmAgent';
+import { provisionOrFindTelegramUser } from './auth';
 import {
   buildTelegramOpenButtonUrlSync,
   extractRoomMentionCandidates,
@@ -29,6 +30,7 @@ import {
   formatRoomContextLine,
   getUserRooms,
   matchRoomsByQuery,
+  resolveRoomTreeOwnerId,
   TgAccountRow,
   UserRoomInfo,
 } from './focus';
@@ -1454,14 +1456,21 @@ export async function handleGroupAccessRequestCallback(
   const userLang = await getUserLang(acc.user_id);
   const supabase = getSupabaseAdmin();
 
-  const { data: hasAccess } = await supabase.rpc('user_has_room_access', {
-    target_room_id: roomId,
-    uid: acc.user_id,
-  });
-  if (hasAccess === true) {
+  const [{ data: canEdit }, { data: hasAccess }] = await Promise.all([
+    supabase.rpc('user_can_edit_room', {
+      target_room_id: roomId,
+      uid: acc.user_id,
+    }),
+    supabase.rpc('user_has_room_access', {
+      target_room_id: roomId,
+      uid: acc.user_id,
+    }),
+  ]);
+  if (canEdit === true) {
     await ctx.answerCallbackQuery({ text: st(userLang, 'tg.group_access_already_has') });
     return;
   }
+  const isEditorUpgradeRequest = hasAccess === true;
 
   // Check 1-hour duplicate cooldown in tg_access_requests
   const oneHourAgoIso = new Date(Date.now() - ACCESS_REQUEST_COOLDOWN_MS).toISOString();
@@ -1488,20 +1497,42 @@ export async function handleGroupAccessRequestCallback(
 
   const mapRow = mapChatId && msgId ? await loadGroupMessageMap(mapChatId, msgId) : null;
   const groupChatId = Number(mapRow?.payload?.groupChatId || ctx.chat?.id || mapChatId);
+  const groupThreadId =
+    typeof mapRow?.payload?.threadId === 'number' && Number.isFinite(mapRow.payload.threadId)
+      ? mapRow.payload.threadId
+      : getEffectiveThreadId(ctx.chat || cbMsg?.chat, cbMsg);
   const groupTitle = String(
     mapRow?.payload?.groupTitle || getGroupTitleFromChat(ctx.chat || cbMsg?.chat)
   );
 
+  // Resolve TRUE owner of the room tree (child rooms may have owner_id = NULL)
+  const [ownerId, roomTitleRes] = await Promise.all([
+    resolveRoomTreeOwnerId(supabase, roomId),
+    supabase.from('rooms').select('id, title').eq('id', roomId).maybeSingle(),
+  ]);
+
+  if (!ownerId || ownerId === acc.user_id) {
+    await ctx.answerCallbackQuery({
+      text: st(userLang, 'tg.group_access_request_failed'),
+      show_alert: true,
+    });
+    return;
+  }
+
   let reqId: string | null = null;
+  const validChatId = Number.isFinite(groupChatId) ? groupChatId : null;
+  const validThreadId =
+    typeof groupThreadId === 'number' && Number.isFinite(groupThreadId) ? groupThreadId : null;
+
   try {
     const { data: inserted, error: insErr } = await supabase
       .from('tg_access_requests')
       .insert({
         room_id: roomId,
         requester_user_id: acc.user_id,
+        chat_id: validChatId,
+        thread_id: validThreadId,
         status: 'pending',
-        group_chat_id: Number.isFinite(groupChatId) ? groupChatId : null,
-        group_title: groupTitle,
       })
       .select('id')
       .single();
@@ -1524,24 +1555,14 @@ export async function handleGroupAccessRequestCallback(
     console.warn('tg_access_requests insert warning:', err?.message || err);
   }
 
-  // Notify room owner + editors via pushNotificationServer
-  const [{ data: roomRow }, { data: editorRows }] = await Promise.all([
-    supabase.from('rooms').select('id, title, owner_id').eq('id', roomId).maybeSingle(),
-    supabase.from('room_access').select('user_id').eq('room_id', roomId).eq('role', 'editor'),
-  ]);
+  const roomTitle =
+    String(roomTitleRes?.data?.title || '').trim() || st(userLang, 'tg.notif_room_default');
 
-  const recipientIds = new Set<string>();
-  if (roomRow?.owner_id) recipientIds.add(String(roomRow.owner_id));
-  for (const row of editorRows || []) {
-    if (row?.user_id) recipientIds.add(String(row.user_id));
-  }
-  recipientIds.delete(acc.user_id);
-
-  const roomTitle = String(roomRow?.title || '').trim() || st(userLang, 'tg.notif_room_default');
-
-  for (const recipientId of recipientIds) {
-    await pushNotificationServer({
-      userId: recipientId,
+  // Notify ONLY the room tree owner (never editors)
+  let notifOk = false;
+  try {
+    const notifRes = await pushNotificationServer({
+      userId: ownerId,
       kind: 'access_request',
       actorId: acc.user_id,
       roomId,
@@ -1551,11 +1572,29 @@ export async function handleGroupAccessRequestCallback(
         requester_id: acc.user_id,
         room_title: roomTitle,
         group_title: groupTitle,
+        chat_id: validChatId,
+        thread_id: validThreadId,
+        request_type: isEditorUpgradeRequest ? 'editor' : 'access',
       },
     });
+    notifOk = Boolean(notifRes?.id);
+  } catch (notifErr: any) {
+    console.warn('pushNotificationServer access_request warning:', notifErr?.message || notifErr);
+    notifOk = false;
   }
 
-  const sentText = st(userLang, 'tg.group_access_request_sent');
+  if (!notifOk) {
+    await ctx.answerCallbackQuery({
+      text: st(userLang, 'tg.group_access_request_failed'),
+      show_alert: true,
+    });
+    return;
+  }
+
+  const sentText = st(
+    userLang,
+    isEditorUpgradeRequest ? 'tg.group_editor_request_sent' : 'tg.group_access_request_sent'
+  );
   await ctx.answerCallbackQuery({ text: sentText });
   if (mapChatId && msgId) {
     await deleteGroupMessageMap(mapChatId, msgId);
@@ -1567,10 +1606,93 @@ export async function handleGroupAccessRequestCallback(
       isEphemeral,
       text: sentText,
       replyMarkup: null,
-      threadId:
-        typeof mapRow?.payload?.threadId === 'number' && Number.isFinite(mapRow.payload.threadId)
-          ? mapRow.payload.threadId
-          : null,
+      threadId: validThreadId,
+    });
+  }
+}
+
+async function verifyGroupChatMembership(
+  ctx: Context,
+  chatId: number,
+  tgUserId: number
+): Promise<boolean> {
+  if (typeof ctx.api?.getChatMember !== 'function') return true;
+  try {
+    const member: any = await ctx.api.getChatMember(chatId, tgUserId);
+    if (!member || typeof member !== 'object') return true;
+    const status = String(member.status || '').toLowerCase();
+    if (status === 'left' || status === 'kicked') return false;
+    if (status === 'restricted' && member.is_member === false) return false;
+    return true;
+  } catch (err: any) {
+    console.warn('getChatMember verification warning:', err?.message || err);
+    return false;
+  }
+}
+
+async function sendGroupViewerNoEditReply(params: {
+  ctx: Context;
+  chatId: number;
+  threadId: number | null;
+  tgUserId: number;
+  userId: string;
+  userLang: ServerLang;
+  roomId: string;
+  botUsername: string | null;
+  replyToMessageId: number | null;
+  extraPrependHtml?: string | null;
+}): Promise<void> {
+  const {
+    ctx,
+    chatId,
+    threadId,
+    tgUserId,
+    userId,
+    userLang,
+    roomId,
+    botUsername,
+    replyToMessageId,
+    extraPrependHtml,
+  } = params;
+
+  const kb = new InlineKeyboard().text(
+    st(userLang, 'tg.btn_request_editor_access'),
+    `greq_acc:${roomId}`
+  );
+  const baseText = st(userLang, 'tg.group_viewer_no_edit');
+  const fullText = extraPrependHtml
+    ? `${extraPrependHtml}\n\n${escapeTelegramHtml(baseText)}`
+    : baseText;
+
+  const delivery = await sendGroupPrivateReply({
+    api: ctx.api,
+    chatId,
+    threadId,
+    tgUserId,
+    isLinkedUser: true,
+    lang: userLang,
+    text: fullText,
+    ...(extraPrependHtml ? { parseMode: 'HTML' as const } : {}),
+    replyMarkup: kb,
+    botUsername,
+    replyToMessageId,
+  });
+
+  if (delivery.messageId) {
+    await saveGroupMessageMap({
+      chatId: delivery.chatId,
+      messageId: delivery.messageId,
+      userId,
+      entityType: 'group_access_req',
+      roomId,
+      expiresAt: new Date(Date.now() + GROUP_CONFIRM_TTL_MS).toISOString(),
+      payload: {
+        groupChatId: chatId,
+        threadId,
+        groupTitle: getGroupTitleFromChat(ctx.chat),
+        isEphemeral: delivery.delivery === 'ephemeral',
+        requestType: 'editor',
+      },
     });
   }
 }
@@ -2148,7 +2270,7 @@ export async function handleGroupMessage(ctx: Context): Promise<void> {
   }
 
   const guessLang = guessLangFromTelegramUser(ctx.from);
-  const acc = await resolveTelegramAccountByTgId(tgUserId);
+  let acc = await resolveTelegramAccountByTgId(tgUserId);
 
   if (command === 'help') {
     const lang = acc ? await getUserLang(acc.user_id) : guessLang;
@@ -2164,21 +2286,75 @@ export async function handleGroupMessage(ctx: Context): Promise<void> {
     return;
   }
 
-  // Case 1: Unlinked user -> private reply (no group leak)
+  const binding = await getGroupBinding(chatId, threadId);
+
+  // Case 1: Unlinked user
+  // In a bound group/topic, auto-provision a SimpleTeam account after verifying group membership.
   if (!acc) {
-    await sendGroupPrivateReply({
-      api: ctx.api,
-      chatId,
-      threadId,
-      tgUserId,
-      isLinkedUser: false,
-      lang: guessLang,
-      text: st(guessLang, 'tg.group_unlinked_private'),
-      fallbackNeutralText: st(guessLang, 'tg.group_neutral_unlinked'),
-      botUsername: botInfo.username,
-      replyToMessageId: msg.message_id ?? null,
-    });
-    return;
+    if (!binding) {
+      await sendGroupPrivateReply({
+        api: ctx.api,
+        chatId,
+        threadId,
+        tgUserId,
+        isLinkedUser: false,
+        lang: guessLang,
+        text: st(guessLang, 'tg.group_unlinked_private'),
+        fallbackNeutralText: st(guessLang, 'tg.group_neutral_unlinked'),
+        botUsername: botInfo.username,
+        replyToMessageId: msg.message_id ?? null,
+      });
+      return;
+    }
+
+    const isMember = await verifyGroupChatMembership(ctx, chatId, tgUserId);
+    if (!isMember) {
+      await sendGroupPrivateReply({
+        api: ctx.api,
+        chatId,
+        threadId,
+        tgUserId,
+        isLinkedUser: false,
+        lang: guessLang,
+        text: st(guessLang, 'tg.group_not_member'),
+        fallbackNeutralText: st(guessLang, 'tg.group_not_member'),
+        botUsername: botInfo.username,
+        replyToMessageId: msg.message_id ?? null,
+      });
+      return;
+    }
+
+    try {
+      const provisioned = await provisionOrFindTelegramUser(
+        {
+          id: tgUserId,
+          username: ctx.from?.username,
+          first_name: ctx.from?.first_name,
+          last_name: ctx.from?.last_name,
+          language_code: ctx.from?.language_code,
+        },
+        null
+      );
+      acc = (await resolveTelegramAccountByTgId(tgUserId)) || {
+        user_id: provisioned.userId,
+        tg_user_id: tgUserId,
+      };
+    } catch (provErr: any) {
+      console.warn('Group auto-provision failed:', provErr?.message || provErr);
+      await sendGroupPrivateReply({
+        api: ctx.api,
+        chatId,
+        threadId,
+        tgUserId,
+        isLinkedUser: false,
+        lang: guessLang,
+        text: st(guessLang, 'tg.group_unlinked_private'),
+        fallbackNeutralText: st(guessLang, 'tg.group_neutral_unlinked'),
+        botUsername: botInfo.username,
+        replyToMessageId: msg.message_id ?? null,
+      });
+      return;
+    }
   }
 
   const userLang = await getUserLang(acc.user_id);
@@ -2247,8 +2423,7 @@ export async function handleGroupMessage(ctx: Context): Promise<void> {
   const ownMediaDesc = extractTelegramMediaDescriptor(msg);
   const replyMediaDesc = hasOtherReply ? extractTelegramMediaDescriptor(replyMsg) : null;
 
-  const binding = await getGroupBinding(chatId, threadId);
-  const userRooms = await getUserRooms(acc.user_id);
+  let userRooms = await getUserRooms(acc.user_id);
 
   // Case 2: Personal queries (/tasks, /today, "мои задачи", explicit other room) -> ALWAYS private (never mirrored)
   const personalCheck = isPersonalGroupQuery({
@@ -2347,7 +2522,7 @@ export async function handleGroupMessage(ctx: Context): Promise<void> {
   }
 
   const supabase = getSupabaseAdmin();
-  const [{ data: hasAccess }, { data: canEditData }] = await Promise.all([
+  let [{ data: hasAccess }, { data: canEditData }] = await Promise.all([
     supabase.rpc('user_has_room_access', {
       target_room_id: binding.room_id,
       uid: acc.user_id,
@@ -2358,7 +2533,77 @@ export async function handleGroupMessage(ctx: Context): Promise<void> {
     }),
   ]);
 
-  // Case 3a: User has NO access to bound room -> private refusal + "Request access" button (never mirrored)
+  let autoViewerHintHtml: string | null = null;
+
+  // Auto-onboard group participants as `viewer` when interacting with the bot in a bound group
+  if (hasAccess !== true) {
+    const isMember = await verifyGroupChatMembership(ctx, chatId, tgUserId);
+    if (!isMember) {
+      await sendGroupPrivateReply({
+        api: ctx.api,
+        chatId,
+        threadId,
+        tgUserId,
+        isLinkedUser: true,
+        lang: userLang,
+        text: st(userLang, 'tg.group_not_member'),
+        botUsername: botInfo.username,
+        replyToMessageId: msg.message_id ?? null,
+      });
+      return;
+    }
+
+    const treeOwnerId = await resolveRoomTreeOwnerId(supabase, binding.room_id);
+    if (treeOwnerId) {
+      // Never downgrade an existing editor row to viewer
+      const { data: existingAccess } = await supabase
+        .from('room_access')
+        .select('id, role')
+        .eq('room_id', binding.room_id)
+        .eq('user_id', acc.user_id)
+        .maybeSingle();
+
+      let grantedViewer = false;
+      if (existingAccess?.id) {
+        hasAccess = true;
+        if (existingAccess.role === 'editor') {
+          canEditData = true;
+        }
+      } else {
+        const { error: insErr } = await supabase.from('room_access').insert({
+          room_id: binding.room_id,
+          user_id: acc.user_id,
+          role: 'viewer',
+          granted_by: treeOwnerId,
+        });
+        if (!insErr || insErr.code === '23505') {
+          hasAccess = true;
+          grantedViewer = !insErr;
+        }
+      }
+
+      if (grantedViewer) {
+        userRooms = await getUserRooms(acc.user_id);
+        const grantedRoom = userRooms.find((r) => r.roomId === binding.room_id);
+        let hintRoomTitle = grantedRoom?.title || grantedRoom?.path || '';
+        if (!hintRoomTitle) {
+          try {
+            const { data: roomMeta } = await supabase
+              .from('rooms')
+              .select('title')
+              .eq('id', binding.room_id)
+              .maybeSingle();
+            hintRoomTitle = String(roomMeta?.title || '').trim();
+          } catch {}
+        }
+        autoViewerHintHtml = st(userLang, 'tg.group_auto_viewer_hint', {
+          room: escapeTelegramHtml(hintRoomTitle || st(userLang, 'format.current_room')),
+        });
+      }
+    }
+  }
+
+  // Case 3a: Fallback if owner couldn't be resolved or insert failed -> private refusal + "Request access" button
   if (hasAccess !== true) {
     const kb = new InlineKeyboard().text(
       st(userLang, 'tg.btn_request_access'),
@@ -2402,16 +2647,17 @@ export async function handleGroupMessage(ctx: Context): Promise<void> {
   // /undo and /redo in bound room
   if (command === 'undo' || command === 'redo') {
     if (!canEdit) {
-      await sendGroupPrivateReply({
-        api: ctx.api,
+      await sendGroupViewerNoEditReply({
+        ctx,
         chatId,
         threadId,
         tgUserId,
-        isLinkedUser: true,
-        lang: userLang,
-        text: st(userLang, 'tg.group_viewer_no_edit'),
+        userId: acc.user_id,
+        userLang,
+        roomId: binding.room_id,
         botUsername: botInfo.username,
         replyToMessageId: msg.message_id ?? null,
+        extraPrependHtml: autoViewerHintHtml,
       });
       return;
     }
@@ -2474,16 +2720,17 @@ export async function handleGroupMessage(ctx: Context): Promise<void> {
         hasMedia: isDirectOtherMedia || Boolean(hasOtherReply && replyMediaDesc),
       })
     ) {
-      await sendGroupPrivateReply({
-        api: ctx.api,
+      await sendGroupViewerNoEditReply({
+        ctx,
         chatId,
         threadId,
         tgUserId,
-        isLinkedUser: true,
-        lang: userLang,
-        text: st(userLang, 'tg.group_viewer_no_edit'),
+        userId: acc.user_id,
+        userLang,
+        roomId: binding.room_id,
         botUsername: botInfo.username,
         replyToMessageId: msg.message_id ?? null,
+        extraPrependHtml: autoViewerHintHtml,
       });
       return;
     }
@@ -2518,7 +2765,10 @@ export async function handleGroupMessage(ctx: Context): Promise<void> {
       const commentDoneText = st(userLang, 'tg.group_comment_added', {
         room: escapeTelegramHtml(roomPath),
       });
-      await ctx.api.sendMessage(chatId, commentDoneText, {
+      const commentOutHtml = autoViewerHintHtml
+        ? `${autoViewerHintHtml}\n\n${commentDoneText}`
+        : commentDoneText;
+      await ctx.api.sendMessage(chatId, commentOutHtml, {
         parse_mode: 'HTML',
         ...(typeof threadId === 'number' ? { message_thread_id: threadId } : {}),
         ...(msg.message_id ? { reply_parameters: { message_id: msg.message_id } } : {}),
@@ -2554,16 +2804,17 @@ export async function handleGroupMessage(ctx: Context): Promise<void> {
     } = params;
 
     if (!canEdit && payload.writePermissionDenied) {
-      await sendGroupPrivateReply({
-        api: ctx.api,
+      await sendGroupViewerNoEditReply({
+        ctx,
         chatId,
         threadId,
         tgUserId,
-        isLinkedUser: true,
-        lang: userLang,
-        text: st(userLang, 'tg.group_viewer_no_edit'),
+        userId: acc.user_id,
+        userLang,
+        roomId: binding.room_id,
         botUsername: botInfo.username,
         replyToMessageId: msg.message_id ?? null,
+        extraPrependHtml: autoViewerHintHtml,
       });
       return;
     }
@@ -2687,9 +2938,10 @@ export async function handleGroupMessage(ctx: Context): Promise<void> {
     });
 
     const footerPlainText = formatRoomContextLine(roomPath, userLang, matchedRoom?.isInbox);
+    const combinedPrependHtml = [autoViewerHintHtml, extraPrependHtml].filter(Boolean).join('\n\n') || null;
     let sent: { message_id: number } | null = null;
-    if (extraPrependHtml) {
-      const htmlBody = `${extraPrependHtml}\n\n${markdownToTelegramHtml(payload.reply)}`;
+    if (combinedPrependHtml) {
+      const htmlBody = `${combinedPrependHtml}\n\n${markdownToTelegramHtml(payload.reply)}`;
       const htmlFooter = footerPlainText ? `\n\n<i>${escapeTelegramHtml(footerPlainText)}</i>` : '';
       const fullHtml = `${htmlBody}${htmlFooter}`.slice(0, 4096);
       const baseExtra: Record<string, any> = {
@@ -3079,16 +3331,17 @@ export async function handleGroupMessage(ctx: Context): Promise<void> {
 
     if (!canEdit) {
       if (isViewerWriteAttempt(cleanTranscript, command)) {
-        await sendGroupPrivateReply({
-          api: ctx.api,
+        await sendGroupViewerNoEditReply({
+          ctx,
           chatId,
           threadId,
           tgUserId,
-          isLinkedUser: true,
-          lang: userLang,
-          text: st(userLang, 'tg.group_viewer_no_edit'),
+          userId: acc.user_id,
+          userLang,
+          roomId: binding.room_id,
           botUsername: botInfo.username,
           replyToMessageId: msg.message_id ?? null,
+          extraPrependHtml: autoViewerHintHtml,
         });
         return;
       }
@@ -3108,16 +3361,19 @@ export async function handleGroupMessage(ctx: Context): Promise<void> {
         const commentDoneText = st(userLang, 'tg.group_comment_added', {
           room: escapeTelegramHtml(roomPath),
         });
-        await ctx.api.sendMessage(
-          chatId,
-          `<blockquote expandable>🎙 ${escapeTelegramHtml(cleanTranscript)}</blockquote>\n\n${commentDoneText}`,
-          {
-            parse_mode: 'HTML',
-            ...(typeof threadId === 'number' ? { message_thread_id: threadId } : {}),
-            ...(msg.message_id ? { reply_parameters: { message_id: msg.message_id } } : {}),
-            ...(kb ? { reply_markup: kb } : {}),
-          }
-        );
+        const voiceCommentHtml = [
+          autoViewerHintHtml,
+          `<blockquote expandable>🎙 ${escapeTelegramHtml(cleanTranscript)}</blockquote>`,
+          commentDoneText,
+        ]
+          .filter(Boolean)
+          .join('\n\n');
+        await ctx.api.sendMessage(chatId, voiceCommentHtml, {
+          parse_mode: 'HTML',
+          ...(typeof threadId === 'number' ? { message_thread_id: threadId } : {}),
+          ...(msg.message_id ? { reply_parameters: { message_id: msg.message_id } } : {}),
+          ...(kb ? { reply_markup: kb } : {}),
+        });
         await mirrorGroupExchangeToAgentMessages({
           roomId: binding.room_id,
           userId: acc.user_id,

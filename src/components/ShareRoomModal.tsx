@@ -22,6 +22,20 @@ interface RoomAccessItem {
   can_manage?: boolean;
 }
 
+interface TelegramAccessRequestItem {
+  id: string;
+  room_id: string;
+  requester_user_id: string;
+  status: string;
+  created_at?: string | null;
+  display_name?: string | null;
+  nickname?: string | null;
+  avatar_url?: string | null;
+  email?: string | null;
+  tg_username?: string | null;
+  tg_first_name?: string | null;
+}
+
 interface ShareRoomModalProps {
   isOpen: boolean;
   onClose: () => void;
@@ -68,6 +82,11 @@ export const ShareRoomModal: React.FC<ShareRoomModalProps> = ({
   const [updatingAccessId, setUpdatingAccessId] = useState<string | null>(null);
   const [revokeConfirmItem, setRevokeConfirmItem] = useState<RoomAccessItem | null>(null);
   const [isRevoking, setIsRevoking] = useState(false);
+
+  // Incoming Telegram access requests (owner only)
+  const [accessRequests, setAccessRequests] = useState<TelegramAccessRequestItem[]>([]);
+  const [loadingAccessRequests, setLoadingAccessRequests] = useState(false);
+  const [resolvingRequestId, setResolvingRequestId] = useState<string | null>(null);
 
   // Link preview state
   const [linkPreview, setLinkPreview] = useState<boolean>(Boolean(linkPreviewPublic));
@@ -120,6 +139,38 @@ export const ShareRoomModal: React.FC<ShareRoomModalProps> = ({
       setLoadingAccessList(false);
     }
   }, [currentRoomId, isOfflineDemo, canShare]);
+
+  const fetchAccessRequests = useCallback(async () => {
+    if (!currentRoomId || isOfflineDemo || !isOwner) {
+      setAccessRequests([]);
+      return;
+    }
+    const supabase = getSupabase();
+    if (!supabase) return;
+
+    setLoadingAccessRequests(true);
+    try {
+      const { data: sessionRes } = await supabase.auth.getSession();
+      const token = sessionRes?.session?.access_token;
+      if (!token) {
+        setAccessRequests([]);
+        return;
+      }
+      const res = await fetch(`/api/rooms/${encodeURIComponent(currentRoomId)}/access-requests`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) {
+        setAccessRequests([]);
+        return;
+      }
+      const json = await res.json();
+      setAccessRequests(Array.isArray(json?.requests) ? json.requests : []);
+    } catch {
+      setAccessRequests([]);
+    } finally {
+      setLoadingAccessRequests(false);
+    }
+  }, [currentRoomId, isOfflineDemo, isOwner]);
 
   const onLinkPreviewChangeRef = useRef(onLinkPreviewChange);
   onLinkPreviewChangeRef.current = onLinkPreviewChange;
@@ -192,13 +243,16 @@ export const ShareRoomModal: React.FC<ShareRoomModalProps> = ({
       setPendingShare(null);
       if (canShare) {
         fetchAccessList();
+        if (isOwner) {
+          void fetchAccessRequests();
+        }
         const timer = setTimeout(() => {
           inputRef.current?.focus();
         }, 50);
         return () => clearTimeout(timer);
       }
     }
-  }, [isOpen, canShare, fetchAccessList]);
+  }, [isOpen, canShare, isOwner, fetchAccessList, fetchAccessRequests]);
 
   // Handle Escape key
   useEffect(() => {
@@ -229,6 +283,63 @@ export const ShareRoomModal: React.FC<ShareRoomModalProps> = ({
     const copied = await copyTextToClipboard(url);
     if (copied) {
       onShowToast?.(t('roomLinks.linkCopied'));
+    }
+  };
+
+  const handleResolveAccessRequest = async (
+    requestId: string,
+    decision: 'viewer' | 'editor' | 'deny'
+  ) => {
+    if (!currentRoomId || !isOwner || isOfflineDemo || resolvingRequestId) return;
+    const supabase = getSupabase();
+    if (!supabase) return;
+
+    setResolvingRequestId(requestId);
+    setError(null);
+    try {
+      const { data: sessionRes } = await supabase.auth.getSession();
+      const token = sessionRes?.session?.access_token;
+      if (!token) return;
+
+      const res = await fetch(
+        `/api/rooms/${encodeURIComponent(currentRoomId)}/access-requests/${encodeURIComponent(requestId)}`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ decision }),
+        }
+      );
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const msg = json?.error || t('share.failedToResolveRequest');
+        setError(msg);
+        onShowToast?.(msg);
+        return;
+      }
+
+      setAccessRequests((prev) => prev.filter((item) => item.id !== requestId));
+      const feedback =
+        typeof json?.message === 'string' && json.message
+          ? json.message
+          : decision === 'deny'
+          ? t('share.accessRequestDenied')
+          : t('share.accessGranted', {
+              role: decision === 'editor' ? t('share.roleEditor') : t('share.roleViewer'),
+            });
+      onShowToast?.(feedback);
+      if (decision !== 'deny') {
+        await fetchAccessList();
+        await onMembersRefresh?.();
+      }
+    } catch {
+      const msg = t('share.failedToResolveRequest');
+      setError(msg);
+      onShowToast?.(msg);
+    } finally {
+      setResolvingRequestId(null);
     }
   };
 
@@ -819,6 +930,104 @@ export const ShareRoomModal: React.FC<ShareRoomModalProps> = ({
                 </button>
               </div>
             </form>
+          )}
+
+          {/* Pending Telegram Access Requests (Owner Only) */}
+          {isOwner && (loadingAccessRequests || accessRequests.length > 0) && (
+            <div className="flex flex-col gap-2.5 pb-4 border-b border-neutral-100">
+              <div className="flex items-center justify-between gap-2">
+                <h4 className="text-xs font-semibold text-neutral-900">
+                  {t('share.telegramAccessRequestsHeader')}
+                </h4>
+                {accessRequests.length > 0 && (
+                  <span className="text-[11px] font-medium px-2 py-0.5 rounded-md bg-amber-50 text-amber-800 border border-amber-200">
+                    {accessRequests.length}
+                  </span>
+                )}
+              </div>
+
+              {loadingAccessRequests && accessRequests.length === 0 ? (
+                <div className="flex items-center justify-center py-3 text-neutral-400 gap-2 text-xs">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-neutral-600" />
+                  <span>{t('share.loadingMembers')}</span>
+                </div>
+              ) : (
+                <div className="flex flex-col divide-y divide-neutral-100">
+                  {accessRequests.map((reqItem) => {
+                    const isBusy = resolvingRequestId === reqItem.id;
+                    const visibleEmail = !isSyntheticTelegramEmail(reqItem.email)
+                      ? reqItem.email
+                      : null;
+                    const person = {
+                      id: reqItem.requester_user_id,
+                      display_name: reqItem.display_name || reqItem.tg_first_name || null,
+                      nickname: reqItem.nickname || reqItem.tg_username || null,
+                      email: visibleEmail,
+                      avatar_url: reqItem.avatar_url || null,
+                    };
+                    const secondaryHandle = reqItem.tg_username
+                      ? `@${reqItem.tg_username.replace(/^@/, '')}`
+                      : reqItem.nickname && person.display_name
+                      ? `@${reqItem.nickname}`
+                      : visibleEmail && person.display_name
+                      ? visibleEmail
+                      : null;
+
+                    return (
+                      <div
+                        key={reqItem.id}
+                        className="py-2.5 flex flex-col gap-2 text-xs"
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <UserAvatar
+                            person={person}
+                            userId={reqItem.requester_user_id}
+                            size={26}
+                            className="shrink-0 border border-neutral-200"
+                          />
+                          <div className="min-w-0 flex-1">
+                            <div className="font-medium text-neutral-900 truncate">
+                              {getPersonLabel(person, t('share.memberFallback'))}
+                            </div>
+                            {secondaryHandle && (
+                              <div className="text-[10px] text-neutral-400 truncate">
+                                {secondaryHandle}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1.5 pl-9">
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => void handleResolveAccessRequest(reqItem.id, 'viewer')}
+                            className="px-2.5 py-1 text-[11px] font-medium rounded-lg border border-neutral-200 bg-neutral-50 hover:bg-neutral-100 text-neutral-800 transition-colors cursor-pointer disabled:opacity-50"
+                          >
+                            {t('share.roleViewer')}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => void handleResolveAccessRequest(reqItem.id, 'editor')}
+                            className="px-2.5 py-1 text-[11px] font-medium rounded-lg bg-neutral-900 hover:bg-black text-white transition-colors cursor-pointer disabled:opacity-50"
+                          >
+                            {t('share.roleEditor')}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => void handleResolveAccessRequest(reqItem.id, 'deny')}
+                            className="px-2.5 py-1 text-[11px] font-medium rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 transition-colors cursor-pointer disabled:opacity-50 ml-auto"
+                          >
+                            {t('share.denyAccessRequest')}
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
           )}
 
           {/* List: Who has access */}

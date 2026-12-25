@@ -3,20 +3,24 @@ import express, { Router } from 'express';
 import { getSupabaseAdmin, getUserLang, requireOwnerAdmin, requireUser } from '../supabase';
 import { st } from '../i18n';
 import { sleep } from '../gemini';
+import { isValidUuid } from '../metaTags';
 import {
   checkTelegramUnlinkAllowed,
+  isSyntheticTelegramEmail,
   issueSupabaseSessionOtp,
   provisionOrFindTelegramUser,
   verifyTelegramWebAppInitData,
 } from './auth';
 import { processTelegramBufferedBatch, processTelegramUpdate } from './bot';
 import { maybeRunDueAndDigestTick } from './digest';
+import { checkIsRoomTreeOwner } from './focus';
 import { isForwardedMessage } from './media';
 import {
   DEFAULT_QUIET_HOURS,
   normalizeDigestTime,
   normalizeNotifySettings,
   normalizeQuietHours,
+  resolveAccessRequestServer,
   saveUserLanguage,
   saveUserTgSettings,
   saveUserTimezone,
@@ -756,6 +760,162 @@ export function createTelegramRouter(): Router {
     } catch (err: any) {
       console.error('POST /api/telegram/unlink error:', err);
       return res.status(500).json({ error: err?.message || 'Failed to unlink Telegram' });
+    }
+  });
+
+  router.get('/api/rooms/:roomId/access-requests', async (req, res) => {
+    try {
+      const auth = await requireUser(req, res);
+      if (!auth) return;
+
+      const roomId = String(req.params.roomId || '').trim();
+      if (!isValidUuid(roomId)) {
+        return res.status(400).json({ error: 'Invalid roomId' });
+      }
+
+      const admin = getSupabaseAdmin();
+      const ownerCheck = await checkIsRoomTreeOwner(admin, roomId, auth.user.id);
+      if (!ownerCheck.isOwner) {
+        return res.status(403).json({ error: 'Forbidden' });
+      }
+
+      let reqRows: any[] = [];
+      let reqRes = await admin
+        .from('tg_access_requests')
+        .select('id, room_id, requester_user_id, status, chat_id, thread_id, created_at')
+        .eq('room_id', roomId)
+        .eq('status', 'pending')
+        .order('created_at', { ascending: false });
+
+      if (reqRes.error && (reqRes.error.code === '42703' || reqRes.error.code === 'PGRST204')) {
+        reqRes = (await admin
+          .from('tg_access_requests')
+          .select('id, room_id, requester_user_id, status, created_at')
+          .eq('room_id', roomId)
+          .eq('status', 'pending')
+          .order('created_at', { ascending: false })) as any;
+      }
+
+      if (reqRes.error) {
+        console.error('GET /api/rooms/:roomId/access-requests query error:', reqRes.error);
+        return res.status(500).json({ error: 'Failed to load access requests' });
+      }
+      reqRows = Array.isArray(reqRes.data) ? reqRes.data : [];
+
+      const requesterIds = Array.from(
+        new Set(
+          reqRows
+            .map((r) => (typeof r?.requester_user_id === 'string' ? r.requester_user_id : ''))
+            .filter(Boolean)
+        )
+      );
+
+      const profileMap = new Map<string, any>();
+      const tgAccMap = new Map<string, { tg_username: string | null; tg_first_name: string | null }>();
+
+      if (requesterIds.length > 0) {
+        const profRes = await admin
+          .from('profiles')
+          .select('id, display_name, nickname, avatar_url, email')
+          .in('id', requesterIds);
+        if (!profRes.error && Array.isArray(profRes.data)) {
+          for (const p of profRes.data) {
+            if (p?.id) profileMap.set(String(p.id), p);
+          }
+        }
+
+        let tgRes = await admin
+          .from('tg_accounts')
+          .select('user_id, username, first_name')
+          .in('user_id', requesterIds);
+        if (tgRes.error && (tgRes.error.code === '42703' || tgRes.error.code === 'PGRST204')) {
+          tgRes = (await admin
+            .from('tg_accounts')
+            .select('user_id, tg_username, tg_first_name')
+            .in('user_id', requesterIds)) as any;
+        }
+        if (!tgRes.error && Array.isArray(tgRes.data)) {
+          for (const t of tgRes.data as any[]) {
+            if (t?.user_id) {
+              tgAccMap.set(String(t.user_id), {
+                tg_username: t.username ?? t.tg_username ?? null,
+                tg_first_name: t.first_name ?? t.tg_first_name ?? null,
+              });
+            }
+          }
+        }
+      }
+
+      const requests = reqRows.map((row) => {
+        const uid = String(row.requester_user_id || '');
+        const prof = profileMap.get(uid) || {};
+        const tg = tgAccMap.get(uid) || { tg_username: null, tg_first_name: null };
+        const rawEmail = typeof prof.email === 'string' ? prof.email.trim() : null;
+        return {
+          id: String(row.id),
+          room_id: String(row.room_id),
+          requester_user_id: uid,
+          status: String(row.status || 'pending'),
+          chat_id: typeof row.chat_id === 'number' ? row.chat_id : null,
+          thread_id: typeof row.thread_id === 'number' ? row.thread_id : null,
+          created_at: row.created_at || null,
+          display_name: prof.display_name ?? null,
+          nickname: prof.nickname ?? null,
+          avatar_url: prof.avatar_url ?? null,
+          email: rawEmail && !isSyntheticTelegramEmail(rawEmail) ? rawEmail : null,
+          tg_username: tg.tg_username,
+          tg_first_name: tg.tg_first_name,
+        };
+      });
+
+      return res.json({ requests });
+    } catch (err: any) {
+      console.error('GET /api/rooms/:roomId/access-requests error:', err);
+      return res.status(500).json({ error: 'Failed to load access requests' });
+    }
+  });
+
+  router.post('/api/rooms/:roomId/access-requests/:requestId', async (req, res) => {
+    try {
+      const auth = await requireUser(req, res);
+      if (!auth) return;
+
+      const roomId = String(req.params.roomId || '').trim();
+      const requestId = String(req.params.requestId || '').trim();
+      if (!isValidUuid(roomId) || !isValidUuid(requestId)) {
+        return res.status(400).json({ error: 'Invalid roomId or requestId' });
+      }
+
+      const rawDecision = req.body?.decision;
+      if (rawDecision !== 'viewer' && rawDecision !== 'editor' && rawDecision !== 'deny') {
+        return res.status(400).json({ error: 'Invalid decision' });
+      }
+
+      const lang = await getUserLang(auth.user.id);
+      const result = await resolveAccessRequestServer({
+        requestId,
+        roomId,
+        resolverUserId: auth.user.id,
+        decision: rawDecision,
+        lang,
+      });
+
+      if (!result.ok) {
+        return res.status(result.status).json({
+          error: result.message,
+          code: result.code,
+        });
+      }
+
+      return res.json({
+        ok: true,
+        decision: result.decision,
+        status: result.requestStatus,
+        message: result.message,
+      });
+    } catch (err: any) {
+      console.error('POST /api/rooms/:roomId/access-requests/:requestId error:', err);
+      return res.status(500).json({ error: 'Failed to process access request' });
     }
   });
 

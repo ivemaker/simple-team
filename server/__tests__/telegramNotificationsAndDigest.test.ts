@@ -504,9 +504,9 @@ describe('Telegram Notifications, Reply Routing, Due Alerts, Digest & Settings (
     expect(sentReplies[0].text).toContain('Ответ отправлен');
   });
 
-  it('access_request inline button verifies user_can_edit_room and forbids unauthorized users', async () => {
+  it('access_request inline button verifies room tree owner and forbids non-owners (including editors)', async () => {
     const callbackAnswers: Array<{ text?: string; show_alert?: boolean }> = [];
-    let canEditReturn = false;
+    let isOwnerReturn = false;
     const resolveCalls: any[] = [];
 
     mockGetSupabaseAdmin.mockImplementation(() => ({
@@ -547,7 +547,8 @@ describe('Telegram Notifications, Reply Routing, Due Alerts, Digest & Settings (
         };
       },
       rpc: async (fn: string, args: any) => {
-        if (fn === 'user_can_edit_room') return { data: canEditReturn, error: null };
+        if (fn === 'user_can_edit_room') return { data: true, error: null };
+        if (fn === 'is_room_tree_owner') return { data: isOwnerReturn, error: null };
         if (fn === 'resolve_access_request') {
           resolveCalls.push(args);
           return { data: null, error: null };
@@ -602,14 +603,14 @@ describe('Telegram Notifications, Reply Routing, Due Alerts, Digest & Settings (
       },
     });
 
-    // 1. Forbidden when user_can_edit_room is false
-    canEditReturn = false;
+    // 1. Forbidden even when user_can_edit_room is true if NOT the room tree owner
+    isOwnerReturn = false;
     await processTelegramUpdate(makeCallbackUpdate(9101));
     expect(resolveCalls.length).toBe(0);
     expect(callbackAnswers[0]?.show_alert).toBe(true);
 
-    // 2. Allowed when user_can_edit_room is true
-    canEditReturn = true;
+    // 2. Allowed when user is the room tree owner
+    isOwnerReturn = true;
     await processTelegramUpdate(makeCallbackUpdate(9102));
     expect(resolveCalls.length).toBe(1);
     expect(resolveCalls[0]).toMatchObject({
