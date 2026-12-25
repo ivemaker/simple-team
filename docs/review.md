@@ -1,6 +1,6 @@
-# SimpleTeam — архитектурный обзор (релиз 0.22.0)
+# SimpleTeam — архитектурный обзор (релиз 0.22.1)
 
-Актуальная версия клиента: `0.22.0` (`src/version.ts`).
+Актуальная версия клиента: `0.22.1` (`src/version.ts`).
 
 ## 1. Текущая архитектура
 
@@ -45,24 +45,22 @@
 - **Mini App ссылки и свайпы (`0.21.1`):** общий модуль `telegramStartParam.ts`, перевод всех кнопок бота и дайджеста на `https://t.me/<bot>/app?startapp=...`, однократная навигация по `start_param`, `disableVerticalSwipes`, баннер нового аккаунта и «Открыть в браузере» в Профиле.
 - **Авто-онбординг групп и заявки владельцу (`0.21.2`):** `resolveRoomTreeOwnerId` / `checkIsRoomTreeOwner`, уведомления о заявках только владельцу дерева, авто-`viewer` в привязанных группах с `getChatMember` и кнопкой запроса прав редактора, блок входящих заявок в `ShareRoomModal.tsx`.
 
-## 3. Последнее изменение — Релиз `0.22.0` (мобильная адаптация и touch-жесты)
+- **Мобильная адаптация и touch-жесты (`0.22.0`):** `viewport-fit=cover`, `.mobile-viewport-root` (`100dvh` + `--tg-viewport-stable-height`), защита от iOS auto-zoom, `canvasTouchMath.ts` + non-passive 2-пальцевый pinch-zoom поверх `e.touches`, компактная шапка/нижний док `< 640px`, `FloatingSelectionMenu` с горизонтальным скроллом, кнопки аудио-карточки над плеером, адаптивные панели/модалки.
+
+## 3. Последнее изменение — Патч `0.22.1` (мобильный док, подсказки и попап уведомлений)
 
 > Правило ведения этого файла: сохранять компактную структуру (~120–150 строк) — обновлять разделы 1–2 точечно, а детали нового релиза описывать только в разделе 3, перенося прошлые релизы в одну строку архива.
 
 ### Что реализовано
-1. **Мобильная основа и iOS / Telegram Mini App safe-area (`index.html`, `src/index.css`, `src/utils/telegramWebApp.ts`, `src/App.tsx`):**
-   - Добавлен `viewport-fit=cover` в viewport meta; в `index.css` — `.mobile-viewport-root` (`100dvh` + `var(--tg-viewport-stable-height, 100dvh)`), `.pt-safe`, `.pb-safe`, `.no-scrollbar`, `.desktop-pointer-only` и `font-size: 16px` на полях ввода `< 640px`.
-   - `initTelegramMiniAppViewport()` теперь синхронизирует `--tg-viewport-stable-height` по событию `viewportChanged`.
-2. **Чистая математика pinch-zoom и новый touch-обработчик холста (`src/utils/canvasTouchMath.ts`, `src/components/Canvas.tsx`):**
-   - Реализованы `getTouchDistance`, `getTouchMidpoint` и `computePinchTransform` (масштабирование строго вокруг мировой точки под серединой пальцев, кламп `[0.2, 2.5]`, защита от `NaN` / `Infinity` / нуля).
-   - Синтетические touch-обработчики заменены единым нативным `{ passive: false }` слушателем (`touchstart`/`touchmove`/`touchend`/`touchcancel` + блокировка `gesturestart`/`gesturechange`) поверх `e.touches`; 2 пальца в любом месте холста (включая карточки) отменяют активный драг/пан через `activeCardDragCancelRef` / `activePointerPanCancelRef`; отпускание 1 из 2 пальцев плавно переносит якорь без скачка.
-   - На touch-устройствах тап по невыбранной карточке только выделяет её без случайного перетаскивания (драг — для выделенной карточки или `[data-drag-handle="true"]`).
-3. **Мобильный UI `< 640px` (десктоп не изменён):**
-   - Верхняя панель (`Canvas.tsx`, `Breadcrumbs.tsx`) компактна в пределах `100vw-16px` без переполнения; боковые рейлы, `Minimap.tsx`, десктопные кнопки зума/версии и подсказки хоткеев скрыты на `< 640px`.
-   - Добавлен единый нижний док с safe-area (`+`, ИИ-чат, Задачи, Комментарии, `•••` с bottom-sheet меню для Стикера, Избранного, Карты памяти, Истории, Undo/Redo и зума).
-   - `FloatingSelectionMenu.tsx` ограничен `max-w-[calc(100vw-16px)]` + `overflow-x-auto`; в `CardItem.tsx` кнопки обложки аудио-карточки вынесены в строку над плеером.
-   - `AgentChatPanel`, `CommentsPanel`, `FavoritesPanel`, `TasksView`, `ProfileModal`, `ShareRoomModal`, `AuditLogModal` адаптированы под `w-full max-w-[100vw]`, `max-h-[90dvh]` и safe-area отступы.
-4. **Версия, чейнджлог и тесты:** обновлены `src/version.ts` (`'0.22.0'`), `CHANGELOG.md` и добавлен `src/__tests__/canvasTouchMath.test.ts`.
+1. **Мобильный нижний док и меню `•••` (`< 640px`, `src/components/Canvas.tsx`):**
+   - Убрана кнопка `+`; из меню `•••` в док вынесены **«Стикер»** и **«Избранное»** — порядок: `[ИИ-чат]`, `[Задачи]`, `[Комментарии]`, `[Стикер]`, `[Избранное]`, `[•••]` (`min-w-[44px] h-10`, без переполнения на `390px`).
+   - В bottom-sheet `•••` убраны дубли и добавлен пункт **«Подсказки»** (`HelpCircle`), открывающий попап подсказок.
+2. **Адаптивный попап подсказок (`src/components/Canvas.tsx`, `src/i18n/{ru,en}.json`):**
+   - Ограничен `max-w-[calc(100vw-24px)]` и `max-h-[80dvh]` со скроллом; добавлен мобильный блок **«Жесты на экране»** (`sm:hidden`, десктоп не изменён) + переводы `canvas.tips`, `canvas.categories.touch`, `canvas.touch*`.
+3. **Позиционирование попапов шапки (`NotificationsMenu.tsx`, `Canvas.tsx`, `Breadcrumbs.tsx`):**
+   - На `< 640px` выпадающее окно уведомлений рендерится как `fixed left-2 right-2` с `top` под колокольчиком (`getBoundingClientRect().bottom + 8`), `max-h-[75dvh]` и `min-h-0 overflow-y-auto`; на `>= 640px` сохранено `sm:absolute sm:right-0 sm:top-full`.
+   - Меню профиля и выпадашка скрытых уровней хлебных крошек безопасно ограничены в пределах `calc(100vw - 16px)` / `calc(100vw - 24px)`.
+4. **Версия:** `src/version.ts` (`'0.22.1'`), `CHANGELOG.md`.
 
 ### Сборка и проверка
 - `npx tsc --noEmit`

@@ -118,6 +118,30 @@ export const NotificationsMenu: React.FC<NotificationsMenuProps> = ({
 
   const [, setTimeTick] = useState(0);
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const bellButtonRef = useRef<HTMLButtonElement | null>(null);
+  const [mobileDropdownTop, setMobileDropdownTop] = useState<number | null>(null);
+
+  useEffect(() => {
+    if (!isOpen) {
+      setMobileDropdownTop(null);
+      return;
+    }
+    const updatePosition = () => {
+      if (typeof window === 'undefined' || window.innerWidth >= 640) {
+        setMobileDropdownTop(null);
+        return;
+      }
+      const rect = bellButtonRef.current?.getBoundingClientRect();
+      if (rect) {
+        setMobileDropdownTop(Math.round(rect.bottom + 8));
+      } else {
+        setMobileDropdownTop(56);
+      }
+    };
+    updatePosition();
+    window.addEventListener('resize', updatePosition);
+    return () => window.removeEventListener('resize', updatePosition);
+  }, [isOpen]);
 
   const unreadCount = useMemo(
     () => notifications.reduce((acc, n) => (n.read_at ? acc : acc + 1), 0),
@@ -325,6 +349,7 @@ export const NotificationsMenu: React.FC<NotificationsMenuProps> = ({
   return (
     <div ref={containerRef} className="relative z-50" data-drag-ignore="true">
       <button
+        ref={bellButtonRef}
         type="button"
         id="btn-notifications-bell"
         onClick={onToggle}
@@ -372,16 +397,17 @@ export const NotificationsMenu: React.FC<NotificationsMenuProps> = ({
           aria-label={t('notifications.panelAria')}
           onPointerDown={(e) => e.stopPropagation()}
           onWheel={(e) => e.stopPropagation()}
-          className="absolute right-0 top-full mt-1.5 w-[380px] max-w-[calc(100vw-24px)] max-h-[70vh] bg-white rounded-xl shadow-[0_12px_36px_rgba(0,0,0,0.16)] border border-neutral-200/90 flex flex-col overflow-hidden z-50 animate-in fade-in slide-in-from-top-1 duration-150 select-none"
+          style={mobileDropdownTop !== null ? { top: `${mobileDropdownTop}px` } : undefined}
+          className="fixed left-2 right-2 top-[calc(env(safe-area-inset-top)+56px)] w-auto max-w-none max-h-[75dvh] sm:absolute sm:left-auto sm:right-0 sm:top-full sm:mt-1.5 sm:w-[380px] sm:max-w-[calc(100vw-24px)] sm:max-h-[70vh] bg-white rounded-xl shadow-[0_12px_36px_rgba(0,0,0,0.16)] border border-neutral-200/90 flex flex-col overflow-hidden z-50 animate-in fade-in slide-in-from-top-1 duration-150 select-none"
         >
           {/* Header: Tabs + Mark all read */}
-          <div className="px-3 py-2.5 border-b border-neutral-100 bg-neutral-50/70 flex items-center justify-between gap-2 shrink-0">
-            <div className="inline-flex items-center p-0.5 rounded-xl bg-neutral-200/65 gap-0.5">
+          <div className="px-3 py-2.5 border-b border-neutral-100 bg-neutral-50/70 flex items-center justify-between gap-2 shrink-0 min-w-0">
+            <div className="inline-flex items-center p-0.5 rounded-xl bg-neutral-200/65 gap-0.5 min-w-0">
               <button
                 type="button"
                 id="btn-notifications-tab-all"
                 onClick={() => setActiveTab('notifications')}
-                className={`px-2.5 py-1 rounded-lg text-xs font-medium transition-all cursor-pointer ${
+                className={`px-2 sm:px-2.5 py-1 rounded-lg text-xs font-medium transition-all cursor-pointer whitespace-nowrap ${
                   activeTab === 'notifications'
                     ? 'bg-white text-neutral-900 shadow-2xs'
                     : 'text-neutral-600 hover:text-neutral-900'
@@ -393,7 +419,7 @@ export const NotificationsMenu: React.FC<NotificationsMenuProps> = ({
                 type="button"
                 id="btn-notifications-tab-deadlines"
                 onClick={() => setActiveTab('deadlines')}
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium transition-all cursor-pointer ${
+                className={`inline-flex items-center gap-1.5 px-2 sm:px-2.5 py-1 rounded-lg text-xs font-medium transition-all cursor-pointer whitespace-nowrap ${
                   activeTab === 'deadlines'
                     ? 'bg-white text-neutral-900 shadow-2xs'
                     : 'text-neutral-600 hover:text-neutral-900'
@@ -427,7 +453,7 @@ export const NotificationsMenu: React.FC<NotificationsMenuProps> = ({
             <>
               <div
                 data-no-canvas-zoom="true"
-                className="flex-1 overflow-y-auto overscroll-contain"
+                className="flex-1 min-h-0 overflow-y-auto overscroll-contain"
               >
                 {deadlinesLoading && !deadlinesLoadedOnce ? (
                   <div className="flex flex-col items-center justify-center text-neutral-400 gap-2 py-12">
@@ -485,7 +511,7 @@ export const NotificationsMenu: React.FC<NotificationsMenuProps> = ({
           ) : (
             <div
               data-no-canvas-zoom="true"
-              className="flex-1 overflow-y-auto overscroll-contain divide-y divide-neutral-100"
+              className="flex-1 min-h-0 overflow-y-auto overscroll-contain divide-y divide-neutral-100"
             >
               {isLoading && notifications.length === 0 ? (
                 <div className="flex flex-col items-center justify-center text-neutral-400 gap-2 py-12">

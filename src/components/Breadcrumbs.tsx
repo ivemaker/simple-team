@@ -342,7 +342,7 @@ export const Breadcrumbs: React.FC<BreadcrumbsProps> = ({
           <div
             role="menu"
             aria-label={menuAriaLabel}
-            className="absolute left-0 top-full mt-1.5 min-w-[180px] max-w-[260px] bg-white rounded-lg border border-neutral-200 shadow-lg py-1 z-50"
+            className="absolute left-0 top-full mt-1.5 min-w-[180px] max-w-[calc(100vw-24px)] sm:max-w-[260px] bg-white rounded-lg border border-neutral-200 shadow-lg py-1 z-50"
           >
             {entries.map(({ item, displayName }) => (
               <button

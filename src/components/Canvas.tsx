@@ -18123,7 +18123,7 @@ export const Canvas: React.FC<CanvasProps> = ({
                 {showProfileMenu && (
                   <div
                     data-drag-ignore="true"
-                    className="absolute right-0 top-full mt-1.5 w-64 bg-white rounded-xl shadow-[0_12px_36px_rgba(0,0,0,0.18)] border border-neutral-200/90 py-1.5 z-50 animate-in fade-in slide-in-from-top-1 duration-150 select-none"
+                    className="absolute right-0 top-full mt-1.5 w-64 max-w-[calc(100vw-16px)] max-h-[80dvh] overflow-y-auto sm:max-h-none sm:overflow-visible bg-white rounded-xl shadow-[0_12px_36px_rgba(0,0,0,0.18)] border border-neutral-200/90 py-1.5 z-50 animate-in fade-in slide-in-from-top-1 duration-150 select-none"
                   >
                     <div className="px-3 py-2 border-b border-neutral-100 flex items-center gap-2.5">
                       <UserAvatar person={currentPerson} size={28} className="shrink-0" />
@@ -18573,27 +18573,6 @@ export const Canvas: React.FC<CanvasProps> = ({
             data-ui-chrome="bottom"
             className="sm:hidden fixed bottom-[max(8px,env(safe-area-inset-bottom))] left-1/2 -translate-x-1/2 z-40 max-w-[calc(100vw-16px)] flex items-center gap-1 bg-white/95 backdrop-blur-md px-1.5 py-1 rounded-2xl border border-neutral-200/90 shadow-[0_4px_20px_rgba(0,0,0,0.10)] pointer-events-auto"
           >
-            {canEditRoom && (
-              <button
-                type="button"
-                id="btn-mobile-create-card"
-                onClick={() => {
-                  const rect = containerRef.current?.getBoundingClientRect();
-                  const centerX = rect ? rect.width / 2 : window.innerWidth / 2;
-                  const centerY = rect ? rect.height / 2 : window.innerHeight / 2;
-                  const tr = transformRef.current;
-                  const worldX = Math.round((centerX - tr.x) / tr.scale);
-                  const worldY = Math.round((centerY - tr.y) / tr.scale);
-                  void createNoteCardAt(worldX, worldY, null);
-                }}
-                aria-label={t('card.newCard')}
-                title={t('card.newCard')}
-                className="min-w-[44px] h-10 rounded-xl bg-neutral-900 text-white active:scale-95 transition-transform flex items-center justify-center cursor-pointer shadow-xs shrink-0"
-              >
-                <Plus className="w-5 h-5" />
-              </button>
-            )}
-
             <button
               type="button"
               id="btn-mobile-agent-chat"
@@ -18664,14 +18643,66 @@ export const Canvas: React.FC<CanvasProps> = ({
               )}
             </button>
 
+            {canEditRoom && (
+              <button
+                type="button"
+                id="btn-mobile-tool-sticker"
+                onClick={() => {
+                  setShowMobileMoreSheet(false);
+                  setActiveTool((prev) => (prev === 'sticker' ? 'select' : 'sticker'));
+                  setSelectedCardIds(new Set());
+                  setSelectedCardId(null);
+                }}
+                aria-label={t('canvas.stickerTool')}
+                title={t('canvas.stickerTool')}
+                className={`min-w-[44px] h-10 rounded-xl transition-colors flex items-center justify-center cursor-pointer shrink-0 ${
+                  activeTool === 'sticker'
+                    ? 'bg-neutral-900 text-white shadow-xs'
+                    : 'text-neutral-700 hover:bg-neutral-100'
+                }`}
+              >
+                <Layers className="w-5 h-5" />
+              </button>
+            )}
+
+            <button
+              type="button"
+              id="btn-mobile-favorites"
+              onClick={() => {
+                setShowMobileMoreSheet(false);
+                if (showFavoritesPanel) {
+                  setShowFavoritesPanel(false);
+                } else {
+                  setShowAgentChat(false);
+                  setShowCommentsPanel(false);
+                  setCommentFocusCardId(null);
+                  setShowFavoritesPanel(true);
+                  void loadMyFavorites(favoritesLoadedOnce);
+                }
+              }}
+              aria-label={t('favorites.title')}
+              title={t('favorites.title')}
+              className={`min-w-[44px] h-10 rounded-xl transition-colors flex items-center justify-center cursor-pointer shrink-0 ${
+                showFavoritesPanel
+                  ? 'bg-neutral-900 text-white shadow-xs'
+                  : 'text-neutral-700 hover:bg-neutral-100'
+              }`}
+            >
+              <Star
+                className={`w-5 h-5 ${
+                  showFavoritesPanel ? 'fill-amber-400 text-amber-400' : ''
+                }`}
+              />
+            </button>
+
             <button
               type="button"
               id="btn-mobile-more-menu"
               onClick={() => setShowMobileMoreSheet((prev) => !prev)}
-              aria-label={t('common.more', 'More')}
-              title={t('common.more', 'More')}
+              aria-label={t('common.more')}
+              title={t('common.more')}
               className={`min-w-[44px] h-10 rounded-xl transition-colors flex items-center justify-center cursor-pointer shrink-0 ${
-                showMobileMoreSheet || activeTool === 'sticker' || showFavoritesPanel
+                showMobileMoreSheet
                   ? 'bg-neutral-900 text-white shadow-xs'
                   : 'text-neutral-700 hover:bg-neutral-100'
               }`}
@@ -18763,40 +18794,17 @@ export const Canvas: React.FC<CanvasProps> = ({
 
                 {/* Action grid */}
                 <div className="grid grid-cols-2 gap-1.5">
-                  {canEditRoom && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setActiveTool((prev) => (prev === 'sticker' ? 'select' : 'sticker'));
-                        setSelectedCardIds(new Set());
-                        setSelectedCardId(null);
-                        setShowMobileMoreSheet(false);
-                      }}
-                      className={`h-11 px-3 rounded-xl border text-xs font-medium flex items-center gap-2 ${
-                        activeTool === 'sticker'
-                          ? 'bg-neutral-900 text-white border-neutral-900'
-                          : 'bg-white text-neutral-700 border-neutral-200'
-                      }`}
-                    >
-                      <Layers className="w-4 h-4 shrink-0" />
-                      <span className="truncate">{t('canvas.stickerTool')}</span>
-                    </button>
-                  )}
-
                   <button
                     type="button"
+                    id="btn-mobile-more-hints"
                     onClick={() => {
-                      setShowAgentChat(false);
-                      setShowCommentsPanel(false);
-                      setCommentFocusCardId(null);
-                      setShowFavoritesPanel(true);
-                      void loadMyFavorites(favoritesLoadedOnce);
                       setShowMobileMoreSheet(false);
+                      setShowShortcutsModal(true);
                     }}
                     className="h-11 px-3 rounded-xl border border-neutral-200 bg-white text-neutral-700 text-xs font-medium flex items-center gap-2"
                   >
-                    <Star className="w-4 h-4 shrink-0 text-amber-500" />
-                    <span className="truncate">{t('favorites.title')}</span>
+                    <HelpCircle className="w-4 h-4 shrink-0 text-blue-500" />
+                    <span className="truncate">{t('canvas.tips')}</span>
                   </button>
 
                   <button
@@ -18853,13 +18861,13 @@ export const Canvas: React.FC<CanvasProps> = ({
         <div
           id="shortcuts-modal"
           data-no-canvas-zoom="true"
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40 backdrop-blur-xs select-none animate-in fade-in duration-150"
+          className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/40 backdrop-blur-xs select-none animate-in fade-in duration-150"
           onClick={() => setShowShortcutsModal(false)}
           onWheel={(e) => e.stopPropagation()}
         >
           <div
             data-no-canvas-zoom="true"
-            className="w-full max-w-lg bg-white rounded-2xl shadow-2xl border border-neutral-200/90 p-5 sm:p-6 flex flex-col gap-5 max-h-[85vh] overflow-y-auto animate-in zoom-in-95 duration-150"
+            className="w-full max-w-[calc(100vw-24px)] sm:max-w-lg bg-white rounded-2xl shadow-2xl border border-neutral-200/90 p-4 sm:p-6 flex flex-col gap-4 sm:gap-5 max-h-[80dvh] sm:max-h-[85vh] overflow-y-auto overscroll-contain animate-in zoom-in-95 duration-150"
             onClick={(e) => e.stopPropagation()}
             onWheel={(e) => e.stopPropagation()}
           >
@@ -18890,6 +18898,32 @@ export const Canvas: React.FC<CanvasProps> = ({
 
             {/* Grid Sections */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 text-xs">
+              {/* Mobile Touch Gestures Section (< 640px only) */}
+              <div className="flex sm:hidden flex-col gap-2 bg-sky-50/70 p-3 rounded-xl border border-sky-100">
+                <div className="flex items-center gap-1.5 font-semibold text-[11px] uppercase tracking-wider text-sky-700">
+                  <MousePointer className="w-3.5 h-3.5" />
+                  <span>{t('canvas.categories.touch')}</span>
+                </div>
+                <ul className="flex flex-col gap-1.5 text-neutral-700">
+                  <li className="flex justify-between items-center gap-2">
+                    <span>{t('canvas.touchPan')}</span>
+                    <span className="font-mono text-[10px] bg-white border border-sky-200/80 px-1.5 py-0.5 rounded text-neutral-600 shrink-0">{t('canvas.touchPanAction')}</span>
+                  </li>
+                  <li className="flex justify-between items-center gap-2">
+                    <span>{t('canvas.touchPinch')}</span>
+                    <span className="font-mono text-[10px] bg-white border border-sky-200/80 px-1.5 py-0.5 rounded text-neutral-600 shrink-0">{t('canvas.touchPinchAction')}</span>
+                  </li>
+                  <li className="flex justify-between items-center gap-2">
+                    <span>{t('canvas.touchDoubleTap')}</span>
+                    <span className="font-mono text-[10px] bg-white border border-sky-200/80 px-1.5 py-0.5 rounded text-neutral-600 shrink-0">{t('canvas.touchDoubleTapAction')}</span>
+                  </li>
+                  <li className="flex justify-between items-center gap-2">
+                    <span>{t('canvas.touchCard')}</span>
+                    <span className="font-mono text-[10px] bg-white border border-sky-200/80 px-1.5 py-0.5 rounded text-neutral-600 shrink-0">{t('canvas.touchCardAction')}</span>
+                  </li>
+                </ul>
+              </div>
+
               {/* Category 1: Navigation and canvas */}
               <div className="flex flex-col gap-2 bg-neutral-50/80 p-3 rounded-xl border border-neutral-100">
                 <div className="flex items-center gap-1.5 font-semibold text-[11px] uppercase tracking-wider text-blue-600">
