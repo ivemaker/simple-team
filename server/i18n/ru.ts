@@ -759,6 +759,21 @@ export const ru: TranslationDict = {
   'tg.group_capture_default_instruction': 'Создай задачу в текущей комнате из этого сообщения (сохрани автора исходного сообщения в описании).',
   'tg.group_capture_short_label': 'Захват сообщения в задачу',
   'tg.group_media_task_created': '✅ Создал задачу «{{title}}» с файлом.',
+
+  // Telegram Bot (Patch 0.20.3 — hierarchical /link tree, inline room creation, anonymous admin)
+  'tg.group_link_tree_root_prompt': '📍 <b>{{path}}</b>\nВыберите комнату для привязки к этому чату/теме или откройте папку:',
+  'tg.group_link_tree_folder_prompt': '📍 <b>{{path}}</b>\nВыберите эту комнату, откройте вложенную или создайте новую:',
+  'tg.btn_group_link_select_this': '✅ Выбрать «{{room}}»',
+  'tg.btn_group_link_folder': '📁 {{room}} ›',
+  'tg.btn_group_link_new_room': '➕ Создать новую комнату здесь',
+  'tg.btn_group_link_back': '⬅️ Назад',
+  'tg.btn_group_link_prev_page': '◀️ Назад ({{page}})',
+  'tg.btn_group_link_next_page': 'Вперёд ({{page}}) ▶️',
+  'tg.group_link_new_room_prompt': '✏️ Введите название новой комнаты — я создам её внутри «<b>{{parent}}</b>» и сразу привяжу к этой группе/теме.\n\nНапишите в чат: <code>@{{bot}} Название</code> или ответьте (Reply) на сообщение бота.',
+  'tg.group_link_new_room_empty': 'Укажите название новой комнаты, например: <code>@{{bot}} Маркетинг</code>',
+  'tg.group_link_new_room_created_public': '✅ Создана комната «<b>{{room}}</b>» и привязана к этой группе/теме. Всё, что бот покажет из неё, будет видно участникам группы.',
+  'tg.group_link_new_room_failed': 'Не удалось создать новую комнату. Проверьте права доступа или попробуйте другое название.',
+  'tg.group_anon_admin_hint': '🕵️ Вы пишете как анонимный администратор группы — Telegram скрывает ваш личный аккаунт, поэтому я не могу определить ваш профиль SimpleTeam.\n\nЧтобы привязать комнату и работать с ботом, отключите право «Анонимность» (Anonymous) в настройках администратора группы.',
 };
 
 

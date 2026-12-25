@@ -48,26 +48,35 @@ import {
 import {
   callTelegramApi,
   deleteEphemeralMessageSafe,
+  dismissCallbackPrivateMessage,
   downloadTelegramFile,
-  editEphemeralMessageTextSafe,
   escapeTelegramHtml,
   getBotInfoCached,
+  getCallbackPrivateTarget,
   markdownToTelegramHtml,
   MAX_TELEGRAM_DOWNLOAD_BYTES,
   sendGroupPrivateReply,
   serializeTelegramReplyMarkup,
   TelegramFileTooLargeError,
+  updateCallbackPrivateMessage,
 } from './rawApi';
 
 const GROUP_LINK_TTL_MS = 10 * 60 * 1000;
 const GROUP_CONFIRM_TTL_MS = 10 * 60 * 1000;
 const GROUP_TASK_BUTTONS_TTL_MS = 24 * 60 * 60 * 1000;
 const ACCESS_REQUEST_COOLDOWN_MS = 60 * 60 * 1000;
+const GROUP_WELCOME_DEDUP_MS = 60 * 1000;
+const GROUP_LINK_PAGE_SIZE = 8;
 export const GROUP_RATE_LIMIT_PER_MINUTE = 30;
 const groupRateTimestamps = new Map<number, number[]>();
+const recentGroupWelcomeSentAt = new Map<number, number>();
 
 export function resetGroupRateLimitForTests(): void {
   groupRateTimestamps.clear();
+}
+
+export function resetGroupWelcomeDedupForTests(): void {
+  recentGroupWelcomeSentAt.clear();
 }
 
 export async function checkGroupRateLimit(chatId: number): Promise<boolean> {
@@ -168,6 +177,7 @@ export async function mirrorGroupExchangeToAgentMessages(params: {
 
 export const SUPPORTED_GROUP_COMMANDS = new Set([
   'link',
+  'link_new',
   'unlink',
   'task',
   'tasks',
@@ -587,11 +597,60 @@ async function sendPublicGroupReply(params: {
   }
 }
 
+export function isAnonymousGroupAdmin(ctx: { from?: any; message?: any; chat?: any }): boolean {
+  const from = ctx.from ?? ctx.message?.from;
+  const chat = ctx.chat ?? ctx.message?.chat;
+  const msg = ctx.message;
+  if (!from) return false;
+  if (Number(from.id) === 1087968824) return true;
+  if (
+    from.is_bot === true &&
+    msg?.sender_chat?.id !== undefined &&
+    chat?.id !== undefined &&
+    Number(msg.sender_chat.id) === Number(chat.id)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function guessGroupContextLang(ctx: { from?: any; message?: any; chat?: any }): ServerLang {
+  const code = String(ctx.from?.language_code || '').toLowerCase();
+  if (code.startsWith('ru')) return 'ru';
+  if (code && !code.startsWith('ru')) return 'en';
+  const sample = `${ctx.message?.text || ctx.message?.caption || ''} ${ctx.chat?.title || ''}`;
+  if (/[а-яё]/i.test(sample)) return 'ru';
+  return 'en';
+}
+
+async function replyAnonymousAdminHint(ctx: Context): Promise<void> {
+  const chatId = ctx.chat?.id;
+  if (!chatId) return;
+  const threadId = getEffectiveThreadId(ctx.chat, ctx.message);
+  const lang = guessGroupContextLang(ctx);
+  await ctx.api
+    .sendMessage(chatId, st(lang, 'tg.group_anon_admin_hint'), {
+      ...(typeof threadId === 'number' ? { message_thread_id: threadId } : {}),
+      ...(ctx.message?.message_id ? { reply_parameters: { message_id: ctx.message.message_id } } : {}),
+    })
+    .catch(() => {});
+}
+
+async function sendGroupWelcomeOnce(ctx: Context, chatId: number, lang: ServerLang): Promise<void> {
+  const now = Date.now();
+  const prev = recentGroupWelcomeSentAt.get(chatId) || 0;
+  if (now - prev < GROUP_WELCOME_DEDUP_MS) {
+    return;
+  }
+  recentGroupWelcomeSentAt.set(chatId, now);
+  await ctx.api.sendMessage(chatId, st(lang, 'tg.group_bot_added_welcome')).catch(() => {});
+}
+
 export async function handleMyChatMemberUpdate(ctx: Context): Promise<void> {
   const upd = (ctx as any).myChatMember;
   if (!upd) return;
   const chat = upd.chat || ctx.chat;
-  if (!isGroupChatType(chat?.type)) return;
+  if (!chat?.id || !isGroupChatType(chat?.type)) return;
 
   const oldStatus = String(upd.old_chat_member?.status || '');
   const newStatus = String(upd.new_chat_member?.status || '');
@@ -600,14 +659,297 @@ export async function handleMyChatMemberUpdate(ctx: Context): Promise<void> {
 
   if (wasInChat || !isNowInChat) return;
 
-  const lang = guessLangFromTelegramUser(upd.from || ctx.from);
-  await ctx.api.sendMessage(chat.id, st(lang, 'tg.group_bot_added_welcome')).catch(() => {});
+  const lang = guessGroupContextLang({ from: upd.from || ctx.from, chat });
+  await sendGroupWelcomeOnce(ctx, Number(chat.id), lang);
+}
+
+export async function handleGroupNewChatMembers(ctx: Context): Promise<void> {
+  const chat = ctx.chat;
+  const msg: any = ctx.message;
+  if (!chat?.id || !msg || !isGroupChatType(chat?.type)) return;
+  const members: any[] = Array.isArray(msg.new_chat_members) ? msg.new_chat_members : [];
+  if (members.length === 0) return;
+
+  const botInfo = await resolveBotIdentity(ctx);
+  const botAdded = members.some((m) => {
+    if (!m) return false;
+    if (typeof botInfo.id === 'number' && Number.isFinite(botInfo.id) && Number(m.id) === botInfo.id) {
+      return true;
+    }
+    if (
+      botInfo.username &&
+      m.is_bot &&
+      String(m.username || '').trim().replace(/^@/, '').toLowerCase() === botInfo.username.toLowerCase()
+    ) {
+      return true;
+    }
+    return false;
+  });
+
+  if (!botAdded) return;
+  const lang = guessGroupContextLang(ctx);
+  await sendGroupWelcomeOnce(ctx, Number(chat.id), lang);
+}
+
+export async function handleGroupChatCreated(ctx: Context): Promise<void> {
+  const chat = ctx.chat;
+  if (!chat?.id || !isGroupChatType(chat?.type)) return;
+  const lang = guessGroupContextLang(ctx);
+  await sendGroupWelcomeOnce(ctx, Number(chat.id), lang);
+}
+
+interface GroupLinkTreeNode {
+  idx: number;
+  roomId: string;
+  title: string;
+  path: string;
+  canEdit: boolean;
+  isInbox: boolean;
+  isVirtual: boolean;
+  childIndices: number[];
+}
+
+interface GroupLinkTreeState {
+  nodes: GroupLinkTreeNode[];
+  rootIdx: number;
+  navStack: number[];
+  page: number;
+  mode: 'browse' | 'confirm' | 'awaiting_new_room_name';
+  selectedIdx: number | null;
+}
+
+async function buildGroupLinkTree(
+  userId: string,
+  userLang: ServerLang
+): Promise<GroupLinkTreeState | null> {
+  const rooms = await getUserRooms(userId);
+  const supabase = getSupabaseAdmin();
+
+  let ownRootRow: { id: string; title: string | null } | null = null;
+  try {
+    const res = await supabase
+      .from('rooms')
+      .select('id, title')
+      .is('parent_card_id', null)
+      .eq('owner_id', userId)
+      .order('created_at', { ascending: true })
+      .limit(1)
+      .maybeSingle();
+    if (res?.data?.id) {
+      ownRootRow = {
+        id: String(res.data.id),
+        title: typeof res.data.title === 'string' ? res.data.title : null,
+      };
+    }
+  } catch {
+    // Non-critical fallback to virtual root if rooms table is unavailable
+  }
+
+  const parentCardIds = Array.from(
+    new Set(rooms.map((r) => r.parentCardId).filter((id): id is string => Boolean(id)))
+  );
+  const cardToParentRoom = new Map<string, string>();
+  if (parentCardIds.length > 0) {
+    try {
+      const { data: cardRows } = await supabase
+        .from('cards')
+        .select('id, room_id')
+        .in('id', parentCardIds);
+      if (Array.isArray(cardRows)) {
+        for (const row of cardRows) {
+          if (row?.id && row?.room_id) {
+            cardToParentRoom.set(String(row.id), String(row.room_id));
+          }
+        }
+      }
+    } catch {
+      // Non-critical
+    }
+  }
+
+  const ownRootFromRpc = ownRootRow ? rooms.find((r) => r.roomId === ownRootRow!.id) : null;
+  const rootTitle =
+    (ownRootRow?.title || ownRootFromRpc?.title || '').trim() || st(userLang, 'tg.root_title');
+  const rootCanEdit = ownRootRow ? (ownRootFromRpc ? ownRootFromRpc.canEdit : true) : false;
+
+  const nodes: GroupLinkTreeNode[] = [
+    {
+      idx: 0,
+      roomId: ownRootRow?.id || '__root__',
+      title: rootTitle,
+      path: rootTitle,
+      canEdit: rootCanEdit,
+      isInbox: false,
+      isVirtual: !ownRootRow,
+      childIndices: [],
+    },
+  ];
+
+  const roomIdToIdx = new Map<string, number>();
+  if (ownRootRow) {
+    roomIdToIdx.set(ownRootRow.id, 0);
+  }
+
+  const sortedRooms = [...rooms]
+    .filter((r) => !ownRootRow || r.roomId !== ownRootRow.id)
+    .sort((a, b) => {
+      if (a.isInbox !== b.isInbox) return a.isInbox ? 1 : -1;
+      if (a.isFavorite !== b.isFavorite) return a.isFavorite ? -1 : 1;
+      return (b.updatedAt || '').localeCompare(a.updatedAt || '');
+    });
+
+  for (const r of sortedRooms) {
+    if (roomIdToIdx.has(r.roomId)) continue;
+    const idx = nodes.length;
+    roomIdToIdx.set(r.roomId, idx);
+    nodes.push({
+      idx,
+      roomId: r.roomId,
+      title: r.isInbox ? st(userLang, 'tg.inbox_title') : r.title,
+      path: r.isInbox ? st(userLang, 'tg.inbox_title') : r.path,
+      canEdit: r.canEdit,
+      isInbox: r.isInbox,
+      isVirtual: false,
+      childIndices: [],
+    });
+  }
+
+  for (const r of sortedRooms) {
+    const idx = roomIdToIdx.get(r.roomId);
+    if (idx === undefined) continue;
+    const parentRoomId = r.parentCardId ? cardToParentRoom.get(r.parentCardId) || null : null;
+    const parentIdx = parentRoomId && roomIdToIdx.has(parentRoomId) ? roomIdToIdx.get(parentRoomId)! : 0;
+    const targetParentIdx = parentIdx === idx ? 0 : parentIdx;
+    nodes[targetParentIdx].childIndices.push(idx);
+  }
+
+  const subtreeCache = new Map<number, boolean>();
+  const visiting = new Set<number>();
+  const hasEditableSubtree = (idx: number): boolean => {
+    if (subtreeCache.has(idx)) return subtreeCache.get(idx)!;
+    const node = nodes[idx];
+    if (!node || visiting.has(idx)) return false;
+    visiting.add(idx);
+    let result = Boolean(node.canEdit && !node.isVirtual);
+    if (!result) {
+      for (const childIdx of node.childIndices) {
+        if (hasEditableSubtree(childIdx)) {
+          result = true;
+          break;
+        }
+      }
+    }
+    visiting.delete(idx);
+    subtreeCache.set(idx, result);
+    return result;
+  };
+
+  if (!hasEditableSubtree(0)) {
+    return null;
+  }
+
+  for (const node of nodes) {
+    node.childIndices = node.childIndices.filter((childIdx) => hasEditableSubtree(childIdx));
+  }
+
+  return {
+    nodes,
+    rootIdx: 0,
+    navStack: [0],
+    page: 0,
+    mode: 'browse',
+    selectedIdx: null,
+  };
+}
+
+function getTreeNodeBreadcrumb(tree: GroupLinkTreeState): string {
+  const names = tree.navStack
+    .map((idx) => tree.nodes[idx]?.title)
+    .filter((t): t is string => Boolean(t && t.trim()));
+  return names.join(' › ') || tree.nodes[tree.rootIdx]?.title || '';
+}
+
+function renderGroupLinkBrowseView(
+  tree: GroupLinkTreeState,
+  userLang: ServerLang
+): { html: string; kb: InlineKeyboard } {
+  const currentIdx = tree.navStack[tree.navStack.length - 1] ?? tree.rootIdx;
+  const currentNode = tree.nodes[currentIdx] ?? tree.nodes[tree.rootIdx];
+  const breadcrumb = getTreeNodeBreadcrumb(tree);
+  const isRootLevel = tree.navStack.length <= 1;
+
+  const html = st(
+    userLang,
+    isRootLevel ? 'tg.group_link_tree_root_prompt' : 'tg.group_link_tree_folder_prompt',
+    { path: escapeTelegramHtml(breadcrumb) }
+  );
+
+  const kb = new InlineKeyboard();
+  if (currentNode.canEdit && !currentNode.isVirtual) {
+    kb.text(
+      truncateButtonLabel(
+        st(userLang, 'tg.btn_group_link_select_this', { room: currentNode.title }),
+        46
+      ),
+      `glink_pick:${currentNode.idx}`
+    ).row();
+  }
+
+  const totalChildren = currentNode.childIndices.length;
+  const totalPages = Math.max(1, Math.ceil(totalChildren / GROUP_LINK_PAGE_SIZE));
+  const safePage = Math.max(0, Math.min(tree.page || 0, totalPages - 1));
+  const sliceStart = safePage * GROUP_LINK_PAGE_SIZE;
+  const visibleChildren = currentNode.childIndices.slice(
+    sliceStart,
+    sliceStart + GROUP_LINK_PAGE_SIZE
+  );
+
+  for (const childIdx of visibleChildren) {
+    const child = tree.nodes[childIdx];
+    if (!child) continue;
+    kb.text(
+      truncateButtonLabel(st(userLang, 'tg.btn_group_link_folder', { room: child.title }), 46),
+      `glink_nav:${child.idx}`
+    ).row();
+  }
+
+  if (totalPages > 1) {
+    if (safePage > 0) {
+      kb.text(
+        st(userLang, 'tg.btn_group_link_prev_page', { page: `${safePage}/${totalPages}` }),
+        `glink_pg:${safePage - 1}`
+      );
+    }
+    if (safePage < totalPages - 1) {
+      kb.text(
+        st(userLang, 'tg.btn_group_link_next_page', { page: `${safePage + 2}/${totalPages}` }),
+        `glink_pg:${safePage + 1}`
+      );
+    }
+    kb.row();
+  }
+
+  if (currentNode.canEdit && !currentNode.isVirtual) {
+    kb.text(st(userLang, 'tg.btn_group_link_new_room'), 'glink_new').row();
+  }
+
+  if (tree.navStack.length > 1) {
+    kb.text(st(userLang, 'tg.btn_group_link_back'), 'glink_back');
+  }
+  kb.text(st(userLang, 'tg.btn_group_link_cancel'), 'glink_cancel');
+
+  return { html, kb };
 }
 
 export async function handleGroupLinkCommand(ctx: Context): Promise<void> {
   const chatId = ctx.chat?.id;
   const tgUserId = ctx.from?.id;
   if (!chatId || !tgUserId || !isGroupChatType(ctx.chat?.type)) return;
+
+  if (isAnonymousGroupAdmin(ctx)) {
+    await replyAnonymousAdminHint(ctx);
+    return;
+  }
 
   const threadId = getEffectiveThreadId(ctx.chat, ctx.message);
   const guessLang = guessLangFromTelegramUser(ctx.from);
@@ -631,17 +973,9 @@ export async function handleGroupLinkCommand(ctx: Context): Promise<void> {
   }
 
   const userLang = await getUserLang(acc.user_id);
-  const rooms = await getUserRooms(acc.user_id);
-  const editableRooms = rooms
-    .filter((r) => r.canEdit)
-    .sort((a, b) => {
-      if (a.isInbox !== b.isInbox) return a.isInbox ? 1 : -1;
-      if (a.isFavorite !== b.isFavorite) return a.isFavorite ? -1 : 1;
-      return (b.updatedAt || '').localeCompare(a.updatedAt || '');
-    })
-    .slice(0, 10);
+  const tree = await buildGroupLinkTree(acc.user_id, userLang);
 
-  if (editableRooms.length === 0) {
+  if (!tree) {
     await sendGroupPrivateReply({
       api: ctx.api,
       chatId,
@@ -656,13 +990,7 @@ export async function handleGroupLinkCommand(ctx: Context): Promise<void> {
     return;
   }
 
-  const kb = new InlineKeyboard();
-  editableRooms.forEach((r, idx) => {
-    const label = r.isInbox ? st(userLang, 'tg.inbox_title') : r.path;
-    kb.text(truncateButtonLabel(label, 46), `glink_pick:${idx}`).row();
-  });
-  kb.text(st(userLang, 'tg.btn_group_link_cancel'), 'glink_cancel');
-
+  const { html, kb } = renderGroupLinkBrowseView(tree, userLang);
   const delivery = await sendGroupPrivateReply({
     api: ctx.api,
     chatId,
@@ -670,7 +998,8 @@ export async function handleGroupLinkCommand(ctx: Context): Promise<void> {
     tgUserId,
     isLinkedUser: true,
     lang: userLang,
-    text: st(userLang, 'tg.group_link_pick_prompt'),
+    text: html,
+    parseMode: 'HTML',
     replyMarkup: kb,
     botUsername: botInfo.username,
     replyToMessageId: ctx.message?.message_id ?? null,
@@ -689,12 +1018,8 @@ export async function handleGroupLinkCommand(ctx: Context): Promise<void> {
         isForum: Boolean((ctx.chat as any)?.is_forum),
         groupTitle: getGroupTitleFromChat(ctx.chat),
         isEphemeral: delivery.delivery === 'ephemeral',
-        rooms: editableRooms.map((r) => ({
-          roomId: r.roomId,
-          title: r.title,
-          path: r.isInbox ? st(userLang, 'tg.inbox_title') : r.path,
-        })),
-        selectedRoom: null,
+        mode: 'browse',
+        tree,
       },
     });
   }
@@ -702,17 +1027,14 @@ export async function handleGroupLinkCommand(ctx: Context): Promise<void> {
 
 export async function handleGroupLinkCallback(
   ctx: Context,
-  action: 'pick' | 'confirm' | 'cancel',
-  pickIdx?: number
+  action: 'nav' | 'page' | 'pick' | 'back' | 'new' | 'confirm' | 'cancel',
+  argIdx?: number
 ): Promise<void> {
   const tgUserId = ctx.from?.id;
-  const cbMsg: any = ctx.callbackQuery?.message;
-  const mapChatId = cbMsg?.chat?.id ?? ctx.chat?.id ?? tgUserId;
-  const msgId = cbMsg?.message_id ?? (ctx.callbackQuery as any)?.ephemeral_message_id ?? 0;
-  const isEphemeral = Boolean(cbMsg?.is_ephemeral || (ctx.callbackQuery as any)?.ephemeral_message_id);
+  const target = getCallbackPrivateTarget(ctx);
   const guessLang = guessLangFromTelegramUser(ctx.from);
 
-  if (!tgUserId || !mapChatId || !msgId) {
+  if (!tgUserId || !target) {
     await ctx.answerCallbackQuery();
     return;
   }
@@ -724,12 +1046,17 @@ export async function handleGroupLinkCallback(
   }
 
   const userLang = await getUserLang(acc.user_id);
-  const mapRow = await loadGroupMessageMap(mapChatId, msgId);
+  const mapRow = await loadGroupMessageMap(target.mapChatId, target.msgId);
   if (!mapRow || mapRow.entity_type !== 'group_link' || isMapRowExpired(mapRow)) {
     await ctx.answerCallbackQuery({ text: st(userLang, 'tg.group_link_expired'), show_alert: true });
-    if (!isEphemeral) {
-      await ctx.editMessageReplyMarkup({ reply_markup: undefined }).catch(() => {});
-    }
+    await dismissCallbackPrivateMessage({
+      ctx,
+      chatId: target.mapChatId,
+      receiverUserId: tgUserId,
+      messageId: target.msgId,
+      isEphemeral: target.isEphemeral,
+      fallbackText: st(userLang, 'tg.group_link_expired'),
+    });
     return;
   }
 
@@ -742,82 +1069,193 @@ export async function handleGroupLinkCallback(
   }
 
   const payload = (mapRow.payload && typeof mapRow.payload === 'object' ? mapRow.payload : {}) as Record<string, any>;
-  const roomsList: Array<{ roomId: string; title: string; path: string }> = Array.isArray(payload.rooms)
-    ? payload.rooms
-    : [];
-  const groupChatId = Number(payload.groupChatId || mapChatId);
+  const isEphemeral = target.isEphemeral || Boolean(payload.isEphemeral);
+  const groupChatId = Number(payload.groupChatId || target.mapChatId);
   const threadId =
     typeof payload.threadId === 'number' && Number.isFinite(payload.threadId)
       ? payload.threadId
       : null;
 
-  const updateMenuMessage = async (text: string, kb?: InlineKeyboard) => {
-    if (isEphemeral || payload.isEphemeral) {
-      const ok = await editEphemeralMessageTextSafe({
-        chatId: mapChatId,
-        receiverUserId: tgUserId,
-        ephemeralMessageId: msgId,
-        text,
-        replyMarkup: kb ?? null,
-      });
-      if (ok) return;
-    }
-    await ctx.editMessageText(text, { reply_markup: kb }).catch(() => {});
+  const tree: GroupLinkTreeState | null =
+    payload.tree && Array.isArray(payload.tree.nodes)
+      ? (payload.tree as GroupLinkTreeState)
+      : null;
+
+  const persistTreeState = async (
+    nextTree: GroupLinkTreeState,
+    messageIdToSave = target.msgId,
+    extraPayload?: Record<string, any>
+  ) => {
+    await saveGroupMessageMap({
+      chatId: target.mapChatId,
+      messageId: messageIdToSave,
+      userId: acc.user_id,
+      entityType: 'group_link',
+      expiresAt: new Date(Date.now() + GROUP_LINK_TTL_MS).toISOString(),
+      payload: {
+        ...payload,
+        ...extraPayload,
+        mode: nextTree.mode,
+        tree: nextTree,
+      },
+    });
   };
 
-  const closeMenuMessage = async (fallbackText: string) => {
-    if (isEphemeral || payload.isEphemeral) {
-      const deleted = await deleteEphemeralMessageSafe({
-        chatId: mapChatId,
-        receiverUserId: tgUserId,
-        ephemeralMessageId: msgId,
-      });
-      if (deleted) return;
-      await editEphemeralMessageTextSafe({
-        chatId: mapChatId,
-        receiverUserId: tgUserId,
-        ephemeralMessageId: msgId,
-        text: fallbackText,
-        replyMarkup: null,
-      });
-      return;
+  const applyUpdateAndSyncMap = async (
+    nextTree: GroupLinkTreeState,
+    text: string,
+    kb: InlineKeyboard,
+    parseMode?: 'HTML',
+    extraPayload?: Record<string, any>
+  ) => {
+    const upd = await updateCallbackPrivateMessage({
+      ctx,
+      chatId: target.mapChatId,
+      receiverUserId: tgUserId,
+      messageId: target.msgId,
+      isEphemeral,
+      text,
+      parseMode,
+      replyMarkup: kb,
+      threadId,
+    });
+    const finalMsgId = upd.messageId || target.msgId;
+    if (finalMsgId !== target.msgId) {
+      await deleteGroupMessageMap(target.mapChatId, target.msgId);
     }
-    await ctx.editMessageText(fallbackText, { reply_markup: undefined }).catch(() => {});
+    await persistTreeState(nextTree, finalMsgId, extraPayload);
   };
 
   if (action === 'cancel') {
-    await deleteGroupMessageMap(mapChatId, msgId);
-    await ctx.answerCallbackQuery({ text: st(userLang, 'tg.group_link_canceled') });
-    await closeMenuMessage(st(userLang, 'tg.group_link_canceled'));
+    await deleteGroupMessageMap(target.mapChatId, target.msgId);
+    await ctx.answerCallbackQuery({ text: st(userLang, 'tg.choice_canceled') });
+    await dismissCallbackPrivateMessage({
+      ctx,
+      chatId: target.mapChatId,
+      receiverUserId: tgUserId,
+      messageId: target.msgId,
+      isEphemeral,
+      fallbackText: st(userLang, 'tg.choice_canceled'),
+      threadId,
+    });
+    return;
+  }
+
+  if (!tree) {
+    await ctx.answerCallbackQuery({ text: st(userLang, 'tg.group_link_expired'), show_alert: true });
+    return;
+  }
+
+  if (action === 'nav') {
+    const nextIdx = typeof argIdx === 'number' ? argIdx : -1;
+    const node = tree.nodes[nextIdx];
+    if (!node) {
+      await ctx.answerCallbackQuery({ text: st(userLang, 'tg.group_link_expired'), show_alert: true });
+      return;
+    }
+    const baseStack = Array.isArray(tree.navStack) && tree.navStack.length > 0 ? tree.navStack : [tree.rootIdx];
+    const nextStack = baseStack[baseStack.length - 1] === nextIdx ? baseStack : [...baseStack, nextIdx];
+    const nextTree: GroupLinkTreeState = {
+      ...tree,
+      navStack: nextStack,
+      page: 0,
+      mode: 'browse',
+      selectedIdx: null,
+    };
+    const { html, kb } = renderGroupLinkBrowseView(nextTree, userLang);
+    await ctx.answerCallbackQuery();
+    await applyUpdateAndSyncMap(nextTree, html, kb, 'HTML');
+    return;
+  }
+
+  if (action === 'page') {
+    const nextPage = typeof argIdx === 'number' && argIdx >= 0 ? argIdx : 0;
+    const nextTree: GroupLinkTreeState = {
+      ...tree,
+      page: nextPage,
+      mode: 'browse',
+    };
+    const { html, kb } = renderGroupLinkBrowseView(nextTree, userLang);
+    await ctx.answerCallbackQuery();
+    await applyUpdateAndSyncMap(nextTree, html, kb, 'HTML');
+    return;
+  }
+
+  if (action === 'back') {
+    const nextTree: GroupLinkTreeState = { ...tree };
+    if (tree.mode === 'confirm' || tree.mode === 'awaiting_new_room_name') {
+      nextTree.mode = 'browse';
+      nextTree.selectedIdx = null;
+    } else if (Array.isArray(tree.navStack) && tree.navStack.length > 1) {
+      nextTree.navStack = tree.navStack.slice(0, -1);
+      nextTree.page = 0;
+      nextTree.mode = 'browse';
+      nextTree.selectedIdx = null;
+    }
+    const { html, kb } = renderGroupLinkBrowseView(nextTree, userLang);
+    await ctx.answerCallbackQuery();
+    await applyUpdateAndSyncMap(nextTree, html, kb, 'HTML', { parentRoomId: null });
+    return;
+  }
+
+  if (action === 'new') {
+    const currentIdx = tree.navStack[tree.navStack.length - 1] ?? tree.rootIdx;
+    const parentNode = tree.nodes[currentIdx];
+    if (!parentNode || parentNode.isVirtual || !parentNode.canEdit || !isValidUuid(parentNode.roomId)) {
+      await ctx.answerCallbackQuery({ text: st(userLang, 'tg.group_link_no_edit_room'), show_alert: true });
+      return;
+    }
+    const botInfo = await resolveBotIdentity(ctx);
+    const botLabel = botInfo.username || 'bot';
+    const nextTree: GroupLinkTreeState = {
+      ...tree,
+      mode: 'awaiting_new_room_name',
+      selectedIdx: currentIdx,
+    };
+    const kb = new InlineKeyboard()
+      .text(st(userLang, 'tg.btn_group_link_back'), 'glink_back')
+      .text(st(userLang, 'tg.btn_group_link_cancel'), 'glink_cancel');
+    await ctx.answerCallbackQuery();
+    await applyUpdateAndSyncMap(
+      nextTree,
+      st(userLang, 'tg.group_link_new_room_prompt', {
+        parent: escapeTelegramHtml(parentNode.title),
+        bot: escapeTelegramHtml(botLabel),
+      }),
+      kb,
+      'HTML',
+      { parentRoomId: parentNode.roomId, parentRoomTitle: parentNode.title }
+    );
     return;
   }
 
   if (action === 'pick') {
-    const idx = typeof pickIdx === 'number' ? pickIdx : -1;
-    const chosen = roomsList[idx];
-    if (!chosen || !isValidUuid(chosen.roomId)) {
+    const idx = typeof argIdx === 'number' ? argIdx : -1;
+    const chosen = tree.nodes[idx];
+    if (!chosen || chosen.isVirtual || !isValidUuid(chosen.roomId)) {
       await ctx.answerCallbackQuery({ text: st(userLang, 'tg.group_link_expired'), show_alert: true });
+      return;
+    }
+    if (!chosen.canEdit) {
+      await ctx.answerCallbackQuery({ text: st(userLang, 'tg.group_link_no_edit_room'), show_alert: true });
       return;
     }
 
     const kb = new InlineKeyboard()
       .text(st(userLang, 'tg.btn_group_link_confirm'), 'glink_confirm')
+      .row()
+      .text(st(userLang, 'tg.btn_group_link_back'), 'glink_back')
       .text(st(userLang, 'tg.btn_group_link_cancel'), 'glink_cancel');
 
-    await saveGroupMessageMap({
-      chatId: mapChatId,
-      messageId: msgId,
-      userId: acc.user_id,
-      entityType: 'group_link',
-      expiresAt: mapRow.expires_at || new Date(Date.now() + GROUP_LINK_TTL_MS).toISOString(),
-      payload: {
-        ...payload,
-        selectedRoom: chosen,
-      },
-    });
+    const nextTree: GroupLinkTreeState = {
+      ...tree,
+      mode: 'confirm',
+      selectedIdx: idx,
+    };
 
     await ctx.answerCallbackQuery();
-    await updateMenuMessage(
+    await applyUpdateAndSyncMap(
+      nextTree,
       st(userLang, 'tg.group_link_confirm_warning', { room: chosen.path || chosen.title }),
       kb
     );
@@ -825,8 +1263,9 @@ export async function handleGroupLinkCallback(
   }
 
   // action === 'confirm'
-  const selectedRoom = payload.selectedRoom as { roomId: string; title: string; path: string } | null;
-  if (!selectedRoom || !isValidUuid(selectedRoom.roomId)) {
+  const selectedIdx = typeof tree.selectedIdx === 'number' ? tree.selectedIdx : -1;
+  const selectedRoom = tree.nodes[selectedIdx] || null;
+  if (!selectedRoom || selectedRoom.isVirtual || !isValidUuid(selectedRoom.roomId)) {
     await ctx.answerCallbackQuery({ text: st(userLang, 'tg.group_link_expired'), show_alert: true });
     return;
   }
@@ -837,9 +1276,17 @@ export async function handleGroupLinkCallback(
     uid: acc.user_id,
   });
   if (canEdit !== true) {
-    await deleteGroupMessageMap(mapChatId, msgId);
+    await deleteGroupMessageMap(target.mapChatId, target.msgId);
     await ctx.answerCallbackQuery({ text: st(userLang, 'tg.group_link_no_edit_room'), show_alert: true });
-    await closeMenuMessage(st(userLang, 'tg.group_link_no_edit_room'));
+    await dismissCallbackPrivateMessage({
+      ctx,
+      chatId: target.mapChatId,
+      receiverUserId: tgUserId,
+      messageId: target.msgId,
+      isEphemeral,
+      fallbackText: st(userLang, 'tg.group_link_no_edit_room'),
+      threadId,
+    });
     return;
   }
 
@@ -852,12 +1299,20 @@ export async function handleGroupLinkCallback(
     linkedBy: acc.user_id,
   });
 
-  await deleteGroupMessageMap(mapChatId, msgId);
+  await deleteGroupMessageMap(target.mapChatId, target.msgId);
   const doneHtml = st(userLang, 'tg.group_link_done_public', {
     room: escapeTelegramHtml(selectedRoom.path || selectedRoom.title),
   });
   await ctx.answerCallbackQuery();
-  await closeMenuMessage(`✅ ${selectedRoom.path || selectedRoom.title}`);
+  await dismissCallbackPrivateMessage({
+    ctx,
+    chatId: target.mapChatId,
+    receiverUserId: tgUserId,
+    messageId: target.msgId,
+    isEphemeral,
+    fallbackText: `✅ ${selectedRoom.path || selectedRoom.title}`,
+    threadId,
+  });
 
   const openMarkup = buildPublicGroupReplyMarkup({
     roomId: selectedRoom.roomId,
@@ -893,6 +1348,11 @@ export async function handleGroupUnlinkCommand(ctx: Context): Promise<void> {
   const chatId = ctx.chat?.id;
   const tgUserId = ctx.from?.id;
   if (!chatId || !tgUserId || !isGroupChatType(ctx.chat?.type)) return;
+
+  if (isAnonymousGroupAdmin(ctx)) {
+    await replyAnonymousAdminHint(ctx);
+    return;
+  }
 
   const threadId = getEffectiveThreadId(ctx.chat, ctx.message);
   const guessLang = guessLangFromTelegramUser(ctx.from);
@@ -1084,17 +1544,19 @@ export async function handleGroupAccessRequestCallback(
   await ctx.answerCallbackQuery({ text: sentText });
   if (mapChatId && msgId) {
     await deleteGroupMessageMap(mapChatId, msgId);
-    if (isEphemeral) {
-      await editEphemeralMessageTextSafe({
-        chatId: mapChatId,
-        receiverUserId: tgUserId,
-        ephemeralMessageId: msgId,
-        text: sentText,
-        replyMarkup: null,
-      });
-    } else {
-      await ctx.editMessageText(sentText, { reply_markup: undefined }).catch(() => {});
-    }
+    await updateCallbackPrivateMessage({
+      ctx,
+      chatId: mapChatId,
+      receiverUserId: tgUserId,
+      messageId: msgId,
+      isEphemeral,
+      text: sentText,
+      replyMarkup: null,
+      threadId:
+        typeof mapRow?.payload?.threadId === 'number' && Number.isFinite(mapRow.payload.threadId)
+          ? mapRow.payload.threadId
+          : null,
+    });
   }
 }
 
@@ -1268,6 +1730,300 @@ function buildGroupTasksKeyboard(tasks: Array<{ title: string; kind: string; ite
   return kb;
 }
 
+async function findPendingNewRoomLinkMap(params: {
+  userId: string;
+  groupChatId: number;
+  threadId: number | null;
+  replyToMessageId?: number | null;
+}): Promise<Record<string, any> | null> {
+  if (typeof params.replyToMessageId === 'number' && Number.isFinite(params.replyToMessageId)) {
+    const direct = await loadGroupMessageMap(params.groupChatId, params.replyToMessageId);
+    if (
+      direct &&
+      direct.entity_type === 'group_link' &&
+      !isMapRowExpired(direct) &&
+      direct.payload?.mode === 'awaiting_new_room_name' &&
+      (!direct.user_id || direct.user_id === params.userId)
+    ) {
+      return direct;
+    }
+  }
+
+  try {
+    const supabase = getSupabaseAdmin();
+    const { data, error } = await supabase
+      .from('tg_message_map')
+      .select('*')
+      .eq('user_id', params.userId)
+      .eq('entity_type', 'group_link')
+      .limit(20);
+    if (error || !data) return null;
+    const rows: Array<Record<string, any>> = Array.isArray(data) ? data : [data];
+    const matching = rows.filter((row) => {
+      if (!row || row.entity_type !== 'group_link' || isMapRowExpired(row)) return false;
+      const p = row.payload;
+      if (!p || p.mode !== 'awaiting_new_room_name') return false;
+      if (Number(p.groupChatId) !== params.groupChatId) return false;
+      const rowTid = typeof p.threadId === 'number' && Number.isFinite(p.threadId) ? p.threadId : null;
+      return rowTid === (params.threadId ?? null);
+    });
+    if (matching.length === 0) return null;
+    matching.sort((a, b) => String(b.expires_at || '').localeCompare(String(a.expires_at || '')));
+    return matching[0];
+  } catch {
+    return null;
+  }
+}
+
+async function completeGroupNewRoomCreation(params: {
+  ctx: Context;
+  userId: string;
+  tgUserId: number;
+  userLang: ServerLang;
+  groupChatId: number;
+  threadId: number | null;
+  botUsername: string | null;
+  mapRow: Record<string, any>;
+  desiredTitle: string;
+  fromDmReply?: boolean;
+}): Promise<void> {
+  const {
+    ctx,
+    userId,
+    tgUserId,
+    userLang,
+    groupChatId,
+    threadId,
+    botUsername,
+    mapRow,
+    desiredTitle,
+    fromDmReply,
+  } = params;
+
+  const payload = (mapRow.payload && typeof mapRow.payload === 'object' ? mapRow.payload : {}) as Record<string, any>;
+  const tree = payload.tree as GroupLinkTreeState | undefined;
+  const parentIdx = typeof tree?.selectedIdx === 'number' ? tree.selectedIdx : -1;
+  const parentNode = tree?.nodes?.[parentIdx] || null;
+  const parentRoomId =
+    (typeof payload.parentRoomId === 'string' && isValidUuid(payload.parentRoomId)
+      ? payload.parentRoomId
+      : null) ||
+    (parentNode && !parentNode.isVirtual && isValidUuid(parentNode.roomId) ? parentNode.roomId : null);
+
+  const mapChatId = Number(mapRow.chat_id || groupChatId);
+  const mapMsgId = Number(mapRow.message_id || 0);
+
+  if (!parentRoomId) {
+    if (mapMsgId) await deleteGroupMessageMap(mapChatId, mapMsgId);
+    await ctx.api.sendMessage(
+      fromDmReply ? tgUserId : groupChatId,
+      st(userLang, 'tg.group_link_expired')
+    ).catch(() => {});
+    return;
+  }
+
+  const supabase = getSupabaseAdmin();
+  const { data: canEdit } = await supabase.rpc('user_can_edit_room', {
+    target_room_id: parentRoomId,
+    uid: userId,
+  });
+  if (canEdit !== true) {
+    if (mapMsgId) await deleteGroupMessageMap(mapChatId, mapMsgId);
+    if (fromDmReply) {
+      await ctx.reply(st(userLang, 'tg.group_link_no_edit_room')).catch(() => {});
+    } else {
+      await sendGroupPrivateReply({
+        api: ctx.api,
+        chatId: groupChatId,
+        threadId,
+        tgUserId,
+        isLinkedUser: true,
+        lang: userLang,
+        text: st(userLang, 'tg.group_link_no_edit_room'),
+        botUsername,
+        replyToMessageId: ctx.message?.message_id ?? null,
+      });
+    }
+    return;
+  }
+
+  const cleanTitle = desiredTitle.replace(/\s+/g, ' ').trim().slice(0, 120);
+  let finalTitle = cleanTitle;
+  try {
+    const { data: uniqueTitle } = await supabase.rpc('next_available_card_title', {
+      target_room_id: parentRoomId,
+      desired_title: cleanTitle,
+      exclude_card_id: null,
+    });
+    if (typeof uniqueTitle === 'string' && uniqueTitle.trim()) {
+      finalTitle = uniqueTitle.trim();
+    }
+  } catch {
+    // Non-critical fallback to cleanTitle
+  }
+
+  let newRoomId: string | null = null;
+  try {
+    const pos = await getNextRightmostCardPosition(supabase, parentRoomId);
+    const { data: newCard, error: cardErr } = await supabase
+      .from('cards')
+      .insert({
+        room_id: parentRoomId,
+        title: finalTitle,
+        body: '',
+        pos_x: pos.x,
+        pos_y: pos.y,
+        width: 240,
+        height: 80,
+        type: 'note',
+        created_by: userId,
+      })
+      .select('id')
+      .single();
+
+    if (cardErr || !newCard?.id) {
+      throw new Error(cardErr?.message || 'Failed to insert room card');
+    }
+
+    const { data: childRoom, error: roomErr } = await supabase
+      .from('rooms')
+      .insert({
+        title: finalTitle,
+        parent_card_id: newCard.id,
+        owner_id: userId,
+        created_by: userId,
+      })
+      .select('id')
+      .single();
+
+    if (roomErr || !childRoom?.id) {
+      throw new Error(roomErr?.message || 'Failed to insert room');
+    }
+
+    await supabase
+      .from('cards')
+      .update({ child_room_id: childRoom.id })
+      .eq('id', newCard.id);
+
+    const logArgs = {
+      target_room_id: parentRoomId,
+      p_action_type: 'create',
+      target_card_id: newCard.id,
+      p_before_state: null,
+      p_after_state: null,
+      p_user_id: userId,
+    };
+    const { error: logErr } = await supabase.rpc('log_action', {
+      ...logArgs,
+      p_source: 'telegram',
+    });
+    if (logErr?.code === 'PGRST202') {
+      await supabase.rpc('log_action', logArgs);
+    }
+
+    newRoomId = String(childRoom.id);
+  } catch (err: any) {
+    console.warn('completeGroupNewRoomCreation error:', err?.message || err);
+    if (fromDmReply) {
+      await ctx.reply(st(userLang, 'tg.group_link_new_room_failed')).catch(() => {});
+    } else {
+      await sendGroupPrivateReply({
+        api: ctx.api,
+        chatId: groupChatId,
+        threadId,
+        tgUserId,
+        isLinkedUser: true,
+        lang: userLang,
+        text: st(userLang, 'tg.group_link_new_room_failed'),
+        botUsername,
+        replyToMessageId: ctx.message?.message_id ?? null,
+      });
+    }
+    return;
+  }
+
+  await upsertGroupBinding({
+    chatId: groupChatId,
+    threadId,
+    roomId: newRoomId,
+    title: payload.groupTitle ? String(payload.groupTitle) : getGroupTitleFromChat(ctx.chat),
+    isForum: Boolean(payload.isForum),
+    linkedBy: userId,
+  });
+
+  if (mapMsgId) {
+    await deleteGroupMessageMap(mapChatId, mapMsgId);
+    if (payload.isEphemeral) {
+      await deleteEphemeralMessageSafe({
+        chatId: mapChatId,
+        receiverUserId: tgUserId,
+        ephemeralMessageId: mapMsgId,
+      });
+    } else {
+      await ctx.api.deleteMessage(mapChatId, mapMsgId).catch(() => {});
+    }
+  }
+
+  const publicHtml = st(userLang, 'tg.group_link_new_room_created_public', {
+    room: escapeTelegramHtml(finalTitle),
+  });
+  const openMarkup = buildPublicGroupReplyMarkup({
+    roomId: newRoomId,
+    lang: userLang,
+  });
+
+  await ctx.api
+    .sendMessage(groupChatId, publicHtml, {
+      parse_mode: 'HTML',
+      ...(typeof threadId === 'number' ? { message_thread_id: threadId } : {}),
+      ...(openMarkup ? { reply_markup: openMarkup } : {}),
+    })
+    .catch(() => {});
+
+  if (fromDmReply) {
+    await ctx.reply(
+      st(userLang, 'tg.group_link_new_room_created_public', {
+        room: escapeTelegramHtml(finalTitle),
+      }),
+      {
+        parse_mode: 'HTML',
+        ...(openMarkup ? { reply_markup: openMarkup } : {}),
+      }
+    ).catch(() => {});
+  }
+}
+
+export async function handleGroupNewRoomFromDmReply(params: {
+  ctx: Context;
+  userId: string;
+  tgUserId: number;
+  userLang: ServerLang;
+  mapRow: Record<string, any>;
+  desiredTitle: string;
+}): Promise<void> {
+  const { ctx, userId, tgUserId, userLang, mapRow, desiredTitle } = params;
+  const payload = (mapRow.payload && typeof mapRow.payload === 'object' ? mapRow.payload : {}) as Record<string, any>;
+  const groupChatId = Number(payload.groupChatId || 0);
+  if (!groupChatId) return;
+  const threadId =
+    typeof payload.threadId === 'number' && Number.isFinite(payload.threadId)
+      ? payload.threadId
+      : null;
+  const botInfo = await resolveBotIdentity(ctx);
+  await completeGroupNewRoomCreation({
+    ctx,
+    userId,
+    tgUserId,
+    userLang,
+    groupChatId,
+    threadId,
+    botUsername: botInfo.username,
+    mapRow,
+    desiredTitle,
+    fromDmReply: true,
+  });
+}
+
 export async function handleGroupMessage(ctx: Context): Promise<void> {
   const msg: any = ctx.message;
   const chatId = ctx.chat?.id;
@@ -1320,6 +2076,11 @@ export async function handleGroupMessage(ctx: Context): Promise<void> {
     return;
   }
 
+  if (isAnonymousGroupAdmin(ctx)) {
+    await replyAnonymousAdminHint(ctx);
+    return;
+  }
+
   const guessLang = guessLangFromTelegramUser(ctx.from);
   const acc = await resolveTelegramAccountByTgId(tgUserId);
 
@@ -1358,6 +2119,63 @@ export async function handleGroupMessage(ctx: Context): Promise<void> {
   const rawBody = cmdInfo ? cmdInfo.args : String(msg.text || msg.caption || '');
   const cleanText = stripBotMentionFromText(rawBody, botInfo.username);
   const replyMsg: any = msg.reply_to_message || null;
+
+  // Handle pending `/link -> ➕ Create new room here` text entry BEFORE checking room binding
+  if (!command || command === 'link_new') {
+    const pendingNewRoomMap = await findPendingNewRoomLinkMap({
+      userId: acc.user_id,
+      groupChatId: chatId,
+      threadId,
+      replyToMessageId: replyMsg?.message_id ?? null,
+    });
+    if (pendingNewRoomMap) {
+      const desiredTitle = (command === 'link_new' ? cmdInfo?.args || '' : cleanText).trim();
+      if (!desiredTitle) {
+        await sendGroupPrivateReply({
+          api: ctx.api,
+          chatId,
+          threadId,
+          tgUserId,
+          isLinkedUser: true,
+          lang: userLang,
+          text: st(userLang, 'tg.group_link_new_room_empty', {
+            bot: escapeTelegramHtml(botInfo.username || 'bot'),
+          }),
+          parseMode: 'HTML',
+          botUsername: botInfo.username,
+          replyToMessageId: msg.message_id ?? null,
+        });
+        return;
+      }
+      await completeGroupNewRoomCreation({
+        ctx,
+        userId: acc.user_id,
+        tgUserId,
+        userLang,
+        groupChatId: chatId,
+        threadId,
+        botUsername: botInfo.username,
+        mapRow: pendingNewRoomMap,
+        desiredTitle,
+      });
+      return;
+    }
+    if (command === 'link_new') {
+      await sendGroupPrivateReply({
+        api: ctx.api,
+        chatId,
+        threadId,
+        tgUserId,
+        isLinkedUser: true,
+        lang: userLang,
+        text: st(userLang, 'tg.group_link_expired'),
+        botUsername: botInfo.username,
+        replyToMessageId: msg.message_id ?? null,
+      });
+      return;
+    }
+  }
+
   const replyIsToBot = Boolean(replyMsg && isReplyToBotMessage(msg, botInfo.username, botInfo.id));
   const hasOtherReply = Boolean(replyMsg && !replyIsToBot);
   const ownMediaDesc = extractTelegramMediaDescriptor(msg);

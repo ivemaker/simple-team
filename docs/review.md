@@ -1,6 +1,6 @@
-# SimpleTeam — архитектурный обзор (Этап 0–2, шаги 0.1–2.2, релиз 0.20.2)
+# SimpleTeam — архитектурный обзор (Этап 0–2, шаги 0.1–2.2, релиз 0.20.3)
 
-Актуальная версия клиента: `0.20.2` (`src/version.ts`).
+Актуальная версия клиента: `0.20.3` (`src/version.ts`).
 
 ## Стек
 
@@ -198,6 +198,11 @@
   - в `src/components/LoginView.tsx` добавлен режим «Забыли пароль?» с автоподстановкой введённого email, кнопкой возврата «Назад ко входу», вызовом `supabase.auth.resetPasswordForEmail(..., { redirectTo: window.location.origin })`, подтверждением об отправке и локализацией ошибок;
   - в `src/App.tsx` и `src/components/PasswordRecoveryModal.tsx` добавлен перехват события `PASSWORD_RECOVERY` и URL-параметров `type=recovery` (`hash` / `search`), модалка задания нового пароля (`supabase.auth.updateUser`), очистка recovery-параметров (`history.replaceState`) и тост-уведомление;
   - в `src/components/ProfileModal.tsx` добавлена сворачиваемая секция «Смена пароля» с проверкой текущего пароля через `supabase.auth.signInWithPassword` для `email`-провайдера, общая утилита `src/utils/passwordAuth.ts`, переводы `src/i18n/{ru,en}.json` и тесты `src/__tests__/passwordAuth.test.ts`.
+
+- **Патч `0.20.3` (иерархический `/link`, эфемерные кнопки, анонимный админ и приветствие в группах):**
+  - в `server/telegram/rawApi.ts` добавлены единые хелперы `updateCallbackPrivateMessage` и `dismissCallbackPrivateMessage` для Bot API 10.3–10.4 (`ephemeral_message_id ?? message_id`, `editEphemeralMessageText`, `deleteEphemeralMessage` и fallback `sendEphemeralMessageSafe(..., replaceCallbackQueryMessage: true)` / DM);
+  - в `server/telegram/groups.ts` и `server/telegram/bot.ts` `/link` переведён на дерево комнат от корня с пагинацией по 8 папок, навигацией `glink_nav:*` / `glink_back` / `glink_pg:*` и созданием новой комнаты (`glink_new` -> `awaiting_new_room_name` -> `@бот Название` / `/link_new Название` с созданием карточки, комнаты, `log_action` и автопривязкой в `tg_chats`);
+  - добавлено распознавание анонимного администратора (`1087968824` или `sender_chat.id === chat.id` с `from.is_bot`) и дублирующая отправка приветствия `/link` на `message:new_chat_members` и `message:group_chat_created` с дедупликацией по `chat_id` (`server/__tests__/telegramGroups.test.ts`).
 
 ## Сборка и проверка
 

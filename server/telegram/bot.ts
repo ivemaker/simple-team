@@ -61,14 +61,18 @@ import {
 } from './rawApi';
 import {
   handleGroupAccessRequestCallback,
+  handleGroupChatCreated,
   handleGroupLinkCallback,
   handleGroupLinkCommand,
   handleGroupMessage,
+  handleGroupNewChatMembers,
+  handleGroupNewRoomFromDmReply,
   handleGroupUnlinkCommand,
   handleMyChatMemberUpdate,
   isGroupChatType,
   mirrorGroupExchangeToAgentMessages,
   resetGroupRateLimitForTests,
+  resetGroupWelcomeDedupForTests,
 } from './groups';
 import {
   DIGEST_TIME_OPTIONS,
@@ -143,6 +147,7 @@ export function resetTelegramBotForTests(): void {
   botInitPromise = null;
   warnedMissingToken = false;
   resetGroupRateLimitForTests();
+  resetGroupWelcomeDedupForTests();
 }
 
 export function setTelegramBotApiTransformerForTests(transformer: Transformer | null): void {
@@ -1066,6 +1071,14 @@ function registerHandlers(bot: Bot): void {
     await handleMyChatMemberUpdate(ctx);
   });
 
+  bot.on('message:new_chat_members', async (ctx) => {
+    await handleGroupNewChatMembers(ctx);
+  });
+
+  bot.on('message:group_chat_created', async (ctx) => {
+    await handleGroupChatCreated(ctx);
+  });
+
   // /start command (both DM and group)
   bot.command('start', async (ctx) => {
     const guessLang = guessTelegramLang(ctx);
@@ -1172,10 +1185,16 @@ function registerHandlers(bot: Bot): void {
     });
   });
 
-  // /link command (groups/forums)
+  // /link & /link_new commands (groups/forums)
   bot.command('link', async (ctx) => {
     if (isGroupChatType(ctx.chat?.type)) {
       await handleGroupLinkCommand(ctx);
+    }
+  });
+
+  bot.command('link_new', async (ctx) => {
+    if (isGroupChatType(ctx.chat?.type)) {
+      await handleGroupMessage(ctx);
     }
   });
 
@@ -1762,12 +1781,20 @@ function registerHandlers(bot: Bot): void {
   });
 
   // Group linking & group access request callbacks
+  bot.callbackQuery(/^glink_nav:(\d+)$/, async (ctx) => {
+    await handleGroupLinkCallback(ctx, 'nav', Number(ctx.match[1]));
+  });
+
+  bot.callbackQuery(/^glink_pg:(\d+)$/, async (ctx) => {
+    await handleGroupLinkCallback(ctx, 'page', Number(ctx.match[1]));
+  });
+
   bot.callbackQuery(/^glink_pick:(\d+)$/, async (ctx) => {
     await handleGroupLinkCallback(ctx, 'pick', Number(ctx.match[1]));
   });
 
-  bot.callbackQuery(/^glink_(confirm|cancel)$/, async (ctx) => {
-    await handleGroupLinkCallback(ctx, ctx.match[1] as 'confirm' | 'cancel');
+  bot.callbackQuery(/^glink_(confirm|cancel|back|new)$/, async (ctx) => {
+    await handleGroupLinkCallback(ctx, ctx.match[1] as 'confirm' | 'cancel' | 'back' | 'new');
   });
 
   bot.callbackQuery(/^greq_acc:(.+)$/, async (ctx) => {
@@ -2861,6 +2888,22 @@ function registerHandlers(bot: Bot): void {
             mapRow,
           });
           if (handled) return;
+        }
+        if (
+          mapRow &&
+          mapRow.entity_type === 'group_link' &&
+          !isMapExpired(mapRow) &&
+          mapRow.payload?.mode === 'awaiting_new_room_name'
+        ) {
+          await handleGroupNewRoomFromDmReply({
+            ctx,
+            userId: acc.user_id,
+            tgUserId,
+            userLang,
+            mapRow,
+            desiredTitle: text,
+          });
+          return;
         }
       }
 

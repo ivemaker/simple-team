@@ -759,4 +759,19 @@ export const en: TranslationDict = {
   'tg.group_capture_default_instruction': 'Create a task in the current room from this message (preserve the original author in the card body).',
   'tg.group_capture_short_label': 'Capture message to task',
   'tg.group_media_task_created': '✅ Created task “{{title}}” with attached file.',
+
+  // Telegram Bot (Patch 0.20.3 — hierarchical /link tree, inline room creation, anonymous admin)
+  'tg.group_link_tree_root_prompt': '📍 <b>{{path}}</b>\nChoose a room to link to this chat/topic or open a folder:',
+  'tg.group_link_tree_folder_prompt': '📍 <b>{{path}}</b>\nSelect this room, open a subfolder, or create a new one:',
+  'tg.btn_group_link_select_this': '✅ Select “{{room}}”',
+  'tg.btn_group_link_folder': '📁 {{room}} ›',
+  'tg.btn_group_link_new_room': '➕ Create new room here',
+  'tg.btn_group_link_back': '⬅️ Back',
+  'tg.btn_group_link_prev_page': '◀️ Prev ({{page}})',
+  'tg.btn_group_link_next_page': 'Next ({{page}}) ▶️',
+  'tg.group_link_new_room_prompt': '✏️ Enter a name for the new room — I will create it inside “<b>{{parent}}</b>” and link it to this group/topic right away.\n\nSend in this chat: <code>@{{bot}} Room name</code> or reply to a bot message.',
+  'tg.group_link_new_room_empty': 'Please specify the new room name, e.g.: <code>@{{bot}} Marketing</code>',
+  'tg.group_link_new_room_created_public': '✅ Created room “<b>{{room}}</b>” and linked it to this group/topic. Anything the bot shares from it will be visible to group members.',
+  'tg.group_link_new_room_failed': 'Failed to create the new room. Please check permissions or try another name.',
+  'tg.group_anon_admin_hint': '🕵️ You are posting as an anonymous group admin — Telegram hides your personal account, so I cannot identify your SimpleTeam profile.\n\nTo link a room and use the bot, disable the "Anonymous" admin permission in the group’s admin settings.',
 };

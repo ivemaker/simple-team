@@ -1,4 +1,4 @@
-import { InlineKeyboard } from 'grammy';
+import { Context, InlineKeyboard } from 'grammy';
 import { ServerLang, st } from '../i18n';
 
 export interface TelegramBotInfo {
@@ -517,6 +517,185 @@ export async function deleteEphemeralMessageSafe(params: {
     return true;
   } catch {
     return false;
+  }
+}
+
+export interface CallbackPrivateTarget {
+  mapChatId: number;
+  msgId: number;
+  isEphemeral: boolean;
+  callbackQueryId: string | undefined;
+}
+
+/**
+ * Extracts message coordinates for both regular DM and Bot API 10.3-10.4 ephemeral callback messages
+ * (`ephemeral_message_id ?? message_id`).
+ */
+export function getCallbackPrivateTarget(ctx: Context): CallbackPrivateTarget | null {
+  const tgUserId = ctx.from?.id;
+  const cbq: any = ctx.callbackQuery;
+  const cbMsg: any = cbq?.message;
+  const mapChatId = cbMsg?.chat?.id ?? ctx.chat?.id ?? tgUserId;
+  const msgId =
+    typeof cbMsg?.ephemeral_message_id === 'number'
+      ? cbMsg.ephemeral_message_id
+      : typeof cbMsg?.message_id === 'number'
+      ? cbMsg.message_id
+      : typeof cbq?.ephemeral_message_id === 'number'
+      ? cbq.ephemeral_message_id
+      : 0;
+  if (!tgUserId || !mapChatId || !msgId) return null;
+  const isEphemeral = Boolean(
+    cbMsg?.is_ephemeral ||
+      typeof cbMsg?.ephemeral_message_id === 'number' ||
+      typeof cbq?.ephemeral_message_id === 'number'
+  );
+  return {
+    mapChatId: Number(mapChatId),
+    msgId: Number(msgId),
+    isEphemeral,
+    callbackQueryId: typeof cbq?.id === 'string' ? cbq.id : undefined,
+  };
+}
+
+/**
+ * Updates a private callback message in place:
+ * - For ephemeral messages: tries `editEphemeralMessageText`, falls back to
+ *   `sendEphemeralMessageSafe(..., replaceCallbackQueryMessage: true)`.
+ * - For DM messages: uses `ctx.editMessageText`.
+ */
+export async function updateCallbackPrivateMessage(params: {
+  ctx: Context;
+  chatId: number;
+  receiverUserId: number;
+  messageId: number;
+  isEphemeral: boolean;
+  text: string;
+  parseMode?: 'HTML';
+  replyMarkup?: TelegramInlineMarkup | null;
+  threadId?: number | null;
+}): Promise<{ ok: boolean; messageId: number }> {
+  const {
+    ctx,
+    chatId,
+    receiverUserId,
+    messageId,
+    isEphemeral,
+    text,
+    parseMode,
+    replyMarkup,
+    threadId,
+  } = params;
+
+  if (isEphemeral) {
+    const edited = await editEphemeralMessageTextSafe({
+      chatId,
+      receiverUserId,
+      ephemeralMessageId: messageId,
+      text,
+      parseMode,
+      replyMarkup,
+    });
+    if (edited) {
+      return { ok: true, messageId };
+    }
+
+    const cbqId = typeof ctx.callbackQuery?.id === 'string' ? ctx.callbackQuery.id : undefined;
+    if (cbqId) {
+      const replaced = await sendEphemeralMessageSafe({
+        chatId,
+        receiverUserId,
+        text,
+        parseMode,
+        replyMarkup,
+        messageThreadId: threadId ?? null,
+        callbackQueryId: cbqId,
+        replaceCallbackQueryMessage: true,
+      });
+      if (replaced.ok) {
+        return { ok: true, messageId: replaced.messageId ?? messageId };
+      }
+    }
+    return { ok: false, messageId };
+  }
+
+  try {
+    const serialized = serializeTelegramReplyMarkup(replyMarkup);
+    await ctx.editMessageText(text.slice(0, 4096), {
+      ...(parseMode ? { parse_mode: parseMode } : {}),
+      ...(serialized ? { reply_markup: serialized as any } : { reply_markup: undefined }),
+    });
+    return { ok: true, messageId };
+  } catch {
+    return { ok: false, messageId };
+  }
+}
+
+/**
+ * Dismisses a private callback message:
+ * - For ephemeral messages: tries `deleteEphemeralMessageSafe`, falls back to
+ *   `sendEphemeralMessageSafe(..., replaceCallbackQueryMessage: true)` with `fallbackText` (no buttons),
+ *   and finally `editEphemeralMessageTextSafe`.
+ * - For DM messages: tries `ctx.deleteMessage()`, falls back to `ctx.editMessageText(fallbackText)`.
+ */
+export async function dismissCallbackPrivateMessage(params: {
+  ctx: Context;
+  chatId: number;
+  receiverUserId: number;
+  messageId: number;
+  isEphemeral: boolean;
+  fallbackText: string;
+  parseMode?: 'HTML';
+  threadId?: number | null;
+}): Promise<boolean> {
+  const { ctx, chatId, receiverUserId, messageId, isEphemeral, fallbackText, parseMode, threadId } = params;
+
+  if (isEphemeral) {
+    const deleted = await deleteEphemeralMessageSafe({
+      chatId,
+      receiverUserId,
+      ephemeralMessageId: messageId,
+    });
+    if (deleted) return true;
+
+    const cbqId = typeof ctx.callbackQuery?.id === 'string' ? ctx.callbackQuery.id : undefined;
+    if (cbqId) {
+      const replaced = await sendEphemeralMessageSafe({
+        chatId,
+        receiverUserId,
+        text: fallbackText,
+        parseMode,
+        replyMarkup: null,
+        messageThreadId: threadId ?? null,
+        callbackQueryId: cbqId,
+        replaceCallbackQueryMessage: true,
+      });
+      if (replaced.ok) return true;
+    }
+
+    return await editEphemeralMessageTextSafe({
+      chatId,
+      receiverUserId,
+      ephemeralMessageId: messageId,
+      text: fallbackText,
+      parseMode,
+      replyMarkup: null,
+    });
+  }
+
+  try {
+    await ctx.deleteMessage();
+    return true;
+  } catch {
+    try {
+      await ctx.editMessageText(fallbackText.slice(0, 4096), {
+        ...(parseMode ? { parse_mode: parseMode } : {}),
+        reply_markup: undefined,
+      });
+      return true;
+    } catch {
+      return false;
+    }
   }
 }
 
