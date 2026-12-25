@@ -1,7 +1,12 @@
+import {
+  buildTelegramMiniAppUrl,
+  TelegramStartView,
+} from '../../src/utils/telegramStartParam';
 import { ServerLang, st } from '../i18n';
 import { buildServerRoomLink, getPublicAppUrl, isValidUuid } from '../metaTags';
 import { getSupabaseAdmin } from '../supabase';
 import { ensureUserInboxRoom } from './inbox';
+import { getBotInfoCached, getCachedBotUsernameSync } from './rawApi';
 
 export const FOCUS_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours
 
@@ -94,6 +99,70 @@ export function getTelegramWebBaseUrl(): string {
 export function buildSimpleTeamWebLink(roomId: string, cardId?: string | null): string {
   const baseUrl = getTelegramWebBaseUrl();
   return buildServerRoomLink(baseUrl, roomId, cardId);
+}
+
+/**
+ * Synchronously builds a Telegram button URL pointing to the Mini App when a cached
+ * or explicit `botUsername` is available, otherwise falling back to the regular web URL.
+ */
+export function buildTelegramOpenButtonUrlSync(params: {
+  roomId?: string | null;
+  cardId?: string | null;
+  view?: TelegramStartView | null;
+  botUsername?: string | null;
+}): string | null {
+  const explicit = (params.botUsername || '').trim().replace(/^@/, '');
+  const resolvedBot = explicit || getCachedBotUsernameSync();
+
+  if (resolvedBot) {
+    const miniAppUrl = buildTelegramMiniAppUrl({
+      botUsername: resolvedBot,
+      roomId: params.roomId,
+      cardId: params.cardId,
+      view: params.view,
+    });
+    if (miniAppUrl) return miniAppUrl;
+  }
+
+  if (params.roomId && isValidUuid(params.roomId)) {
+    return buildSimpleTeamWebLink(params.roomId, params.cardId);
+  }
+
+  const base = getTelegramWebBaseUrl() || getPublicAppUrl();
+  if (!base || !/^https?:\/\//i.test(base)) return null;
+  const cleanBase = base.replace(/\/+$/, '');
+  if (params.view === 'tasks') return `${cleanBase}/?tasks=1`;
+  return `${cleanBase}/`;
+}
+
+/**
+ * Builds a Telegram inline-button URL pointing directly to the Telegram Mini App
+ * (`https://t.me/<botUsername>/app?startapp=...`), working safely in both DMs and groups.
+ * Falls back to the regular SimpleTeam web URL when `botUsername` is unavailable.
+ */
+export async function buildTelegramOpenButtonUrl(params: {
+  roomId?: string | null;
+  cardId?: string | null;
+  view?: TelegramStartView | null;
+  botUsername?: string | null;
+}): Promise<string | null> {
+  const explicit = (params.botUsername || '').trim().replace(/^@/, '');
+  let resolvedBot: string | null = explicit || null;
+
+  if (!resolvedBot) {
+    const cached = await getBotInfoCached().catch(() => null);
+    resolvedBot = (cached?.username || '').trim().replace(/^@/, '') || null;
+  }
+  if (!resolvedBot) {
+    resolvedBot = (process.env.TELEGRAM_BOT_USERNAME || '').trim().replace(/^@/, '') || null;
+  }
+
+  return buildTelegramOpenButtonUrlSync({
+    roomId: params.roomId,
+    cardId: params.cardId,
+    view: params.view,
+    botUsername: resolvedBot,
+  });
 }
 
 /**

@@ -162,6 +162,16 @@ export async function getBotInfoCached(): Promise<TelegramBotInfo | null> {
   }
 }
 
+export function getCachedBotUsernameSync(): string | null {
+  const token = process.env.TELEGRAM_BOT_TOKEN?.trim();
+  if (token && cachedBotInfo && cachedBotInfo.token === token && cachedBotInfo.expiresAt > Date.now()) {
+    const uname = (cachedBotInfo.info.username || '').trim().replace(/^@/, '');
+    if (uname) return uname;
+  }
+  const envUname = (process.env.TELEGRAM_BOT_USERNAME || '').trim().replace(/^@/, '');
+  return envUname || null;
+}
+
 /**
  * Safely sends a streaming draft via Bot API 9.3+ `sendMessageDraft`.
  * Never throws; returns `false` if unavailable or failed so the caller falls back seamlessly.

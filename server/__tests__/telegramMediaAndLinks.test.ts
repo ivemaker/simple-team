@@ -280,7 +280,7 @@ describe('Telegram Stage 1.2: Voice, Media Albums, Links, Refresh, SSRF & Forwar
     expect(sends[0].payload.text).toContain('больше 20 МБ');
     expect(sends[0].payload.reply_markup?.inline_keyboard?.[0]?.[0]).toEqual({
       text: 'Открыть в SimpleTeam',
-      url: `https://app.simpleteam.test/?room=${ROOM_MKT_ID}`,
+      url: `https://t.me/SimpleTeamTestBot/app?startapp=r_${ROOM_MKT_ID.replace(/-/g, '').toLowerCase()}`,
     });
   });
 

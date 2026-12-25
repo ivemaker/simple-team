@@ -1,6 +1,6 @@
-# SimpleTeam — архитектурный обзор (релиз 0.21.0)
+# SimpleTeam — архитектурный обзор (релиз 0.21.1)
 
-Актуальная версия клиента: `0.21.0` (`src/version.ts`).
+Актуальная версия клиента: `0.21.1` (`src/version.ts`).
 
 ## 1. Текущая архитектура
 
@@ -18,20 +18,20 @@
 - `server/services/translator.ts` — серверный сервис батч-перевода карточек (`translateCardServer`, полный цикл и кэш в `cards` / `attachments` / `save_card_translations`), форматирование для Telegram и проверка языка.
 - `server/services/agentCore.ts` — цикл агента (`runRoomAgentTurn`, Web и Telegram DM/Group), индекс `cardIdx`, `create_room`, `manage_room_access`, `translate_cards`, прямые обновления `cards`, bulk-чеклисты, `pendingConfirmation`, `memory_chunks` и `triggerCompression`.
 - `server/telegram/auth.ts` — криптографическая проверка Mini App `initData` (`verifyTelegramWebAppInitData`), авто-создание/поиск аккаунта `provisionOrFindTelegramUser` (`@telegram.simpleteam.local`), `issueSupabaseSessionOtp`, `checkTelegramUnlinkAllowed`.
-- `server/telegram/rawApi.ts` — Bot API client (`callTelegramApi`), кэш `getMe`, `downloadTelegramFile` (лимит 20 МБ), `sendMessageDraftSafe`, `syncTelegramBotCommands`, эфемерные ответы (`sendEphemeralMessageSafe`, `getCallbackPrivateTarget`, `updateCallbackPrivateMessage`, `dismissCallbackPrivateMessage`).
-- `server/telegram/focus.ts` & `inbox.ts` — автосоздание «Входящих», определение целевой комнаты/карточки (ссылка/упоминание/reply/фокус 2ч/Inbox), хлебные крошки.
-- `server/telegram/dmAgent.ts` & `progress.ts` — личный агент в ЛС (`tg_dm_messages`), `/tasks`, `/today`, `/undo`, `/redo`, `TelegramProgressTracker` с троттлингом редактирования.
+- `server/telegram/rawApi.ts` — Bot API client (`callTelegramApi`), кэш `getMe` (`getCachedBotUsernameSync`), `downloadTelegramFile` (лимит 20 МБ), `sendMessageDraftSafe`, `syncTelegramBotCommands`, эфемерные ответы.
+- `server/telegram/focus.ts` & `inbox.ts` — автосоздание «Входящих», определение целевой комнаты/карточки, `buildTelegramOpenButtonUrl` / `buildTelegramOpenButtonUrlSync` (Mini App с фолбэком на `buildSimpleTeamWebLink`).
+- `server/telegram/dmAgent.ts` & `progress.ts` — личный агент в ЛС (`tg_dm_messages`), `/tasks`, `/today`, `/undo`, `/redo`, `TelegramProgressTracker`.
 - `server/telegram/media.ts` & `links.ts` — голос/кружки, фото/файлы/альбомы, пересылки (`<forwarded_data>`), SSRF-безопасный парсер метаданных URL.
 - `server/telegram/notifications.ts`, `outbox.ts`, `digest.ts` — 9 типов уведомлений, тихие часы, группировка, reply-комментарии, утренний дайджест в локальном поясе, очередь `tg_outbox` и очистка `tg_cleanup_audit_and_logs()`.
-- `server/telegram/groups.ts` — привязка групп/форумов `/link` (дерево от корня, создание комнаты с описанием, `/unlink`), матрица прав (`viewer`/`editor`/stranger + `tg_access_requests`), анонимные админы, захват по reply `@бот в задачи`, зеркало в `agent_messages`, rate-limit 30/мин.
+- `server/telegram/groups.ts` — привязка групп/форумов `/link`, матрица прав, анонимные админы, захват по reply `@бот в задачи`, зеркало в `agent_messages`, rate-limit 30/мин.
 - `server/telegram/bot.ts` & `routes.ts` — команды (`/start login_<code>`, `/start link_<code>`, `/unlink` и др.) и callback-ы `grammy`, роутер `createTelegramRouter()` и `tg_media_buffer`.
 - `server/{timezone,dbErrorTranslator,attachmentTitleUtils,metaTags}.ts` & `server/i18n/` — IANA-пояса, перевод ошибок БД/RLS, OpenGraph-теги, RU/EN-локализация.
-- **Ключевой UI (`src/components/` & `src/utils/`):** `App.tsx` (автовход Mini App, `sync_my_verified_email`), `Canvas.tsx`, `CardItem.tsx`, `StickerItem.tsx`, `AgentChatPanel.tsx` (бейдж `из Telegram`), `AuditLogModal.tsx`, `LoginView.tsx` (вход, сброс пароля, «Войти через Telegram»), `PasswordRecoveryModal.tsx`, `ProfileModal.tsx` (смена пароля, привязка email, защита отвязки Telegram), `ShareRoomModal.tsx`, `telegramWebApp.ts`, `AdminDashboardView.tsx`.
+- **Ключевой UI (`src/components/` & `src/utils/`):** `telegramStartParam.ts` (кодирование/декодирование `startapp`), `telegramWebApp.ts` (детект Mini App, `disableVerticalSwipes`, `openLink`), `App.tsx` (автовход Mini App, однократный переход по `start_param`, баннер нового аккаунта), `Canvas.tsx`, `CardItem.tsx`, `StickerItem.tsx`, `AgentChatPanel.tsx`, `AuditLogModal.tsx`, `LoginView.tsx`, `PasswordRecoveryModal.tsx`, `ProfileModal.tsx` (привязка email, защита отвязки, «Открыть в браузере»), `ShareRoomModal.tsx`, `AdminDashboardView.tsx`.
 
 ### HTTP-эндпоинты и ключевые таблицы/RPC БД
 - **Агент и контент (`server.ts`):** `POST /api/agent`, `POST /api/links/google{,/refresh}`, `POST /api/tables/{google,refresh}`, `POST /api/cards/summarize-merge`, `POST /api/storage/upload`, `POST /api/attachments/process`, `POST /api/translate{,-card,-comments}`, `POST /api/profile/avatar` (`DELETE`), `POST /api/admin/{embedding-status,reindex,reset}`.
 - **Telegram (`server/telegram/routes.ts`):** `POST /api/auth/telegram-webapp`, `POST /api/auth/telegram-login/start`, `GET /api/auth/telegram-login/poll`, `POST /api/telegram/webhook`, `POST /api/telegram/flush`, `GET /api/telegram/status`, `PATCH /api/telegram/settings`, `POST /api/telegram/{link-code,unlink}`, `GET/POST /api/admin/telegram/webhook`.
-- **БД и RPC:** `profiles` (`has_real_email`, `can_unlink_telegram`), `rooms`, `cards`, `stickers`, `checklists`, `attachments`, `comments`, `agent_messages` (`source`), `memory_chunks`, `room_audit_log`, `action_log`, `ai_usage_log`, `room_access`, `tg_accounts`, `tg_link_codes` (`purpose`, `tg_user_id`, `confirmed_at`), `tg_chats`, `tg_updates`, `tg_outbox`, `tg_message_map`, `tg_media_buffer`, `tg_access_requests`, `tg_due_notified`; ключевые RPC `user_has_room_access`, `user_can_edit_room`, `is_room_tree_owner`, `list_room_access`, `set_room_access_role`, `revoke_room_access`, `get_room_audit_log`, `match_cards`, `get_my_tasks`, `tg_list_user_rooms`, `create_media_cards`, `add_checklist_lists_bulk`, `save_card_translations`, `sync_my_verified_email`, `log_action`, `tg_cleanup_audit_and_logs`.
+- **БД и RPC:** `profiles` (`has_real_email`, `can_unlink_telegram`), `rooms`, `cards`, `stickers`, `checklists`, `attachments`, `comments`, `agent_messages` (`source`), `memory_chunks`, `room_audit_log`, `action_log`, `ai_usage_log`, `room_access`, `tg_accounts`, `tg_link_codes`, `tg_chats`, `tg_updates`, `tg_outbox`, `tg_message_map`, `tg_media_buffer`, `tg_access_requests`, `tg_due_notified`; ключевые RPC `user_has_room_access`, `user_can_edit_room`, `is_room_tree_owner`, `list_room_access`, `set_room_access_role`, `revoke_room_access`, `get_room_audit_log`, `match_cards`, `get_my_tasks`, `tg_list_user_rooms`, `create_media_cards`, `add_checklist_lists_bulk`, `save_card_translations`, `sync_my_verified_email`, `log_action`, `tg_cleanup_audit_and_logs`.
 
 ## 2. Краткий архив этапов (подробности в `CHANGELOG.md`)
 
@@ -41,25 +41,23 @@
 - **Этап 2 (`0.20.0–0.20.1`):** группы и форумы в Telegram (`/link`, матрица прав, эфемерные ответы, захват по reply `@бот в задачи`, голос/файлы в группе, зеркало в `agent_messages`, rate-limit 30/мин и `setMyCommands`).
 - **Авторизация и `/link` (`0.20.2–0.20.4`):** сброс пароля («Забыли пароль?» + `PASSWORD_RECOVERY`), смена пароля в профиле; дерево комнат от корня в `/link` с созданием комнаты на лету, подсказка анонимному админу, приветствие в группах и фикс приоритета `ephemeral_message_id > 0` Bot API 10.3–10.4.
 - **Инструменты агента и Telegram (`0.20.5`):** инструмент `create_room` + описание комнаты в `/link`, мгновенное удаление 1 обычной карточки в ЛС, серверный перевод карточек (`translateCardServer` + кнопка `🌐 Перевести`) и управление доступом по `@username`/email (`manage_room_access`).
+- **Telegram Auth (`0.21.0`):** бесшовный вход в Mini App по HMAC-SHA256 `initData`, веб-вход «Войти через Telegram» (`/start login_<code>` + поллинг), авто-создание аккаунта без почты (`@telegram.simpleteam.local`), привязка email в Профиле, маскировка синтетической почты и блокировка отвязки до подтверждения email.
 
-## 3. Последнее изменение — Релиз `0.21.0` (Этап 3, шаг 3.1)
+## 3. Последнее изменение — Релиз `0.21.1` (Этап 3, шаг 3.2)
 
 > Правило ведения этого файла: сохранять компактную структуру (~120–150 строк) — обновлять разделы 1–2 точечно, а детали нового релиза описывать только в разделе 3, перенося прошлые релизы в одну строку архива.
 
 ### Что реализовано
-1. **Серверная проверка и авто-создание аккаунта (`server/telegram/auth.ts`):**
-   - `verifyTelegramWebAppInitData` проверяет `initData` по спецификации Telegram (`HMAC-SHA256('WebAppData', botToken)`, `crypto.timingSafeEqual`, проверка `auth_date` на истечение и будущее время).
-   - `provisionOrFindTelegramUser` находит пользователя в `tg_accounts` или создаёт нового с синтетической почтой `tg_<id>@telegram.simpleteam.local` (`has_real_email: false`, `can_unlink_telegram: false`, подбор свободного `nickname`), опираясь на триггер БД для рут-комнаты без дубляжа и создавая «Входящие» через `ensureUserInboxRoom`.
-   - `issueSupabaseSessionOtp` выпускает одноразовый magiclink `tokenHash` для клиентского `supabase.auth.verifyOtp`.
-2. **Эндпоинты и команды бота (`server/telegram/routes.ts`, `server/telegram/bot.ts`, `server/i18n/`):**
-   - `POST /api/auth/telegram-webapp` — бесшовный обмен `initData` на сессию Supabase.
-   - `POST /api/auth/telegram-login/start` + `GET /api/auth/telegram-login/poll` — генерация `login_<code>` в `tg_link_codes`, подтверждение через `/start login_<code>` в ЛС бота и одноразовая выдача OTP с атомарным проставлением `used_at`.
-   - `POST /api/telegram/unlink` и `/unlink` блокируют отвязку Telegram (`403 UNLINK_BLOCKED_NO_EMAIL` / предупреждение в боте), пока не привязан и не подтверждён реальный email; `GET /api/telegram/status` отдаёт `has_real_email` и `can_unlink_telegram`.
-3. **Клиентский поток, привязка почты и маскировка (`index.html`, `App.tsx`, `LoginView.tsx`, `ProfileModal.tsx`, `ShareRoomModal.tsx`, `Canvas.tsx`, `userColor.tsx`):**
-   - В Telegram Mini App `App.tsx` скрывает форму входа на время проверки `initData` и вызывает `ready()`/`expand()`.
-   - На `LoginView.tsx` добавлен вход через Telegram с переходом в бота, 1.5с поллингом и отменой.
-   - В `ProfileModal.tsx` выводится мягкая карточка привязки email (+ опциональный пароль) с автосинхронизацией через `sync_my_verified_email`, скрывается кнопка отвязки до привязки почты, а адреса `@telegram.simpleteam.local` скрыты во всех компонентах отображения пользователей.
-4. **Версия, чейнджлог и тесты:** обновлены `src/version.ts` (`'0.21.0'`), `CHANGELOG.md` и добавлен `server/__tests__/telegramAuthWebApp.test.ts`.
+1. **Компактные `startapp`-ссылки (`src/utils/telegramStartParam.ts`):**
+   - Общий модуль без браузерных зависимостей: `encodeTelegramStartParam` (`c_<32hex>` для карточки, `r_<32hex>` для комнаты, `'tasks'`, `'inbox'` — всегда <= 64 символов), `parseTelegramStartParam` (восстановление UUID `8-4-4-4-12` / view) и `buildTelegramMiniAppUrl`.
+2. **Переключение кнопок бота на Mini App (`server/telegram/{focus,rawApi,bot,groups,notifications,outbox,digest}.ts`):**
+   - В `focus.ts` добавлены `buildTelegramOpenButtonUrl` и `buildTelegramOpenButtonUrlSync` с фолбэком на `buildSimpleTeamWebLink`, если `botUsername` недоступен; в `rawApi.ts` — `getCachedBotUsernameSync`.
+   - Все inline-кнопки «Открыть в SimpleTeam» и «Открыть задачи» в ЛС, группах, уведомлениях (включая батчи), ответах, переводе, `/tasks`, `/today` и утренней сводке (`digest.ts` -> `view: 'tasks'`) ведут в Telegram Mini App.
+3. **Навигация по `start_param` и мобильный UX (`src/utils/telegramWebApp.ts`, `src/App.tsx`, `src/components/Canvas.tsx`, `src/components/ProfileModal.tsx`):**
+   - В `initTelegramMiniAppViewport()` включены `ready()`, `expand()`, `disableVerticalSwipes?.()` и светлые цвета темы `#fbfbf9`; в Mini App также выставляется `overscroll-behavior: none`.
+   - После получения сессии Supabase `App.tsx` однократно открывает нужное место по `start_param` (задачи `TasksView`, «Входящие», комнату или карточку с фокусом) и показывает закрываемый баннер при `isNew: true`.
+   - В `ProfileModal.tsx` внутри Mini App добавлена кнопка «Открыть в браузере» (`WebApp.openLink`) с сохранением текущей комнаты и выбранной карточки.
+4. **Версия, чейнджлог и тесты:** обновлены `src/version.ts` (`'0.21.1'`), `CHANGELOG.md`, `server/__tests__/telegramMediaAndLinks.test.ts` и добавлен `server/__tests__/telegramStartParam.test.ts`.
 
 ### Сборка и проверка
 - `npx tsc --noEmit`

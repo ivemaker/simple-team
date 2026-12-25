@@ -21,7 +21,6 @@ import { getSupabaseAdmin } from '../supabase';
 import { formatLocalDateTimeFromEpoch } from '../timezone';
 import { getUserTimezone, runTelegramDmTurn, TelegramDmTurnResult } from './dmAgent';
 import {
-  buildSimpleTeamWebLink,
   formatBreadcrumbsPath,
   formatRoomContextLine,
   resolveEffectiveDmTarget,

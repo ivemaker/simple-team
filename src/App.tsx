@@ -4,6 +4,7 @@
  */
 
 import React, { useState, useEffect, useRef } from 'react';
+import { X } from 'lucide-react';
 import { getSupabase, isSupabaseConfigured } from './lib/supabase';
 import { Canvas } from './components/Canvas';
 import { CanvasErrorBoundary } from './components/CanvasErrorBoundary';
@@ -16,10 +17,13 @@ import { GlobalToast } from './components/GlobalToast';
 import { savePendingRoomLinkFromUrlIfPresent } from './lib/roomLinks';
 import { PasswordRecoveryModal } from './components/PasswordRecoveryModal';
 import { isRecoveryUrl } from './utils/passwordAuth';
+import { parseTelegramStartParam } from './utils/telegramStartParam';
 import {
+  getTelegramStartParam,
   getTelegramWebApp,
   getTelegramWebAppInitData,
   initTelegramMiniAppViewport,
+  isInsideTelegramMiniApp,
   isSyntheticTelegramEmail,
 } from './utils/telegramWebApp';
 
@@ -32,13 +36,29 @@ export default function App() {
   const [offlineDemo, setOfflineDemo] = useState(false);
   const [memoryMapRoom, setMemoryMapRoom] = useState<{ roomId: string; roomTitle: string } | null>(null);
   const [showAdminScreen, setShowAdminScreen] = useState(false);
-  const [initialFocusTarget, setInitialFocusTarget] = useState<{ cardId: string; roomId: string } | null>(null);
+  const [initialFocusTarget, setInitialFocusTarget] = useState<{ cardId?: string | null; roomId: string } | null>(null);
+  const [initialOpenTasks, setInitialOpenTasks] = useState(false);
+  const [newTgAccountBannerOpen, setNewTgAccountBannerOpen] = useState(false);
   const [passwordRecoveryOpen, setPasswordRecoveryOpen] = useState<boolean>(() =>
     typeof window !== 'undefined'
       ? isRecoveryUrl(window.location.hash, window.location.search)
       : false
   );
   const lastSyncedRealEmailRef = useRef<string | null>(null);
+  const handledStartParamRef = useRef(false);
+  const serverStartParamRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!isInsideTelegramMiniApp()) return;
+    const prevHtmlOverscroll = document.documentElement.style.overscrollBehavior;
+    const prevBodyOverscroll = document.body.style.overscrollBehavior;
+    document.documentElement.style.overscrollBehavior = 'none';
+    document.body.style.overscrollBehavior = 'none';
+    return () => {
+      document.documentElement.style.overscrollBehavior = prevHtmlOverscroll;
+      document.body.style.overscrollBehavior = prevBodyOverscroll;
+    };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -57,7 +77,7 @@ export default function App() {
     }
 
     const initData = getTelegramWebAppInitData();
-    if (initData) {
+    if (initData || isInsideTelegramMiniApp()) {
       initTelegramMiniAppViewport();
     }
 
@@ -92,6 +112,12 @@ export default function App() {
               body: JSON.stringify({ initData }),
             });
             const data = await res.json().catch(() => ({}));
+            if (typeof data?.startParam === 'string' && data.startParam.trim()) {
+              serverStartParamRef.current = data.startParam.trim();
+            }
+            if (data?.isNew === true) {
+              setNewTgAccountBannerOpen(true);
+            }
             if (res.ok && data?.tokenHash) {
               const { data: otpData, error: otpErr } = await supabase.auth.verifyOtp({
                 token_hash: data.tokenHash,
@@ -145,6 +171,93 @@ export default function App() {
     };
   }, []);
 
+  // One-shot navigation for Telegram Mini App start_param after session is active
+  useEffect(() => {
+    if (!session?.user || loading || tgWebAppLoading || handledStartParamRef.current) return;
+    if (!isInsideTelegramMiniApp()) return;
+
+    const rawStartParam = getTelegramStartParam(serverStartParamRef.current);
+    if (!rawStartParam) {
+      handledStartParamRef.current = true;
+      return;
+    }
+
+    const target = parseTelegramStartParam(rawStartParam);
+    handledStartParamRef.current = true;
+
+    if (!target.view && !target.cardId && !target.roomId) return;
+
+    if (target.view === 'tasks') {
+      setInitialOpenTasks(true);
+      return;
+    }
+
+    const supabase = getSupabase();
+    if (!supabase) return;
+
+    let cancelled = false;
+
+    if (target.cardId) {
+      supabase
+        .from('cards')
+        .select('id, room_id')
+        .eq('id', target.cardId)
+        .maybeSingle()
+        .then(({ data }) => {
+          if (cancelled || !data?.room_id) return;
+          setInitialFocusTarget({ cardId: String(data.id), roomId: String(data.room_id) });
+        });
+    } else if (target.roomId) {
+      setInitialFocusTarget({ roomId: target.roomId, cardId: null });
+    } else if (target.view === 'inbox') {
+      const resolveInbox = async () => {
+        try {
+          const { data: tgAcc } = await supabase
+            .from('tg_accounts')
+            .select('inbox_card_id')
+            .eq('user_id', session.user.id)
+            .maybeSingle();
+
+          const inboxCardId =
+            typeof (tgAcc as any)?.inbox_card_id === 'string'
+              ? (tgAcc as any).inbox_card_id
+              : null;
+
+          if (inboxCardId) {
+            const { data: cardRow } = await supabase
+              .from('cards')
+              .select('child_room_id, room_id')
+              .eq('id', inboxCardId)
+              .maybeSingle();
+            const targetRoomId = cardRow?.child_room_id || cardRow?.room_id || null;
+            if (!cancelled && targetRoomId) {
+              setInitialFocusTarget({ roomId: String(targetRoomId), cardId: null });
+              return;
+            }
+          }
+
+          const { data: inboxRoom } = await supabase
+            .from('rooms')
+            .select('id')
+            .eq('owner_id', session.user.id)
+            .in('title', ['Входящие', 'Inbox'])
+            .limit(1)
+            .maybeSingle();
+          if (!cancelled && inboxRoom?.id) {
+            setInitialFocusTarget({ roomId: String(inboxRoom.id), cardId: null });
+          }
+        } catch {
+          // Non-critical inbox navigation fallback
+        }
+      };
+      void resolveInbox();
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [session, loading, tgWebAppLoading]);
+
   useEffect(() => {
     if (!loading && !tgWebAppLoading && !session && !offlineDemo) {
       savePendingRoomLinkFromUrlIfPresent();
@@ -174,6 +287,8 @@ export default function App() {
     setMemoryMapRoom(null);
     setShowAdminScreen(false);
     setInitialFocusTarget(null);
+    setInitialOpenTasks(false);
+    setNewTgAccountBannerOpen(false);
   };
 
   const renderMainView = () => {
@@ -231,6 +346,8 @@ export default function App() {
             onOpenAdmin={() => setShowAdminScreen(true)}
             initialFocusTarget={initialFocusTarget}
             onClearInitialFocusTarget={() => setInitialFocusTarget(null)}
+            initialOpenTasks={initialOpenTasks}
+            onClearInitialOpenTasks={() => setInitialOpenTasks(false)}
           />
         </CanvasErrorBoundary>
       );
@@ -259,6 +376,22 @@ export default function App() {
   return (
     <>
       {renderMainView()}
+      {newTgAccountBannerOpen && session?.user && (
+        <div
+          id="tg-new-account-banner"
+          className="fixed bottom-4 left-1/2 -translate-x-1/2 z-[120] w-[calc(100%-2rem)] max-w-md px-3.5 py-2.5 rounded-2xl bg-sky-50/95 backdrop-blur border border-sky-200 shadow-lg text-sky-900 text-xs flex items-start gap-2.5"
+        >
+          <span className="leading-snug flex-1">{i18n.t('auth.telegramNewAccountBanner')}</span>
+          <button
+            type="button"
+            aria-label={i18n.t('common.close')}
+            onClick={() => setNewTgAccountBannerOpen(false)}
+            className="text-sky-600 hover:text-sky-900 p-0.5 rounded-lg cursor-pointer shrink-0"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
       <PasswordRecoveryModal
         isOpen={passwordRecoveryOpen}
         onClose={() => setPasswordRecoveryOpen(false)}

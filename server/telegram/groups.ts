@@ -23,7 +23,7 @@ import {
   runTelegramDmTurn,
 } from './dmAgent';
 import {
-  buildSimpleTeamWebLink,
+  buildTelegramOpenButtonUrlSync,
   extractRoomMentionCandidates,
   extractSimpleTeamLinkFromText,
   formatRoomContextLine,
@@ -548,17 +548,24 @@ function getGroupTitleFromChat(chat: any): string {
 function buildPublicGroupReplyMarkup(params: {
   roomId: string;
   cardId?: string | null;
+  view?: 'tasks' | 'inbox';
   mutated?: boolean;
   translateLang?: ServerLang | null;
   lang: ServerLang;
+  botUsername?: string | null;
 }): InlineKeyboard | undefined {
-  const webLink = buildSimpleTeamWebLink(params.roomId, params.cardId);
-  const validUrl = Boolean(webLink && /^https?:\/\//i.test(webLink));
+  const openUrl = buildTelegramOpenButtonUrlSync({
+    roomId: params.roomId || null,
+    cardId: params.cardId,
+    view: params.view,
+    botUsername: params.botUsername,
+  });
+  const validUrl = Boolean(openUrl && /^https?:\/\//i.test(openUrl));
   if (!validUrl && !params.mutated && !params.translateLang) return undefined;
 
   const kb = new InlineKeyboard();
-  if (validUrl && webLink) {
-    kb.url(st(params.lang, 'tg.btn_open_simpleteam'), webLink);
+  if (validUrl && openUrl) {
+    kb.url(st(params.lang, 'tg.btn_open_simpleteam'), openUrl);
   }
   if (params.translateLang) {
     kb.text(st(params.lang, 'tg.btn_translate_card'), `tr_card:${params.translateLang}`);
@@ -1319,9 +1326,11 @@ export async function handleGroupLinkCallback(
     threadId,
   });
 
+  const botIdentity = await resolveBotIdentity(ctx);
   const openMarkup = buildPublicGroupReplyMarkup({
     roomId: selectedRoom.roomId,
     lang: userLang,
+    botUsername: botIdentity.username,
   });
   await ctx.api
     .sendMessage(groupChatId, doneHtml, {
@@ -1722,17 +1731,31 @@ export function isViewerWriteAttempt(
   );
 }
 
-function buildGroupTasksKeyboard(tasks: Array<{ title: string; kind: string; itemCardId?: string | null; roomId: string }>, lang: ServerLang): InlineKeyboard | undefined {
-  if (!tasks || tasks.length === 0) return undefined;
-  const kb = new InlineKeyboard();
-  tasks.slice(0, 5).forEach((task, idx) => {
-    const shortTitle = truncateButtonLabel(task.title, 22);
-    kb.text(st(lang, 'tg.btn_task_done', { title: shortTitle }), `tdone:${idx}`);
-    if (task.kind === 'card' || task.itemCardId) {
-      kb.text(st(lang, 'tg.btn_task_plus1'), `tplus1:${idx}`);
-    }
-    kb.row();
+function buildGroupTasksKeyboard(
+  tasks: Array<{ title: string; kind: string; itemCardId?: string | null; roomId: string }>,
+  lang: ServerLang,
+  botUsername?: string | null
+): InlineKeyboard | undefined {
+  const openTasksUrl = buildTelegramOpenButtonUrlSync({
+    view: 'tasks',
+    botUsername,
   });
+  const hasTasks = Boolean(tasks && tasks.length > 0);
+  if (!hasTasks && !openTasksUrl) return undefined;
+  const kb = new InlineKeyboard();
+  if (hasTasks) {
+    tasks.slice(0, 5).forEach((task, idx) => {
+      const shortTitle = truncateButtonLabel(task.title, 22);
+      kb.text(st(lang, 'tg.btn_task_done', { title: shortTitle }), `tdone:${idx}`);
+      if (task.kind === 'card' || task.itemCardId) {
+        kb.text(st(lang, 'tg.btn_task_plus1'), `tplus1:${idx}`);
+      }
+      kb.row();
+    });
+  }
+  if (openTasksUrl && /^https?:\/\//i.test(openTasksUrl)) {
+    kb.url(st(lang, 'tg.btn_open_tasks'), openTasksUrl);
+  }
   return kb;
 }
 
@@ -2008,9 +2031,11 @@ async function completeGroupNewRoomCreation(params: {
   const publicHtml = st(userLang, 'tg.group_link_new_room_created_public', {
     room: escapeTelegramHtml(finalTitle),
   });
+  const botIdentity = await resolveBotIdentity(ctx);
   const openMarkup = buildPublicGroupReplyMarkup({
     roomId: newRoomId,
     lang: userLang,
+    botUsername: botIdentity.username,
   });
 
   await ctx.api
@@ -2240,7 +2265,7 @@ export async function handleGroupMessage(ctx: Context): Promise<void> {
         filter: command === 'today' ? 'today' : 'all',
         lang: userLang,
       });
-      const kb = buildGroupTasksKeyboard(res.tasks, userLang);
+      const kb = buildGroupTasksKeyboard(res.tasks, userLang, botInfo.username);
       const delivery = await sendGroupPrivateReply({
         api: ctx.api,
         chatId,
@@ -2280,6 +2305,7 @@ export async function handleGroupMessage(ctx: Context): Promise<void> {
       cardId: dmTurn.effectiveCardId,
       mutated: dmTurn.mutated,
       lang: userLang,
+      botUsername: botInfo.username,
     });
     const footerLine = dmTurn.effectiveRoomId
       ? formatRoomContextLine(dmTurn.effectiveRoomPath, userLang, dmTurn.isInbox)
@@ -2394,7 +2420,11 @@ export async function handleGroupMessage(ctx: Context): Promise<void> {
       command === 'undo'
         ? await performTelegramUndo({ userId: acc.user_id, roomId: binding.room_id, lang: userLang })
         : await performTelegramRedo({ userId: acc.user_id, roomId: binding.room_id, lang: userLang });
-    const kb = buildPublicGroupReplyMarkup({ roomId: binding.room_id, lang: userLang });
+    const kb = buildPublicGroupReplyMarkup({
+      roomId: binding.room_id,
+      lang: userLang,
+      botUsername: botInfo.username,
+    });
     await sendPublicGroupReply({
       ctx,
       chatId,
@@ -2480,7 +2510,11 @@ export async function handleGroupMessage(ctx: Context): Promise<void> {
         roomId: binding.room_id,
         body: commentIntent.commentBody,
       });
-      const kb = buildPublicGroupReplyMarkup({ roomId: binding.room_id, lang: userLang });
+      const kb = buildPublicGroupReplyMarkup({
+        roomId: binding.room_id,
+        lang: userLang,
+        botUsername: botInfo.username,
+      });
       const commentDoneText = st(userLang, 'tg.group_comment_added', {
         room: escapeTelegramHtml(roomPath),
       });
@@ -2649,6 +2683,7 @@ export async function handleGroupMessage(ctx: Context): Promise<void> {
       mutated,
       translateLang: showTranslateBtn ? userLang : null,
       lang: userLang,
+      botUsername: botInfo.username,
     });
 
     const footerPlainText = formatRoomContextLine(roomPath, userLang, matchedRoom?.isInbox);
@@ -3017,6 +3052,7 @@ export async function handleGroupMessage(ctx: Context): Promise<void> {
         cardId: dmTurn.effectiveCardId,
         mutated: dmTurn.mutated,
         lang: userLang,
+        botUsername: botInfo.username,
       });
       const footerLine = dmTurn.effectiveRoomId
         ? formatRoomContextLine(dmTurn.effectiveRoomPath, userLang, dmTurn.isInbox)
@@ -3064,7 +3100,11 @@ export async function handleGroupMessage(ctx: Context): Promise<void> {
           roomId: binding.room_id,
           body: commentIntent.commentBody,
         });
-        const kb = buildPublicGroupReplyMarkup({ roomId: binding.room_id, lang: userLang });
+        const kb = buildPublicGroupReplyMarkup({
+          roomId: binding.room_id,
+          lang: userLang,
+          botUsername: botInfo.username,
+        });
         const commentDoneText = st(userLang, 'tg.group_comment_added', {
           room: escapeTelegramHtml(roomPath),
         });

@@ -33,7 +33,11 @@ import {
   MIN_PASSWORD_LENGTH,
   validateNewPasswordPair,
 } from '../utils/passwordAuth';
-import { isSyntheticTelegramEmail } from '../utils/telegramWebApp';
+import {
+  isInsideTelegramMiniApp,
+  isSyntheticTelegramEmail,
+  openExternalLinkFromMiniApp,
+} from '../utils/telegramWebApp';
 
 interface ProfileModalProps {
   isOpen: boolean;
@@ -41,6 +45,8 @@ interface ProfileModalProps {
   profile: Profile | null;
   userId: string | null | undefined;
   userEmail: string | null | undefined;
+  currentRoomId?: string | null;
+  activeCardId?: string | null;
   onProfileUpdated: (updated: Partial<Profile>) => void;
   onShowToast?: (msg: string) => void;
 }
@@ -104,6 +110,8 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
   profile,
   userId,
   userEmail,
+  currentRoomId,
+  activeCardId,
   onProfileUpdated,
   onShowToast,
 }) => {
@@ -1536,6 +1544,27 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                     <AlertCircle className="w-3 h-3 shrink-0" />
                     <span>{tgError}</span>
                   </p>
+                )}
+
+                {isInsideTelegramMiniApp() && (
+                  <div className="pt-2">
+                    <button
+                      type="button"
+                      id="profile-open-in-browser-btn"
+                      onClick={() => {
+                        const params = new URLSearchParams();
+                        if (currentRoomId) params.set('room', currentRoomId);
+                        if (activeCardId) params.set('card', activeCardId);
+                        const qs = params.toString();
+                        const targetUrl = `${window.location.origin}/${qs ? `?${qs}` : ''}`;
+                        openExternalLinkFromMiniApp(targetUrl);
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-xl border border-neutral-200 bg-white text-neutral-700 hover:bg-neutral-50 transition-colors cursor-pointer"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5 text-neutral-500" />
+                      <span>{t('profile.openInBrowser')}</span>
+                    </button>
+                  </div>
                 )}
               </div>
 

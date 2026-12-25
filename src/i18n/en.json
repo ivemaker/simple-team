@@ -107,7 +107,8 @@
     "telegramLoginStartError": "Failed to start Telegram sign-in. Please try again later.",
     "telegramLoginExpired": "Sign-in request expired. Please try again.",
     "telegramLoginVerifyError": "Could not complete Telegram sign-in.",
-    "telegramMiniAppAuthenticating": "Signing in via Telegram…"
+    "telegramMiniAppAuthenticating": "Signing in via Telegram…",
+    "telegramNewAccountBanner": "Account created via Telegram — bind an email in Profile anytime to also sign in from your computer."
   },
   "canvas": {
     "welcomeCardTitle": "Welcome to SimpleTeam",
@@ -1482,7 +1483,8 @@
     "bindEmailUpdatedToast": "Email bound successfully",
     "bindEmailSentToast": "Confirmation email sent",
     "bindEmailFailed": "Could not bind email. Check the address and try again.",
-    "telegramPrimarySignIn": "Primary sign-in method — bind an email to unlink"
+    "telegramPrimarySignIn": "Primary sign-in method — bind an email to unlink",
+    "openInBrowser": "Open in browser"
   },
   "notifications": {
     "bellTooltip": "Notifications",

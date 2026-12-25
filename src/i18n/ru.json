@@ -107,7 +107,8 @@
     "telegramLoginStartError": "Не удалось начать вход через Telegram. Попробуйте позже.",
     "telegramLoginExpired": "Время ожидания входа истекло. Попробуйте ещё раз.",
     "telegramLoginVerifyError": "Не удалось завершить вход через Telegram.",
-    "telegramMiniAppAuthenticating": "Вход через Telegram…"
+    "telegramMiniAppAuthenticating": "Вход через Telegram…",
+    "telegramNewAccountBanner": "Аккаунт создан через Telegram — при желании привяжите почту в Профиле, чтобы заходить и с компьютера."
   },
   "canvas": {
     "welcomeCardTitle": "Добро пожаловать в SimpleTeam",
@@ -1494,7 +1495,8 @@
     "bindEmailUpdatedToast": "Почта успешно привязана",
     "bindEmailSentToast": "Письмо подтверждения отправлено",
     "bindEmailFailed": "Не удалось привязать почту. Проверьте адрес и попробуйте ещё раз.",
-    "telegramPrimarySignIn": "Основной способ входа — привяжите почту, чтобы отвязать"
+    "telegramPrimarySignIn": "Основной способ входа — привяжите почту, чтобы отвязать",
+    "openInBrowser": "Открыть в браузере"
   },
   "notifications": {
     "bellTooltip": "Уведомления",

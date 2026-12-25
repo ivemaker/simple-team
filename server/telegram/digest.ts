@@ -8,7 +8,7 @@ import {
   normalizeTimezone,
   zonedWallClockToUtcDate,
 } from '../timezone';
-import { formatBreadcrumbsPath, getTelegramWebBaseUrl } from './focus';
+import { buildTelegramOpenButtonUrl, formatBreadcrumbsPath } from './focus';
 import {
   normalizeDigestTime,
   normalizeNotifySettings,
@@ -100,10 +100,8 @@ async function tryClaimDueNotification(
   return true;
 }
 
-function buildTasksOverviewUrl(): string | null {
-  const base = getTelegramWebBaseUrl() || getPublicAppUrl();
-  if (!base || !/^https?:\/\//i.test(base)) return null;
-  return `${base.replace(/\/+$/, '')}/?tasks=1`;
+async function buildTasksOverviewUrl(): Promise<string | null> {
+  return buildTelegramOpenButtonUrl({ view: 'tasks' });
 }
 
 export function formatMorningDigestText(params: {
@@ -371,7 +369,7 @@ export async function runDueAndDigestTick(options?: {
             timeZone,
             lang,
           });
-          const tasksUrl = buildTasksOverviewUrl();
+          const tasksUrl = await buildTasksOverviewUrl();
           await enqueueTelegramOutbox({
             userId,
             chatId,

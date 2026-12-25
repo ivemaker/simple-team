@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.21.1] — Прямые ссылки Telegram Mini App (`startapp`), навигация по `start_param` и защита свайпов
+
+### Этап 3, шаг 3.2 (0.21.1)
+- Поднята версия клиента в `src/version.ts` до `'0.21.1'`.
+- **Компактные `startapp`-ссылки (`src/utils/telegramStartParam.ts`):**
+  - добавлен общий чистый модуль (для сервера и клиента) с функциями `encodeTelegramStartParam` (`c_<32hex>` для карточки, `r_<32hex>` для комнаты, `'tasks'`, `'inbox'` — всегда <= 64 символов), `parseTelegramStartParam` (безопасное восстановление UUID `8-4-4-4-12` или view) и `buildTelegramMiniAppUrl` (`https://t.me/<botUsername>/app?startapp=...`).
+- **Перевод inline-кнопок бота на Mini App (`server/telegram/{focus,rawApi,bot,groups,notifications,outbox,digest,media}.ts`):**
+  - в `focus.ts` добавлены `buildTelegramOpenButtonUrl` и `buildTelegramOpenButtonUrlSync` (с фолбэком на обычный веб-URL `buildSimpleTeamWebLink`, если `botUsername` недоступен), а в `rawApi.ts` — `getCachedBotUsernameSync`;
+  - все кнопки «Открыть в SimpleTeam» / «Открыть задачи» в ЛС, группах, уведомлениях (включая батчи), ответах, переводе, `/tasks`, `/today` и утренней сводке (`digest.ts` -> `view: 'tasks'`) переведены на прямые ссылки Mini App.
+- **Навигация по `start_param` и мобильный UX (`src/utils/telegramWebApp.ts`, `src/App.tsx`, `src/components/Canvas.tsx`, `src/components/ProfileModal.tsx`, `src/i18n/{ru,en}.json`):**
+  - добавлены `isInsideTelegramMiniApp()`, `getTelegramStartParam(serverStartParam?)` и `openExternalLinkFromMiniApp(url)`; в `initTelegramMiniAppViewport()` включены `ready()`, `expand()`, `disableVerticalSwipes?.()` и светлые цвета шапки/фона (`#fbfbf9`);
+  - внутри Mini App включается `overscroll-behavior: none`, а после авторизации выполняется однократный переход по `start_param` (в задачи `TasksView`, во «Входящие», к нужной комнате или карточке с фокусом);
+  - для новых аккаунтов, созданных через Telegram Mini App (`isNew: true`), добавлен мягкий закрываемый баннер с подсказкой привязать почту в Профиле;
+  - в Профиле (только внутри Mini App) добавлена кнопка «Открыть в браузере» (`WebApp.openLink`) с сохранением текущей комнаты и карточки.
+
+#### Для соцсетей / релиза
+- В SimpleTeam 0.21.1 кнопки в Telegram-боте и утренних сводках открывают нужную комнату, карточку или список задач прямо внутри Telegram Mini App. Также добавлена защита от случайного закрытия свайпом, подсказка о привязке почты для новых аккаунтов и кнопка «Открыть в браузере» в Профиле.
+
 ## [0.21.0] — Бесшовная авторизация через Telegram (Mini App и веб-вход) и привязка email
 
 ### Этап 3, шаг 3.1 (0.21.0)

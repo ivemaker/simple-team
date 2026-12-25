@@ -1842,7 +1842,9 @@ describe('Telegram Group Chats & Forum Supergroups (Stage 2, Step 2.1)', () => {
     expect(ephemeralPayloads.some((e) => e.method === 'deleteEphemeralMessage' && e.ephemeral_message_id === 800)).toBe(true);
     expect(publicMessages).toHaveLength(1);
     expect(publicMessages[0].text).toContain('Запуск Q2');
-    expect(JSON.stringify(publicMessages[0].reply_markup)).toContain(CREATED_ROOM_ID);
+    expect(JSON.stringify(publicMessages[0].reply_markup)).toContain(
+      `https://t.me/SimpleTeamBot/app?startapp=r_${CREATED_ROOM_ID.replace(/-/g, '').toLowerCase()}`
+    );
   });
 
   it('dismisses ephemeral /link via deleteEphemeralMessage and falls back to replaceCallbackQueryMessage on error (supporting ephemeral_message_id)', async () => {

@@ -1,7 +1,7 @@
 import { getSupabaseAdmin, getUserLang } from '../supabase';
 import { isValidUuid } from '../metaTags';
 import { normalizeTimezone } from '../timezone';
-import { callTelegramApi, TelegramApiError } from './rawApi';
+import { callTelegramApi, getBotInfoCached, TelegramApiError } from './rawApi';
 import {
   DEFAULT_QUIET_HOURS,
   extractStructuredNotification,
@@ -454,6 +454,11 @@ export async function flushTelegramOutbox(limit = 50): Promise<FlushOutboxStats>
     }
   }
 
+  const cachedBotUsername =
+    typeof getBotInfoCached === 'function'
+      ? ((await getBotInfoCached().catch(() => null))?.username ?? null)
+      : null;
+
   for (const group of roomGroups.values()) {
     if (group.length > 3) {
       const claimedItems: PreparedStructuredItem[] = [];
@@ -469,7 +474,12 @@ export async function flushTelegramOutbox(limit = 50): Promise<FlushOutboxStats>
           const chatId = Number(item.row.chat_id);
           await waitForRateLimit(chatId);
           const lang = item.row.user_id ? await getUserLang(item.row.user_id) : 'en';
-          const rendered = renderNotificationMessage(item.structured, lang, item.prefs.timezone);
+          const rendered = renderNotificationMessage(
+            item.structured,
+            lang,
+            item.prefs.timezone,
+            cachedBotUsername
+          );
           try {
             const tgResult = await callTelegramApi<any>('sendMessage', {
               chat_id: chatId,
@@ -515,7 +525,8 @@ export async function flushTelegramOutbox(limit = 50): Promise<FlushOutboxStats>
       const rendered = renderNotificationBatchMessage(
         claimedItems.map((i) => i.structured),
         lang,
-        first.prefs.timezone
+        first.prefs.timezone,
+        cachedBotUsername
       );
 
       try {
@@ -572,7 +583,12 @@ export async function flushTelegramOutbox(limit = 50): Promise<FlushOutboxStats>
     await waitForRateLimit(chatId);
     const userId = item.row.user_id ? String(item.row.user_id) : null;
     const lang = userId ? await getUserLang(userId) : 'en';
-    const rendered = renderNotificationMessage(item.structured, lang, item.prefs.timezone);
+    const rendered = renderNotificationMessage(
+      item.structured,
+      lang,
+      item.prefs.timezone,
+      cachedBotUsername
+    );
 
     try {
       const tgResult = await callTelegramApi<any>('sendMessage', {

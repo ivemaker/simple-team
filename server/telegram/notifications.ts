@@ -9,7 +9,11 @@ import {
   normalizeTimezone,
   zonedWallClockToUtcDate,
 } from '../timezone';
-import { buildSimpleTeamWebLink, setUserFocusRoom } from './focus';
+import {
+  buildTelegramOpenButtonUrl,
+  buildTelegramOpenButtonUrlSync,
+  setUserFocusRoom,
+} from './focus';
 import { escapeTelegramHtml } from './rawApi';
 import { markTaskDoneFromTelegram, shiftTaskPlusOneDayFromTelegram } from './dmAgent';
 
@@ -696,12 +700,16 @@ export function isStructuredNotificationOutboxRow(row: Record<string, any>): boo
   return Boolean(p.kind || p.room_title || p.actor_name || p.card_id || p.title);
 }
 
-function buildOpenUrl(roomId: string | null, cardId: string | null): string | null {
-  if (roomId && isValidUuid(roomId)) {
-    return buildSimpleTeamWebLink(roomId, cardId && isValidUuid(cardId) ? cardId : null);
-  }
-  const base = getPublicAppUrl();
-  return /^https?:\/\//i.test(base) ? `${base}/` : null;
+function buildOpenUrl(
+  roomId: string | null,
+  cardId: string | null,
+  botUsername?: string | null
+): string | null {
+  return buildTelegramOpenButtonUrlSync({
+    roomId: roomId && isValidUuid(roomId) ? roomId : null,
+    cardId: cardId && isValidUuid(cardId) ? cardId : null,
+    botUsername,
+  });
 }
 
 function resolveActorDisplay(data: StructuredNotificationData, lang: ServerLang): string {
@@ -720,7 +728,8 @@ function resolveActorDisplay(data: StructuredNotificationData, lang: ServerLang)
 export function renderNotificationMessage(
   data: StructuredNotificationData,
   lang: ServerLang,
-  userTimezone?: string | null
+  userTimezone?: string | null,
+  botUsername?: string | null
 ): RenderedTelegramNotification {
   const actorRaw = resolveActorDisplay(data, lang);
   const actor = escapeTelegramHtml(actorRaw);
@@ -731,7 +740,7 @@ export function renderNotificationMessage(
   const snippetRaw = truncateText(data.snippet, 180);
   const snippetHtml = snippetRaw ? `\n\n<blockquote>${escapeTelegramHtml(snippetRaw)}</blockquote>` : '';
 
-  const openUrl = buildOpenUrl(data.roomId, data.cardId);
+  const openUrl = buildOpenUrl(data.roomId, data.cardId, botUsername);
   const actionRefId = data.notificationId || data.outboxId || 'item';
   const taskCardTarget = data.itemCardId || data.cardId || data.parentCardId || '';
 
@@ -878,7 +887,8 @@ export function renderNotificationMessage(
 export function renderNotificationBatchMessage(
   items: StructuredNotificationData[],
   lang: ServerLang,
-  userTimezone?: string | null
+  userTimezone?: string | null,
+  botUsername?: string | null
 ): RenderedTelegramNotification {
   const first = items[0];
   const roomId = first?.roomId || null;
@@ -892,7 +902,7 @@ export function renderNotificationBatchMessage(
 
   const maxLines = 12;
   const lines = items.slice(0, maxLines).map((item) => {
-    const rendered = renderNotificationMessage(item, lang, userTimezone);
+    const rendered = renderNotificationMessage(item, lang, userTimezone, botUsername);
     const singleLine = rendered.text.split('\n')[0];
     return `• ${singleLine}`;
   });
@@ -901,7 +911,7 @@ export function renderNotificationBatchMessage(
   }
 
   const kb = new InlineKeyboard();
-  const openUrl = buildOpenUrl(roomId, null);
+  const openUrl = buildOpenUrl(roomId, null, botUsername);
   if (openUrl) {
     kb.url(st(lang, 'tg.btn_open'), openUrl);
   }
@@ -1005,7 +1015,10 @@ export async function handleNotificationReply(params: {
     await markNotificationsReadServer(userId, notifIds);
   }
 
-  const openUrl = buildOpenUrl(roomId, cardId);
+  const openUrl = await buildTelegramOpenButtonUrl({
+    roomId: roomId && isValidUuid(roomId) ? roomId : null,
+    cardId: cardId && isValidUuid(cardId) ? cardId : null,
+  });
   const kb = openUrl ? new InlineKeyboard().url(st(userLang, 'tg.btn_open'), openUrl) : undefined;
   await ctx.reply(st(userLang, 'tg.notif_reply_sent'), { reply_markup: kb });
   return true;

@@ -162,8 +162,10 @@ interface CanvasProps {
   isOfflineDemo?: boolean;
   onOpenMemoryMap?: (roomId: string, roomTitle: string) => void;
   onOpenAdmin?: () => void;
-  initialFocusTarget?: { cardId: string; roomId: string } | null;
+  initialFocusTarget?: { cardId?: string | null; roomId: string } | null;
   onClearInitialFocusTarget?: () => void;
+  initialOpenTasks?: boolean;
+  onClearInitialOpenTasks?: () => void;
 }
 
 const HINTS_KEYS = [
@@ -261,6 +263,8 @@ export const Canvas: React.FC<CanvasProps> = ({
   onOpenAdmin,
   initialFocusTarget,
   onClearInitialFocusTarget,
+  initialOpenTasks,
+  onClearInitialOpenTasks,
 }) => {
   recordCanvasRender();
   const { t, i18n } = useTranslation();
@@ -8598,7 +8602,7 @@ export const Canvas: React.FC<CanvasProps> = ({
     ]
   );
 
-  // Focus initial card / room target if specified from external screens (e.g. Memory Map)
+  // Focus initial card / room target if specified from external screens (e.g. Memory Map or Telegram Mini App)
   useEffect(() => {
     if (!initialFocusTarget) return;
     const { cardId, roomId } = initialFocusTarget;
@@ -8607,42 +8611,50 @@ export const Canvas: React.FC<CanvasProps> = ({
       switchToRoom(roomId, false);
     }
 
-    if (isOfflineDemo) {
-      const card = offlineCardsRef.current.find((c) => c.id === cardId);
-      if (card) {
-        pendingCardFocusRef.current = card;
-        pendingHighlightCardIdRef.current = card.id;
-        if (currentRoomId === roomId) {
-          requestAnimationFrame(() => {
-            handleFocusOnCard(card);
-            void flashCardAfterFocus(card.id, { selectAfter: true });
-          });
+    if (cardId) {
+      if (isOfflineDemo) {
+        const card = offlineCardsRef.current.find((c) => c.id === cardId);
+        if (card) {
+          pendingCardFocusRef.current = card;
+          pendingHighlightCardIdRef.current = card.id;
+          if (currentRoomId === roomId) {
+            requestAnimationFrame(() => {
+              handleFocusOnCard(card);
+              void flashCardAfterFocus(card.id, { selectAfter: true });
+            });
+          }
         }
-      }
-    } else {
-      const supabase = getSupabase();
-      if (supabase) {
-        supabase
-          .from('cards')
-          .select(CARD_COLUMNS)
-          .eq('id', cardId)
-          .maybeSingle()
-          .then(({ data }) => {
-            if (data) {
-              pendingCardFocusRef.current = data;
-              pendingHighlightCardIdRef.current = data.id;
-              if (currentRoomId === roomId) {
-                requestAnimationFrame(() => {
-                  handleFocusOnCard(data);
-                  void flashCardAfterFocus(data.id, { selectAfter: true });
-                });
+      } else {
+        const supabase = getSupabase();
+        if (supabase) {
+          supabase
+            .from('cards')
+            .select(CARD_COLUMNS)
+            .eq('id', cardId)
+            .maybeSingle()
+            .then(({ data }) => {
+              if (data) {
+                pendingCardFocusRef.current = data;
+                pendingHighlightCardIdRef.current = data.id;
+                if (currentRoomId === roomId) {
+                  requestAnimationFrame(() => {
+                    handleFocusOnCard(data);
+                    void flashCardAfterFocus(data.id, { selectAfter: true });
+                  });
+                }
               }
-            }
-          });
+            });
+        }
       }
     }
     onClearInitialFocusTarget?.();
   }, [initialFocusTarget, currentRoomId, isOfflineDemo, handleFocusOnCard, flashCardAfterFocus, applyRoomCamera, onClearInitialFocusTarget]);
+
+  useEffect(() => {
+    if (!initialOpenTasks) return;
+    setShowMyTasks(true);
+    onClearInitialOpenTasks?.();
+  }, [initialOpenTasks, onClearInitialOpenTasks]);
 
   // Reload cards for current room (e.g. after AI agent creates a card) and focus camera on newly created card
   const reloadCurrentRoomCards = useCallback(
@@ -18539,6 +18551,8 @@ export const Canvas: React.FC<CanvasProps> = ({
           profile={myProfile}
           userId={userId}
           userEmail={userEmail}
+          currentRoomId={currentRoomId}
+          activeCardId={selectedCardId}
           onShowToast={showToast}
           onProfileUpdated={(updated) => {
             setMyProfile((prev) => ({

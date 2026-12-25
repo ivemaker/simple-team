@@ -20,7 +20,8 @@ import {
   TelegramDmTurnResult,
 } from './dmAgent';
 import {
-  buildSimpleTeamWebLink,
+  buildTelegramOpenButtonUrl,
+  buildTelegramOpenButtonUrlSync,
   formatRoomContextLine,
   getUserRooms,
   matchRoomsByQuery,
@@ -483,12 +484,14 @@ function buildTaskActionsKeyboard(
 function buildStandardFooterKeyboard(params: {
   roomId?: string | null;
   cardId?: string | null;
+  view?: 'tasks' | 'inbox';
   mutated?: boolean;
   translateLang?: ServerLang | null;
   tasks?: DmActionableTask[];
   lang: ServerLang;
+  botUsername?: string | null;
 }): InlineKeyboard | undefined {
-  const { roomId, cardId, mutated, translateLang, tasks, lang } = params;
+  const { roomId, cardId, view, mutated, translateLang, tasks, lang, botUsername } = params;
   const kb = new InlineKeyboard();
   let hasButtons = false;
 
@@ -497,11 +500,15 @@ function buildStandardFooterKeyboard(params: {
     hasButtons = true;
   }
 
-  const webLink = roomId ? buildSimpleTeamWebLink(roomId, cardId) : null;
-  const validUrl = Boolean(webLink && /^https?:\/\//i.test(webLink));
+  const openUrl =
+    roomId || view
+      ? buildTelegramOpenButtonUrlSync({ roomId, cardId, view, botUsername })
+      : null;
+  const validUrl = Boolean(openUrl && /^https?:\/\//i.test(openUrl));
 
-  if (validUrl && webLink) {
-    kb.url(st(lang, 'tg.btn_open_simpleteam'), webLink);
+  if (validUrl && openUrl) {
+    const labelKey = view === 'tasks' ? 'tg.btn_open_tasks' : 'tg.btn_open_simpleteam';
+    kb.url(st(lang, labelKey), openUrl);
     hasButtons = true;
   }
   if (translateLang) {
@@ -743,6 +750,8 @@ async function deliverDmTurnResult(params: {
       targetLang: userLang,
     }));
 
+  const botUsername =
+    ctx.me?.username || (await getBotInfoCached().catch(() => null))?.username || null;
   const replyMarkup = buildStandardFooterKeyboard({
     roomId: result.effectiveRoomId,
     cardId: result.effectiveCardId,
@@ -750,6 +759,7 @@ async function deliverDmTurnResult(params: {
     translateLang: showTranslateBtn ? userLang : null,
     tasks: result.actionableTasks,
     lang: userLang,
+    botUsername,
   });
 
   const sent = await sendFormattedHtmlOrPlain({
@@ -842,9 +852,15 @@ async function deliverLinkOutcome(params: {
     kb.text(st(userLang, 'tg.btn_google_refresh'), 'grefresh:0').row();
     hasBtn = true;
   }
-  const webLink = outcome.roomId ? buildSimpleTeamWebLink(outcome.roomId, outcome.cardId) : null;
-  if (webLink && /^https?:\/\//i.test(webLink)) {
-    kb.url(st(userLang, 'tg.btn_open_simpleteam'), webLink);
+  const openUrl = outcome.roomId
+    ? await buildTelegramOpenButtonUrl({
+        roomId: outcome.roomId,
+        cardId: outcome.cardId,
+        botUsername: ctx.me?.username || null,
+      })
+    : null;
+  if (openUrl && /^https?:\/\//i.test(openUrl)) {
+    kb.url(st(userLang, 'tg.btn_open_simpleteam'), openUrl);
     hasBtn = true;
   }
   if (outcome.mutated) {
@@ -919,10 +935,16 @@ async function deliverMediaOutcome(params: {
   }
 
   if (outcome.kind === 'too_large') {
-    const webLink = outcome.roomId ? buildSimpleTeamWebLink(outcome.roomId, outcome.cardId) : null;
+    const openUrl = outcome.roomId
+      ? await buildTelegramOpenButtonUrl({
+          roomId: outcome.roomId,
+          cardId: outcome.cardId,
+          botUsername: ctx.me?.username || null,
+        })
+      : null;
     const kb =
-      webLink && /^https?:\/\//i.test(webLink)
-        ? new InlineKeyboard().url(st(userLang, 'tg.btn_open_simpleteam'), webLink)
+      openUrl && /^https?:\/\//i.test(openUrl)
+        ? new InlineKeyboard().url(st(userLang, 'tg.btn_open_simpleteam'), openUrl)
         : undefined;
     await ctx.reply(outcome.reply, { reply_markup: kb });
     return;
@@ -936,11 +958,14 @@ async function deliverMediaOutcome(params: {
   const footerLine = outcome.roomId
     ? formatRoomContextLine(outcome.roomPath, userLang, outcome.isInbox)
     : null;
+  const botUsername =
+    ctx.me?.username || (await getBotInfoCached().catch(() => null))?.username || null;
   const kb = buildStandardFooterKeyboard({
     roomId: outcome.roomId,
     cardId: outcome.cardId,
     mutated: outcome.mutated,
     lang: userLang,
+    botUsername,
   });
 
   const sent = await sendFormattedHtmlOrPlain({
@@ -1267,7 +1292,9 @@ function registerHandlers(bot: Bot): void {
       return;
     }
 
-    const appUrl = getSafeWebAppUrl();
+    const appUrl =
+      (await buildTelegramOpenButtonUrl({ botUsername: ctx.me?.username || null })) ||
+      getSafeWebAppUrl();
     const replyMarkup = appUrl
       ? new InlineKeyboard().url(st(guessLang, 'tg.btn_open_app'), appUrl)
       : undefined;
@@ -1470,10 +1497,13 @@ function registerHandlers(bot: Bot): void {
     await ctx.replyWithChatAction('typing').catch(() => {});
     const res = await getTasksForCommand({ userId: acc.user_id, filter, lang: userLang });
 
+    const botUsername =
+      ctx.me?.username || (await getBotInfoCached().catch(() => null))?.username || null;
     const kb = buildStandardFooterKeyboard({
       tasks: res.tasks,
-      roomId: res.tasks[0]?.roomId || acc.focus_room_id || null,
+      view: 'tasks',
       lang: userLang,
+      botUsername,
     });
 
     const sent = await ctx.reply(res.text, { reply_markup: kb });
@@ -1993,11 +2023,14 @@ function registerHandlers(bot: Bot): void {
     const footerLine = pending.roomPath
       ? formatRoomContextLine(pending.roomPath, userLang, false)
       : null;
+    const botUsername =
+      ctx.me?.username || (await getBotInfoCached().catch(() => null))?.username || null;
     const kb = buildStandardFooterKeyboard({
       roomId: execRes.roomId,
       cardId: execRes.targetCardId || null,
       mutated: execRes.mutated,
       lang: userLang,
+      botUsername,
     });
 
     if (fromGroupChatId) {
@@ -2164,11 +2197,14 @@ function registerHandlers(bot: Bot): void {
         skipUserMessagePersist: true,
         lang: userLang,
       });
+      const botUsername =
+        ctx.me?.username || (await getBotInfoCached().catch(() => null))?.username || null;
       const kb = buildStandardFooterKeyboard({
         roomId: turnResult.effectiveRoomId,
         cardId: turnResult.effectiveCardId,
         mutated: turnResult.mutated,
         lang: userLang,
+        botUsername,
       });
       const htmlBody = markdownToTelegramHtml(turnResult.reply);
       const sent = await ctx.api
@@ -2299,10 +2335,16 @@ function registerHandlers(bot: Bot): void {
 
       const translatedMd = formatTranslatedCardForTelegram(trRes.snapshot, targetLang, userLang);
       const roomIdForLink = trRes.snapshot.roomId || (mapRow?.room_id as string | undefined) || null;
-      const webLink = roomIdForLink ? buildSimpleTeamWebLink(roomIdForLink, cardId) : null;
+      const openUrl = roomIdForLink
+        ? await buildTelegramOpenButtonUrl({
+            roomId: roomIdForLink,
+            cardId,
+            botUsername: botInfo?.username || ctx.me?.username || null,
+          })
+        : null;
       const kb =
-        webLink && /^https?:\/\//i.test(webLink)
-          ? new InlineKeyboard().url(st(userLang, 'tg.btn_open_simpleteam'), webLink)
+        openUrl && /^https?:\/\//i.test(openUrl)
+          ? new InlineKeyboard().url(st(userLang, 'tg.btn_open_simpleteam'), openUrl)
           : undefined;
 
       if (tracker) await tracker.cleanup();
@@ -2395,12 +2437,17 @@ function registerHandlers(bot: Bot): void {
 
     await ctx.answerCallbackQuery({ text: undoRes.message });
     if (undoRes.undone) {
-      const kb = roomId
-        ? new InlineKeyboard().url(
-            st(userLang, 'tg.btn_open_simpleteam'),
-            buildSimpleTeamWebLink(roomId, mapRow?.entity_id || null)
-          )
-        : undefined;
+      const undoOpenUrl = roomId
+        ? await buildTelegramOpenButtonUrl({
+            roomId,
+            cardId: mapRow?.entity_id || null,
+            botUsername: ctx.me?.username || null,
+          })
+        : null;
+      const kb =
+        undoOpenUrl && /^https?:\/\//i.test(undoOpenUrl)
+          ? new InlineKeyboard().url(st(userLang, 'tg.btn_open_simpleteam'), undoOpenUrl)
+          : undefined;
       if (isEphemeral) {
         const cbThreadId = (ctx.callbackQuery?.message as any)?.message_thread_id;
         await updateCallbackPrivateMessage({
@@ -2496,10 +2543,13 @@ function registerHandlers(bot: Bot): void {
       await ctx.answerCallbackQuery({ text: res.message, show_alert: !res.ok });
       if (res.ok) {
         const remaining = tasks.filter((_, i) => i !== idx);
+        const botUsername =
+          ctx.me?.username || (await getBotInfoCached().catch(() => null))?.username || null;
         const nextKb = buildStandardFooterKeyboard({
           tasks: remaining,
-          roomId: task.roomId,
+          view: 'tasks',
           lang: userLang,
+          botUsername,
         });
         const expiresAt = mapRow.expires_at || new Date(Date.now() + TASK_BUTTONS_TTL_MS).toISOString();
         if (isEphemeral) {
@@ -2737,11 +2787,14 @@ function registerHandlers(bot: Bot): void {
     });
 
     const footerLine = formatRoomContextLine(execRes.roomPath, userLang, execRes.isInbox);
+    const botUsername =
+      ctx.me?.username || (await getBotInfoCached().catch(() => null))?.username || null;
     const kb = buildStandardFooterKeyboard({
       roomId: execRes.roomId,
       cardId: execRes.cardId,
       mutated: execRes.mutated,
       lang: userLang,
+      botUsername,
     });
     const sent = await sendFormattedHtmlOrPlain({
       ctx,
@@ -2893,10 +2946,14 @@ function registerHandlers(bot: Bot): void {
     }
 
     await deleteTelegramMessageMap(chatId, msgId);
-    const webLink = buildSimpleTeamWebLink(refreshed.room_id || item.roomId, refreshed.card_id || item.cardId);
+    const openUrl = await buildTelegramOpenButtonUrl({
+      roomId: refreshed.room_id || item.roomId,
+      cardId: refreshed.card_id || item.cardId,
+      botUsername: ctx.me?.username || null,
+    });
     const kb =
-      webLink && /^https?:\/\//i.test(webLink)
-        ? new InlineKeyboard().url(st(userLang, 'tg.btn_open_simpleteam'), webLink)
+      openUrl && /^https?:\/\//i.test(openUrl)
+        ? new InlineKeyboard().url(st(userLang, 'tg.btn_open_simpleteam'), openUrl)
         : undefined;
     try {
       await ctx.editMessageReplyMarkup({ reply_markup: kb });
@@ -3144,7 +3201,9 @@ function registerHandlers(bot: Bot): void {
 
     const acc = await resolveTelegramAccount(tgUserId);
     if (!acc) {
-      const appUrl = getSafeWebAppUrl();
+      const appUrl =
+        (await buildTelegramOpenButtonUrl({ botUsername: ctx.me?.username || null })) ||
+        getSafeWebAppUrl();
       const replyMarkup = appUrl
         ? new InlineKeyboard().url(st(guessLang, 'tg.btn_open_app'), appUrl)
         : undefined;
@@ -3367,7 +3426,9 @@ function registerHandlers(bot: Bot): void {
 
     const acc = await resolveTelegramAccount(tgUserId);
     if (!acc) {
-      const appUrl = getSafeWebAppUrl();
+      const appUrl =
+        (await buildTelegramOpenButtonUrl({ botUsername: ctx.me?.username || null })) ||
+        getSafeWebAppUrl();
       const replyMarkup = appUrl
         ? new InlineKeyboard().url(st(guessLang, 'tg.btn_open_app'), appUrl)
         : undefined;
@@ -3565,7 +3626,9 @@ export async function processTelegramBufferedBatch(params: {
 
   const acc = await resolveTelegramAccount(tgUserId);
   if (!acc) {
-    const appUrl = getSafeWebAppUrl();
+    const appUrl =
+      (await buildTelegramOpenButtonUrl({ botUsername: ctx.me?.username || null })) ||
+      getSafeWebAppUrl();
     const replyMarkup = appUrl
       ? new InlineKeyboard().url(st(guessLang, 'tg.btn_open_app'), appUrl)
       : undefined;
