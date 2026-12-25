@@ -315,7 +315,13 @@ export async function runTelegramDmTurn(params: {
     typeof payload.switchedRoom?.isInbox === 'boolean'
       ? payload.switchedRoom.isInbox
       : resolvedIsInbox;
-  const effectiveCardId = payload.targetCardId || payload.newCardId || payload.cardId || resolvedCardId || null;
+  const singleUsedCardId =
+    Array.isArray(payload.usedCardIds) && payload.usedCardIds.length === 1
+      ? payload.usedCardIds[0]
+      : null;
+  const effectiveCardId = payload.switchedRoom
+    ? null
+    : payload.targetCardId || payload.newCardId || payload.cardId || singleUsedCardId || resolvedCardId || null;
 
   await saveDmMessage({
     userId,

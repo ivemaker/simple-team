@@ -13,6 +13,9 @@ const {
   mockUploadCardAttachmentBuffer,
   mockDescribeAttachmentWithTitle,
   mockMaybeRenameCardFromAttachment,
+  mockTranslateCardServer,
+  mockCheckCardOffersTranslation,
+  mockFormatTranslatedCardForTelegram,
 } = vi.hoisted(() => ({
   mockGetSupabaseAdmin: vi.fn(),
   mockGetUserLang: vi.fn(),
@@ -26,6 +29,9 @@ const {
   mockUploadCardAttachmentBuffer: vi.fn(),
   mockDescribeAttachmentWithTitle: vi.fn(),
   mockMaybeRenameCardFromAttachment: vi.fn(),
+  mockTranslateCardServer: vi.fn(),
+  mockCheckCardOffersTranslation: vi.fn(),
+  mockFormatTranslatedCardForTelegram: vi.fn(),
 }));
 
 vi.mock('../supabase', () => ({
@@ -71,8 +77,19 @@ vi.mock('../services/agentCore', async (importOriginal) => {
   };
 });
 
+vi.mock('../services/translator', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../services/translator')>();
+  return {
+    ...actual,
+    translateCardServer: mockTranslateCardServer,
+    checkCardOffersTranslation: mockCheckCardOffersTranslation,
+    formatTranslatedCardForTelegram: mockFormatTranslatedCardForTelegram,
+  };
+});
+
 import {
   getEffectiveThreadId,
+  parseGroupNewRoomInput,
   shouldProcessGroupMessage,
 } from '../telegram/groups';
 import {
@@ -2354,4 +2371,193 @@ describe('Telegram Group Chats & Forum Supergroups (Stage 2, Step 2.1)', () => {
     expect(publicMessages[publicMessages.length - 1].text).toContain('Удалена 1 карточка.');
   });
 });
+
+describe('Telegram 0.20.5 (/link room description + inline tr_card translation)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    resetTelegramBotForTests();
+    resetAuditCleanupThrottleForTests();
+    setRawTelegramApiHandlerForTests((method, payload) => mockCallTelegramApi(method, payload));
+    process.env.APP_URL = 'https://simpleteam.example.com';
+    process.env.TELEGRAM_BOT_TOKEN = 'test-bot-token';
+    mockGetUserLang.mockResolvedValue('ru');
+    mockGetBotInfoCached.mockResolvedValue({
+      id: BOT_ID,
+      username: BOT_USERNAME,
+      first_name: 'SimpleTeam',
+    });
+    mockEnsureUserInboxRoom.mockResolvedValue({ roomId: ROOM_INBOX, title: 'Входящие' });
+    mockCheckCardOffersTranslation.mockResolvedValue(false);
+  });
+
+  afterEach(() => {
+    setRawTelegramApiHandlerForTests(null);
+    setTelegramBotApiTransformerForTests(null);
+    resetTelegramBotForTests();
+  });
+
+  it('parseGroupNewRoomInput supports "Title | Description" and multiline "Title\\nDescription"', () => {
+    expect(parseGroupNewRoomInput('Спринт 12 | Подготовка релиза и фикс багов')).toEqual({
+      title: 'Спринт 12',
+      description: 'Подготовка релиза и фикс багов',
+    });
+    expect(parseGroupNewRoomInput('Дизайн-система\n- Токены\n- Кнопки')).toEqual({
+      title: 'Дизайн-система',
+      description: '- Токены\n- Кнопки',
+    });
+    expect(parseGroupNewRoomInput('Просто комната')).toEqual({
+      title: 'Просто комната',
+      description: '',
+    });
+  });
+
+  it('renders tr_card:ru button for foreign card answers and handles tr_card:ru callback via translateCardServer', async () => {
+    const publicMessages: any[] = [];
+    const ephemeralMessages: any[] = [];
+    const mapRows = new Map<string, any>();
+
+    mockCheckCardOffersTranslation.mockResolvedValue(true);
+    mockTranslateCardServer.mockResolvedValueOnce({
+      finished: true,
+      remaining: 0,
+      translated: 2,
+      totalForeignCount: 2,
+      card: { title_translations: null, body_translations: null, checklist_translations: null },
+      attachments: {},
+      snapshot: {
+        id: 'card-en-1',
+        roomId: ROOM_A,
+        type: 'note',
+        title: 'Дорожная карта Q3',
+        originalTitle: 'Q3 Roadmap',
+        body: 'Подробный план релиза.',
+        checklist: [],
+        attachmentDescriptions: [],
+      },
+    });
+    mockFormatTranslatedCardForTelegram.mockReturnValue(
+      '🌐 **Дорожная карта Q3**\n\nПодробный план релиза.'
+    );
+
+    mockGetSupabaseAdmin.mockImplementation(() => ({
+      rpc: async (fn: string) => {
+        if (fn === 'user_can_edit_room' || fn === 'user_has_room_access') return { data: true, error: null };
+        if (fn === 'get_user_rooms') {
+          return { data: [{ id: ROOM_A, title: 'Product', path: 'Product', parent_room_id: null }], error: null };
+        }
+        return { data: null, error: null };
+      },
+      from: (table: string) => {
+        if (table === 'tg_accounts') {
+          return makeSelectChain(async () => ({ data: { user_id: USER_EDITOR, lang: 'ru' }, error: null }));
+        }
+        if (table === 'tg_chats') {
+          return makeSelectChain(async () => ({
+            data: {
+              id: 'lnk-tr',
+              chat_id: -100888,
+              thread_id: null,
+              room_id: ROOM_A,
+            },
+            error: null,
+          }));
+        }
+        if (table === 'rooms') {
+          return makeSelectChain(async () => ({
+            data: { id: ROOM_A, title: 'Product', owner_id: USER_OWNER },
+            error: null,
+          }));
+        }
+        if (table === 'profiles') {
+          return makeSelectChain(async () => ({ data: { timezone: 'Europe/Moscow' }, error: null }));
+        }
+        if (table === 'tg_message_map') {
+          const chain: any = makeSelectChain(async (filters) => {
+            const c = filters.find((f) => f.col === 'chat_id')?.val;
+            const m = filters.find((f) => f.col === 'message_id')?.val;
+            return { data: mapRows.get(`${c}:${m}`) || null, error: null };
+          });
+          chain.upsert = async (row: any) => {
+            mapRows.set(`${row.chat_id}:${row.message_id}`, row);
+            return { data: row, error: null };
+          };
+          chain.delete = () => chain;
+          return chain;
+        }
+        return makeSelectChain(async () => ({ data: null, error: null }));
+      },
+    }));
+
+    mockCallTelegramApi.mockImplementation(async (method, payload) => {
+      if (method === 'sendMessage' && payload?.ephemeral_message_parameters) {
+        ephemeralMessages.push(payload);
+        return { message_id: 0, ephemeral_message_id: 88001, is_ephemeral: true, chat: { id: -100888 } };
+      }
+      return { ok: true };
+    });
+
+    setTelegramBotApiTransformerForTests(async (_prev, method, payload) => {
+      if (method === 'getMe') {
+        return {
+          ok: true,
+          result: { id: BOT_ID, is_bot: true, first_name: 'SimpleTeam', username: BOT_USERNAME },
+        } as any;
+      }
+      if (method === 'sendMessage') {
+        publicMessages.push(payload);
+        return { ok: true, result: { message_id: 555, chat: { id: (payload as any).chat_id } } } as any;
+      }
+      return { ok: true, result: true } as any;
+    });
+
+    mockRunRoomAgentTurn.mockResolvedValueOnce({
+      payload: {
+        reply: 'Карточка **Q3 Roadmap** найдена.',
+        mutated: false,
+        targetCardId: 'card-en-1',
+        usedCardIds: ['card-en-1'],
+      },
+    });
+
+    await processTelegramUpdate({
+      update_id: 8101,
+      message: {
+        message_id: 10,
+        date: 1700000700,
+        chat: { id: -100888, type: 'supergroup', title: 'Product Chat' },
+        from: { id: 7001, is_bot: false, first_name: 'Editor', language_code: 'ru' },
+        text: '@SimpleTeamBot покажи Q3 Roadmap',
+        entities: [{ type: 'mention', offset: 0, length: 14 }],
+      },
+    });
+
+    expect(publicMessages).toHaveLength(1);
+    const buttons = publicMessages[0].reply_markup.inline_keyboard.flat();
+    expect(buttons.some((b: any) => b.callback_data === 'tr_card:ru')).toBe(true);
+    expect(mapRows.get('-100888:555')?.payload?.cardId).toBe('card-en-1');
+
+    // User clicks "🌐 Перевести"
+    await processTelegramUpdate({
+      update_id: 8102,
+      callback_query: {
+        id: 'cb-tr-1',
+        from: { id: 7001, is_bot: false, first_name: 'Editor', language_code: 'ru' },
+        message: { message_id: 555, date: 1700000705, chat: { id: -100888, type: 'supergroup' } },
+        chat_instance: 'ci',
+        data: 'tr_card:ru',
+      } as any,
+    });
+
+    expect(mockTranslateCardServer).toHaveBeenCalledWith({
+      cardId: 'card-en-1',
+      targetLang: 'ru',
+      userId: USER_EDITOR,
+      channel: 'telegram',
+      runFullCycle: true,
+    });
+    expect(ephemeralMessages).toHaveLength(1);
+    expect(ephemeralMessages[0].text).toContain('Дорожная карта Q3');
+  });
+});
+
 

@@ -2,6 +2,11 @@ import { Bot, Context, InlineKeyboard, Transformer } from 'grammy';
 import { AgentProgressStage, ServerLang, st } from '../i18n';
 import { DmActionableTask, DmAmbiguousChoice, DmPendingConfirmationPayload } from '../services/agentCore';
 import { refreshGoogleAttachmentForUser } from '../services/attachments';
+import {
+  checkCardOffersTranslation,
+  formatTranslatedCardForTelegram,
+  translateCardServer,
+} from '../services/translator';
 import { getSupabaseAdmin, getUserLang } from '../supabase';
 import {
   executeTelegramConfirmedAction,
@@ -478,10 +483,11 @@ function buildStandardFooterKeyboard(params: {
   roomId?: string | null;
   cardId?: string | null;
   mutated?: boolean;
+  translateLang?: ServerLang | null;
   tasks?: DmActionableTask[];
   lang: ServerLang;
 }): InlineKeyboard | undefined {
-  const { roomId, cardId, mutated, tasks, lang } = params;
+  const { roomId, cardId, mutated, translateLang, tasks, lang } = params;
   const kb = new InlineKeyboard();
   let hasButtons = false;
 
@@ -495,6 +501,10 @@ function buildStandardFooterKeyboard(params: {
 
   if (validUrl && webLink) {
     kb.url(st(lang, 'tg.btn_open_simpleteam'), webLink);
+    hasButtons = true;
+  }
+  if (translateLang) {
+    kb.text(st(lang, 'tg.btn_translate_card'), `tr_card:${translateLang}`);
     hasButtons = true;
   }
   if (mutated) {
@@ -723,11 +733,20 @@ async function deliverDmTurnResult(params: {
 
   const replyPrefix = result.focusReset ? `${st(userLang, 'tg.focus_expired_note')}\n\n` : '';
   const bodyMarkdown = `${replyPrefix}${result.reply}`;
+  const isAlreadyTranslatedReply = String(result.reply || '').trim().startsWith('🌐');
+  const showTranslateBtn =
+    Boolean(result.effectiveCardId) &&
+    !isAlreadyTranslatedReply &&
+    (await checkCardOffersTranslation({
+      cardId: result.effectiveCardId,
+      targetLang: userLang,
+    }));
 
   const replyMarkup = buildStandardFooterKeyboard({
     roomId: result.effectiveRoomId,
     cardId: result.effectiveCardId,
     mutated: result.mutated,
+    translateLang: showTranslateBtn ? userLang : null,
     tasks: result.actionableTasks,
     lang: userLang,
   });
@@ -773,6 +792,15 @@ async function deliverDmTurnResult(params: {
         entityType: result.effectiveCardId ? 'card' : 'room',
         entityId: result.effectiveCardId || result.effectiveRoomId,
         roomId: result.effectiveRoomId,
+        ...(result.effectiveCardId
+          ? {
+              payload: {
+                userId,
+                roomId: result.effectiveRoomId,
+                cardId: result.effectiveCardId,
+              },
+            }
+          : {}),
       });
     }
   }
@@ -2128,6 +2156,122 @@ function registerHandlers(bot: Bot): void {
       result: turnResult,
       enableDraftStream: false,
     });
+  });
+
+  // Quick card translate button callback (`tr_card:ru` / `tr_card:en`)
+  bot.callbackQuery(/^tr_card:(en|ru)$/, async (ctx) => {
+    const tgUserId = ctx.from?.id;
+    const target = getCallbackPrivateTarget(ctx);
+    const guessLang = guessTelegramLang(ctx);
+    if (!tgUserId || !target) {
+      await ctx.answerCallbackQuery();
+      return;
+    }
+    const { mapChatId: chatId, msgId } = target;
+    const acc = await resolveTelegramAccount(tgUserId);
+    if (!acc) {
+      await ctx.answerCallbackQuery({ text: st(guessLang, 'tg.dm_unlinked'), show_alert: true });
+      return;
+    }
+    const userLang = await getUserLang(acc.user_id);
+    const targetLang = ctx.match[1] as 'en' | 'ru';
+
+    const mapRow = await loadTelegramMessageMap(chatId, msgId);
+    const cardId =
+      (typeof mapRow?.payload?.cardId === 'string' && mapRow.payload.cardId) ||
+      (mapRow?.entity_type !== 'room' && typeof mapRow?.entity_id === 'string' ? mapRow.entity_id : '') ||
+      '';
+
+    if (!cardId) {
+      await ctx.answerCallbackQuery({
+        text: st(userLang, 'tg.translate_card_not_found'),
+        show_alert: true,
+      });
+      return;
+    }
+
+    await ctx.answerCallbackQuery({ text: st(userLang, 'tg.translate_card_progress') });
+
+    const isGroup = isGroupChatType(ctx.chat?.type);
+    const threadId =
+      isGroup && typeof (ctx.callbackQuery?.message as any)?.message_thread_id === 'number'
+        ? (ctx.callbackQuery?.message as any).message_thread_id
+        : null;
+    const botInfo = isGroup ? await getBotInfoCached().catch(() => null) : null;
+
+    let tracker: TelegramProgressTracker | null = null;
+    if (!isGroup) {
+      tracker = createTelegramProgressTracker({
+        api: ctx.api,
+        chatId,
+        lang: userLang,
+        initialSteps: 2,
+      });
+      await tracker.start(1, st(userLang, 'tg.translate_card_progress'));
+    }
+
+    try {
+      const trRes = await translateCardServer({
+        cardId,
+        targetLang,
+        userId: acc.user_id,
+        channel: 'telegram',
+        runFullCycle: true,
+      });
+
+      const translatedMd = formatTranslatedCardForTelegram(trRes.snapshot, targetLang, userLang);
+      const roomIdForLink = trRes.snapshot.roomId || (mapRow?.room_id as string | undefined) || null;
+      const webLink = roomIdForLink ? buildSimpleTeamWebLink(roomIdForLink, cardId) : null;
+      const kb =
+        webLink && /^https?:\/\//i.test(webLink)
+          ? new InlineKeyboard().url(st(userLang, 'tg.btn_open_simpleteam'), webLink)
+          : undefined;
+
+      if (tracker) await tracker.cleanup();
+
+      if (isGroup) {
+        await sendGroupPrivateReply({
+          api: ctx.api,
+          chatId,
+          threadId,
+          tgUserId,
+          isLinkedUser: true,
+          lang: userLang,
+          text: markdownToTelegramHtml(translatedMd).slice(0, 4096),
+          parseMode: 'HTML',
+          replyMarkup: kb,
+          botUsername: botInfo?.username || null,
+          replyToMessageId: msgId,
+        });
+      } else {
+        await sendFormattedHtmlOrPlain({
+          ctx,
+          markdownText: translatedMd,
+          replyMarkup: kb,
+        });
+      }
+    } catch (err: any) {
+      if (tracker) await tracker.cleanup();
+      const errText =
+        err?.status === 403 || err?.status === 404
+          ? st(userLang, 'tg.translate_card_not_found')
+          : st(userLang, 'tg.translate_card_failed');
+      if (isGroup) {
+        await sendGroupPrivateReply({
+          api: ctx.api,
+          chatId,
+          threadId,
+          tgUserId,
+          isLinkedUser: true,
+          lang: userLang,
+          text: errText,
+          botUsername: botInfo?.username || null,
+          replyToMessageId: msgId,
+        });
+      } else {
+        await ctx.reply(errText).catch(() => {});
+      }
+    }
   });
 
   // Inline Undo button callback

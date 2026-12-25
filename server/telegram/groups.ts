@@ -4,6 +4,7 @@ import { updateCardEmbedding } from '../gemini';
 import { ServerLang, st } from '../i18n';
 import { isValidUuid } from '../metaTags';
 import { runRoomAgentTurn } from '../services/agentCore';
+import { checkCardOffersTranslation } from '../services/translator';
 import {
   describeAttachmentWithTitle,
   extractCreateMediaCardsResult,
@@ -548,15 +549,19 @@ function buildPublicGroupReplyMarkup(params: {
   roomId: string;
   cardId?: string | null;
   mutated?: boolean;
+  translateLang?: ServerLang | null;
   lang: ServerLang;
 }): InlineKeyboard | undefined {
   const webLink = buildSimpleTeamWebLink(params.roomId, params.cardId);
   const validUrl = Boolean(webLink && /^https?:\/\//i.test(webLink));
-  if (!validUrl && !params.mutated) return undefined;
+  if (!validUrl && !params.mutated && !params.translateLang) return undefined;
 
   const kb = new InlineKeyboard();
   if (validUrl && webLink) {
     kb.url(st(params.lang, 'tg.btn_open_simpleteam'), webLink);
+  }
+  if (params.translateLang) {
+    kb.text(st(params.lang, 'tg.btn_translate_card'), `tr_card:${params.translateLang}`);
   }
   if (params.mutated) {
     kb.text(st(params.lang, 'tg.btn_undo'), 'undo:last');
@@ -1776,6 +1781,27 @@ async function findPendingNewRoomLinkMap(params: {
   }
 }
 
+export function parseGroupNewRoomInput(raw: string): { title: string; description: string } {
+  const normalized = (raw || '').replace(/\r\n/g, '\n').trim();
+  if (!normalized) return { title: '', description: '' };
+
+  const lines = normalized.split('\n');
+  const firstLine = (lines[0] || '').trim();
+  const restLinesText = lines.slice(1).join('\n').trim();
+
+  let titlePart = firstLine;
+  let pipeDesc = '';
+  const pipeIdx = firstLine.indexOf('|');
+  if (pipeIdx !== -1) {
+    titlePart = firstLine.slice(0, pipeIdx).trim();
+    pipeDesc = firstLine.slice(pipeIdx + 1).trim();
+  }
+
+  const description = [pipeDesc, restLinesText].filter(Boolean).join('\n').trim().slice(0, 4000);
+  const title = titlePart.replace(/\s+/g, ' ').trim().slice(0, 120);
+  return { title, description };
+}
+
 async function completeGroupNewRoomCreation(params: {
   ctx: Context;
   userId: string;
@@ -1848,7 +1874,9 @@ async function completeGroupNewRoomCreation(params: {
     return;
   }
 
-  const cleanTitle = desiredTitle.replace(/\s+/g, ' ').trim().slice(0, 120);
+  const parsedNewRoom = parseGroupNewRoomInput(desiredTitle);
+  const cleanTitle = parsedNewRoom.title || desiredTitle.replace(/\s+/g, ' ').trim().slice(0, 120);
+  const roomDescription = parsedNewRoom.description;
   let finalTitle = cleanTitle;
   try {
     const { data: uniqueTitle } = await supabase.rpc('next_available_card_title', {
@@ -1865,13 +1893,25 @@ async function completeGroupNewRoomCreation(params: {
 
   let newRoomId: string | null = null;
   try {
+    let inheritedOwnerId = userId;
+    try {
+      const { data: parentRoomRow } = await supabase
+        .from('rooms')
+        .select('owner_id')
+        .eq('id', parentRoomId)
+        .maybeSingle();
+      if (parentRoomRow?.owner_id) {
+        inheritedOwnerId = parentRoomRow.owner_id;
+      }
+    } catch {}
+
     const pos = await getNextRightmostCardPosition(supabase, parentRoomId);
     const { data: newCard, error: cardErr } = await supabase
       .from('cards')
       .insert({
         room_id: parentRoomId,
         title: finalTitle,
-        body: '',
+        body: roomDescription,
         pos_x: pos.x,
         pos_y: pos.y,
         width: 240,
@@ -1891,7 +1931,7 @@ async function completeGroupNewRoomCreation(params: {
       .insert({
         title: finalTitle,
         parent_card_id: newCard.id,
-        owner_id: userId,
+        owner_id: inheritedOwnerId,
         created_by: userId,
       })
       .select('id')
@@ -2587,11 +2627,27 @@ export async function handleGroupMessage(ctx: Context): Promise<void> {
         payload.actionUndone ||
         payload.actionRedone
     );
-    const targetCardId = payload.targetCardId || payload.newCardId || payload.cardId || null;
+    const targetCardId =
+      payload.targetCardId ||
+      payload.newCardId ||
+      payload.cardId ||
+      (Array.isArray(payload.usedCardIds) && payload.usedCardIds.length === 1
+        ? payload.usedCardIds[0]
+        : null) ||
+      null;
+    const isAlreadyTranslatedReply = String(payload.reply || '').trim().startsWith('🌐');
+    const showTranslateBtn =
+      Boolean(targetCardId) &&
+      !isAlreadyTranslatedReply &&
+      (await checkCardOffersTranslation({
+        cardId: targetCardId,
+        targetLang: userLang,
+      }));
     const replyMarkup = buildPublicGroupReplyMarkup({
       roomId: binding.room_id,
       cardId: targetCardId,
       mutated,
+      translateLang: showTranslateBtn ? userLang : null,
       lang: userLang,
     });
 
@@ -2627,12 +2683,12 @@ export async function handleGroupMessage(ctx: Context): Promise<void> {
       });
     }
 
-    if (sent && mutated) {
+    if (sent && (mutated || showTranslateBtn)) {
       await saveGroupMessageMap({
         chatId,
         messageId: sent.message_id,
         userId: acc.user_id,
-        entityType: 'action',
+        entityType: mutated ? 'action' : 'card',
         entityId: targetCardId,
         roomId: binding.room_id,
         payload: {

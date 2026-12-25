@@ -34,6 +34,7 @@ import {
 import { computeArrangedPositions, ArrangeMode } from '../../src/utils/arrangeCards';
 import { detectTextLang } from '../../src/utils/textLang';
 import { inspectCardTranslationState } from '../../src/utils/cardTranslationPieces';
+import { formatTranslatedCardForTelegram, translateCardServer } from './translator';
 
 interface NormalizedChecklistGroup {
   id: string;
@@ -878,6 +879,32 @@ const AGENT_TOOLS = [
         },
       },
       {
+        name: 'create_room',
+        description:
+          'Create a new nested sub-room (folder / project space) inside the current room. Use this — NOT create_card — whenever the user asks to create a room, folder, project, or space.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            title: {
+              type: 'STRING',
+              description:
+                'Clean, concise room name of 2-5 words (e.g. "Маркетинг", "Запуск Лендинга", "Q3 Roadmap"). Never copy the full user command.',
+            },
+            description: {
+              type: 'STRING',
+              description:
+                'Optional Markdown description of the room purpose, goals, or scope saved on the room card body.',
+            },
+            switch_focus: {
+              type: 'BOOLEAN',
+              description:
+                'In Telegram DM, set true to switch active focus immediately into the newly created room (e.g. "создай комнату X и перейди в неё").',
+            },
+          },
+          required: ['title'],
+        },
+      },
+      {
         name: 'create_card',
         description: 'Create a new note or task card in the current room.',
         parameters: {
@@ -1342,6 +1369,46 @@ const AGENT_TOOLS = [
   },
 ];
 
+const MANAGE_ROOM_ACCESS_DECLARATION = {
+  name: 'manage_room_access',
+  description:
+    'List room members, grant access (viewer or editor), or revoke access for a user by Telegram @username, SimpleTeam @nickname, display name, or email.',
+  parameters: {
+    type: 'OBJECT',
+    properties: {
+      action: {
+        type: 'STRING',
+        enum: ['grant', 'revoke', 'list'],
+        description: 'Action to perform: list members, grant/update role, or revoke access.',
+      },
+      target_user: {
+        type: 'STRING',
+        description:
+          'User identifier for grant/revoke: Telegram @username, @nickname, display name, or email.',
+      },
+      role: {
+        type: 'STRING',
+        enum: ['viewer', 'editor'],
+        description: 'Role to grant (viewer or editor). Required when action="grant".',
+      },
+      room_ref: {
+        type: 'STRING',
+        description: 'Optional room name or ID; defaults to the current room.',
+      },
+    },
+    required: ['action'],
+  },
+};
+
+const TELEGRAM_GROUP_TOOLS = [
+  {
+    functionDeclarations: [
+      ...AGENT_TOOLS[0].functionDeclarations,
+      MANAGE_ROOM_ACCESS_DECLARATION,
+    ],
+  },
+];
+
 const DM_EXTRA_TOOL_DECLARATIONS = [
   {
     name: 'get_my_tasks',
@@ -1454,6 +1521,7 @@ const DM_PERSONAL_TOOLS = [
     functionDeclarations: [
       ...AGENT_TOOLS[0].functionDeclarations,
       ...DM_EXTRA_TOOL_DECLARATIONS,
+      MANAGE_ROOM_ACCESS_DECLARATION,
     ],
   },
 ];
@@ -1865,6 +1933,175 @@ async function executeConfirmedAction(params: {
         itemsCount: bulkRes.itemsCreated,
         listsCount: bulkRes.listsCreated,
         title: targetCardTitle,
+      });
+    }
+
+    case 'translate_cards': {
+      const targetLang: 'en' | 'ru' = p.targetLang === 'en' ? 'en' : 'ru';
+      const cardIds: string[] = Array.isArray(p.cardIds) ? p.cardIds : [];
+      if (cardIds.length === 0) {
+        return st(lang, 'translate.none_matched');
+      }
+      let translatedCount = 0;
+      let partialCount = 0;
+      let lastSnapshotTitle = '';
+      for (const cid of cardIds) {
+        const res = await translateCardServer({
+          cardId: cid,
+          targetLang,
+          userId,
+          channel,
+          supabase,
+          runFullCycle: true,
+        });
+        if (res.translated > 0 || res.finished) translatedCount++;
+        if (!res.finished) partialCount++;
+        lastSnapshotTitle = res.snapshot.title || lastSnapshotTitle;
+      }
+      if (cardIds.length === 1) {
+        flags.targetCardId = cardIds[0];
+        return st(lang, 'translate.telegram_done_single', {
+          title: lastSnapshotTitle || st(lang, 'action.unnamed_card'),
+        });
+      }
+      if (partialCount > 0) {
+        return st(lang, 'translate.telegram_partial', {
+          done: translatedCount,
+          count: cardIds.length,
+        });
+      }
+      return st(lang, 'translate.telegram_done_many', { count: translatedCount });
+    }
+
+    case 'manage_room_access': {
+      const accessAction = p.accessAction === 'revoke' ? 'revoke' : 'grant';
+      const targetRoomId: string = String(p.roomId || roomId);
+      const roomTitleStr: string = String(p.roomTitle || st(lang, 'format.current_room'));
+      const targetUserId: string = String(p.targetUserId || '');
+      const userLabel: string = String(p.userLabel || targetUserId);
+      const role: 'viewer' | 'editor' = p.role === 'editor' ? 'editor' : 'viewer';
+      const roleLabel = st(lang, role === 'editor' ? 'tg.notif_role_editor' : 'tg.notif_role_viewer');
+
+      if (!targetUserId) {
+        return st(lang, 'access.target_required');
+      }
+
+      let isOwner = false;
+      try {
+        const ownerRes = await supabase.rpc('is_room_tree_owner', {
+          target_room_id: targetRoomId,
+          uid: userId,
+        });
+        isOwner = ownerRes.data === true;
+      } catch {}
+
+      const { data: canEditTarget } = await supabase.rpc('user_can_edit_room', {
+        target_room_id: targetRoomId,
+        uid: userId,
+      });
+      if (!isOwner && canEditTarget !== true) {
+        return st(lang, 'access.forbidden_manage');
+      }
+
+      let existingRow: { id: string; role?: string; granted_by?: string | null } | null = null;
+      try {
+        const { data: row } = await supabase
+          .from('room_access')
+          .select('id, role, granted_by')
+          .eq('room_id', targetRoomId)
+          .eq('user_id', targetUserId)
+          .maybeSingle();
+        if (row?.id) existingRow = row as any;
+      } catch {}
+
+      if (accessAction === 'revoke') {
+        if (!existingRow?.id) {
+          return st(lang, 'access.already_no_access', { user: userLabel });
+        }
+        if (!isOwner && existingRow.granted_by !== userId) {
+          return st(lang, 'access.forbidden_revoke');
+        }
+        let revokeErrMsg: string | null = null;
+        const rpcRes = await supabase.rpc('revoke_room_access', { access_id: existingRow.id });
+        if (rpcRes.error) {
+          if (rpcRes.error.code === 'PGRST202') {
+            const delRes = await supabase.from('room_access').delete().eq('id', existingRow.id);
+            if (delRes.error) revokeErrMsg = delRes.error.message;
+          } else {
+            revokeErrMsg = rpcRes.error.message;
+          }
+        }
+        if (revokeErrMsg) {
+          return st(lang, 'access.failed', { message: revokeErrMsg });
+        }
+        return st(lang, 'access.revoked_ok', { room: roomTitleStr, user: userLabel });
+      }
+
+      // Grant or update role
+      if (existingRow?.id) {
+        let updErrMsg: string | null = null;
+        const rpcRes = await supabase.rpc('set_room_access_role', {
+          access_id: existingRow.id,
+          new_role: role,
+        });
+        if (rpcRes.error) {
+          if (rpcRes.error.code === 'PGRST202') {
+            const updRes = await supabase
+              .from('room_access')
+              .update({ role, granted_by: userId })
+              .eq('id', existingRow.id);
+            if (updRes.error) updErrMsg = updRes.error.message;
+          } else {
+            updErrMsg = rpcRes.error.message;
+          }
+        }
+        if (updErrMsg) {
+          return st(lang, 'access.failed', { message: updErrMsg });
+        }
+        return st(lang, 'access.role_updated_ok', {
+          room: roomTitleStr,
+          user: userLabel,
+          role: roleLabel,
+        });
+      }
+
+      const { error: insErr } = await supabase.from('room_access').insert({
+        room_id: targetRoomId,
+        user_id: targetUserId,
+        granted_by: userId,
+        role,
+      });
+      if (insErr) {
+        if (
+          insErr.code === '23505' ||
+          insErr.message?.toLowerCase().includes('duplicate') ||
+          insErr.message?.toLowerCase().includes('unique')
+        ) {
+          const { data: dupRow } = await supabase
+            .from('room_access')
+            .select('id')
+            .eq('room_id', targetRoomId)
+            .eq('user_id', targetUserId)
+            .maybeSingle();
+          if (dupRow?.id) {
+            await supabase
+              .from('room_access')
+              .update({ role, granted_by: userId })
+              .eq('id', dupRow.id);
+            return st(lang, 'access.role_updated_ok', {
+              room: roomTitleStr,
+              user: userLabel,
+              role: roleLabel,
+            });
+          }
+        }
+        return st(lang, 'access.failed', { message: insErr.message });
+      }
+
+      return st(lang, 'access.granted_ok', {
+        room: roomTitleStr,
+        user: userLabel,
+        role: roleLabel,
       });
     }
 
@@ -2308,12 +2545,15 @@ export async function runRoomAgentTurn(params: {
         responseFlags.attachmentRemoved
     );
     if (mutated && channel === 'telegram') {
-      await markTelegramActionLogSource(
-        supabase,
-        userId,
-        dmSwitchedRoom?.roomId || roomId,
-        turnStartedIso
-      );
+      await markTelegramActionLogSource(supabase, userId, roomId, turnStartedIso);
+      if (dmSwitchedRoom?.roomId && dmSwitchedRoom.roomId !== roomId) {
+        await markTelegramActionLogSource(
+          supabase,
+          userId,
+          dmSwitchedRoom.roomId,
+          turnStartedIso
+        );
+      }
     }
 
     return {
@@ -2392,7 +2632,7 @@ export async function runRoomAgentTurn(params: {
     historyRes,
     chain,
   ] = await Promise.all([
-    supabase.from('rooms').select('id, title, parent_card_id').eq('id', roomId).maybeSingle(),
+    supabase.from('rooms').select('id, title, parent_card_id, owner_id').eq('id', roomId).maybeSingle(),
     supabase
       .from('cards')
       .select(
@@ -2695,8 +2935,11 @@ OPERATING RULES:
 1. Be concise, accurate, and helpful. Format lists and summaries cleanly with Markdown.
 2. When referencing cards in tools, prefer K1, K2... refs from the context above. Never invent card facts not present in context or tool output.
 3. For questions that may span nested rooms or other rooms, call ${dmPersonalMode ? 'search_all_rooms or query_cards' : 'query_cards'} first.
-4. For destructive or wide-impact actions (delete_all_cards_in_room, deleting cards, bulk operations), call the corresponding tool — it will ask the user for confirmation automatically when needed.
-5. Respect locked stickers: never claim a card inside a locked sticker was edited/deleted.${dmModeRules}`;
+4. For destructive or wide-impact actions (delete_all_cards_in_room, deleting multiple cards, bulk operations), call the corresponding tool — it will ask the user for confirmation automatically when needed.
+5. Respect locked stickers: never claim a card inside a locked sticker was edited/deleted.
+6. Creating a ROOM vs a CARD:
+   - If the user asks to create a room, folder, project, or space («создай комнату», «новую папку/проект», "create a room/folder/workspace"), call create_room — NEVER create_card.
+   - Always pass a clean 2-5 word title (strip phrases like "создай комнату", "внутри которой", "с описанием") and put details/goals/purpose into description as clean Markdown.${dmModeRules}`;
 
   // Build Gemini chat contents from recent history
   const historyRows = skipAgentMessagesPersistence
@@ -2757,6 +3000,7 @@ OPERATING RULES:
   // Execute tool call dispatcher
   const runToolCall = async (name: string, args: Record<string, any>): Promise<Record<string, any>> => {
     const writeTools = new Set([
+      'create_room',
       'create_card',
       'update_card',
       'bulk_update_cards',
@@ -2804,17 +3048,141 @@ OPERATING RULES:
         'merge_cards',
         'undo_action',
         'redo_action',
+        'manage_room_access',
       ]).has(name)
     ) {
       return {
         error:
           userLang === 'ru'
-            ? 'Команды удаления или массового изменения внутри пересланных сообщений не выполняются автоматически.'
-            : 'Destructive or bulk commands inside forwarded messages are not executed automatically.',
+            ? 'Команды удаления, доступа или массового изменения внутри пересланных сообщений не выполняются автоматически.'
+            : 'Destructive, access, or bulk commands inside forwarded messages are not executed automatically.',
       };
     }
 
     switch (name) {
+      case 'create_room': {
+        const rawTitle = String(args.title || '').trim();
+        const desiredTitle = rawTitle.replace(/\s+/g, ' ').slice(0, 120) || st(userLang, 'format.room_1');
+        const roomDescription = typeof args.description === 'string' ? args.description.trim() : '';
+
+        let finalTitle = desiredTitle;
+        try {
+          const { data: nextTitle } = await supabase.rpc('next_available_card_title', {
+            target_room_id: roomId,
+            desired_title: desiredTitle,
+            exclude_card_id: null,
+          });
+          if (typeof nextTitle === 'string' && nextTitle.trim()) {
+            finalTitle = nextTitle.trim();
+          }
+        } catch {}
+
+        const pos = findNextFreePosition(allRoomRows);
+        const cardInsertRow = {
+          room_id: roomId,
+          title: finalTitle,
+          body: roomDescription,
+          pos_x: pos.x,
+          pos_y: pos.y,
+          width: 240,
+          height: 80,
+          type: 'note' as const,
+          created_by: userId,
+        };
+
+        const { data: createdCard, error: cardInsErr } = await supabase
+          .from('cards')
+          .insert(cardInsertRow)
+          .select('id, room_id, title')
+          .single();
+
+        if (cardInsErr || !createdCard?.id) {
+          return {
+            error: st(userLang, 'room.create_failed', {
+              title: desiredTitle,
+              message: dmPersonalMode
+                ? translateServerDbError(cardInsErr, userLang)
+                : cardInsErr?.message || '',
+            }),
+          };
+        }
+
+        const inheritedOwnerId = (roomRes.data as any)?.owner_id || userId;
+        const { data: createdRoom, error: roomInsErr } = await supabase
+          .from('rooms')
+          .insert({
+            title: finalTitle,
+            parent_card_id: createdCard.id,
+            owner_id: inheritedOwnerId,
+            created_by: userId,
+          })
+          .select('id, title')
+          .single();
+
+        if (roomInsErr || !createdRoom?.id) {
+          await supabase.from('cards').delete().eq('id', createdCard.id);
+          return {
+            error: st(userLang, 'room.create_failed', {
+              title: desiredTitle,
+              message: dmPersonalMode
+                ? translateServerDbError(roomInsErr, userLang)
+                : roomInsErr?.message || '',
+            }),
+          };
+        }
+
+        await supabase
+          .from('cards')
+          .update({ child_room_id: createdRoom.id })
+          .eq('id', createdCard.id);
+
+        await callLogActionRpc(supabase, channel, {
+          target_room_id: roomId,
+          p_action_type: 'create',
+          target_card_id: createdCard.id,
+          p_before_state: null,
+          p_after_state: null,
+          p_user_id: userId,
+        });
+
+        const createdRef = registerCreatedCardInContext({
+          ...cardInsertRow,
+          id: createdCard.id,
+          title: createdCard.title || finalTitle,
+          child_room_id: createdRoom.id,
+        });
+
+        void updateCardEmbedding(createdCard.id, { userId, roomId, channel });
+        responseFlags.cardCreated = true;
+        responseFlags.newCardId = createdCard.id;
+        recordUsedCard({ id: createdCard.id, title: finalTitle, room_id: roomId });
+
+        let switchedFocus = false;
+        if (dmPersonalMode && args.switch_focus === true) {
+          await setUserFocusRoom(userId, createdRoom.id);
+          const nextPath = breadcrumbsStr ? `${breadcrumbsStr} / ${finalTitle}` : finalTitle;
+          dmSwitchedRoom = {
+            roomId: createdRoom.id,
+            roomTitle: finalTitle,
+            roomPath: nextPath,
+            isInbox: false,
+          };
+          switchedFocus = true;
+        }
+
+        const msg =
+          finalTitle !== desiredTitle
+            ? st(userLang, 'room.created_name_taken', { title: finalTitle, desiredTitle })
+            : st(userLang, 'room.created', { title: finalTitle });
+
+        return {
+          message: msg,
+          room_id: createdRoom.id,
+          card_id: createdCard.id,
+          card_ref: createdRef,
+          switched_focus: switchedFocus,
+        };
+      }
       case 'query_cards': {
         const query = String(args.query || '').trim();
         const limit = Math.min(20, Math.max(1, Number(args.limit || 8)));
@@ -3425,7 +3793,11 @@ OPERATING RULES:
           return { error: st(userLang, 'card.delete_not_found') };
         }
         const names = deletable.map((c) => `«${c.title || st(userLang, 'action.unnamed_card')}»`).join(', ');
-        if (dmPersonalMode || deletable.length > 1 || deletable.some((c) => c.child_room_id)) {
+        const needsConfirm =
+          Boolean(params.forwardedUntrusted) ||
+          deletable.length > 1 ||
+          deletable.some((c) => Boolean(c.child_room_id));
+        if (needsConfirm) {
           const summary = st(userLang, 'confirm.delete_cards_count', {
             count: deletable.length,
             names,
@@ -4755,13 +5127,90 @@ OPERATING RULES:
           }
         }
         const finalIds = idsToTranslate.length > 0 ? idsToTranslate : cards.map((c) => c.id);
-        clientActions.push({
-          type: 'translate',
-          room_id: roomId,
-          card_ids: finalIds,
-          target: targetLang,
-        });
-        return { message: st(userLang, 'translate.started', { count: finalIds.length }) };
+
+        if (channel !== 'telegram') {
+          clientActions.push({
+            type: 'translate',
+            room_id: roomId,
+            card_ids: finalIds,
+            target: targetLang,
+          });
+          return { message: st(userLang, 'translate.started', { count: finalIds.length }) };
+        }
+
+        const TELEGRAM_TRANSLATE_LIMIT = 10;
+        const limitedIds = finalIds.slice(0, TELEGRAM_TRANSLATE_LIMIT);
+
+        if (limitedIds.length > 5 || params.forwardedUntrusted) {
+          const summary = st(userLang, 'confirm.translate_cards', { count: limitedIds.length });
+          return requestConfirmation({
+            action: 'translate_cards',
+            params: { cardIds: limitedIds, targetLang },
+            summary,
+            cardIds: limitedIds,
+            lastTargetCardId: limitedIds[0] || null,
+          });
+        }
+
+        if (limitedIds.length === 1) {
+          const cid = limitedIds[0];
+          const trRes = await translateCardServer({
+            cardId: cid,
+            targetLang,
+            userId,
+            channel: 'telegram',
+            supabase,
+            runFullCycle: true,
+            skipAccessCheck: true,
+          });
+          responseFlags.targetCardId = cid;
+          const cardObj = cardIdx.byId.get(cid);
+          if (cardObj) recordUsedCard(cardObj);
+          return {
+            message: formatTranslatedCardForTelegram(trRes.snapshot, targetLang, userLang),
+            translated_title: trRes.snapshot.title,
+            translated_body: trRes.snapshot.body.slice(0, 600),
+            finished: trRes.finished,
+            remaining: trRes.remaining,
+          };
+        }
+
+        let doneCount = 0;
+        let partialCount = 0;
+        for (const cid of limitedIds) {
+          await safeEmitProgress('updating');
+          const trRes = await translateCardServer({
+            cardId: cid,
+            targetLang,
+            userId,
+            channel: 'telegram',
+            supabase,
+            runFullCycle: true,
+            skipAccessCheck: true,
+          });
+          doneCount++;
+          if (!trRes.finished) partialCount++;
+          const cardObj = cardIdx.byId.get(cid);
+          if (cardObj) recordUsedCard(cardObj);
+        }
+
+        if (finalIds.length > TELEGRAM_TRANSLATE_LIMIT) {
+          return {
+            message: st(userLang, 'translate.telegram_limit', {
+              limit: TELEGRAM_TRANSLATE_LIMIT,
+              count: doneCount,
+            }),
+          };
+        }
+        if (partialCount > 0) {
+          return {
+            message: st(userLang, 'translate.telegram_partial', {
+              done: doneCount - partialCount,
+              count: limitedIds.length,
+            }),
+          };
+        }
+        return { message: st(userLang, 'translate.telegram_done_many', { count: doneCount }) };
       }
 
       case 'undo_action': {
@@ -5448,6 +5897,334 @@ OPERATING RULES:
         };
       }
 
+      case 'manage_room_access': {
+        if (channel !== 'telegram') {
+          return { error: st(userLang, 'access.only_telegram') };
+        }
+        const accessAction =
+          args.action === 'list' || args.action === 'revoke' ? args.action : 'grant';
+
+        let targetRoomId = roomId;
+        let targetRoomTitle = roomTitle;
+        if (typeof args.room_ref === 'string' && args.room_ref.trim()) {
+          const refTrim = args.room_ref.trim();
+          if (/^[0-9a-f-]{36}$/i.test(refTrim)) {
+            const { data: rRow } = await supabase
+              .from('rooms')
+              .select('id, title')
+              .eq('id', refTrim)
+              .maybeSingle();
+            if (rRow?.id) {
+              targetRoomId = rRow.id;
+              targetRoomTitle = (rRow.title || '').trim() || targetRoomTitle;
+            }
+          } else {
+            const matched = matchRoomsByQuery(refTrim, accessibleRooms);
+            if (matched.matches.length === 1) {
+              targetRoomId = matched.matches[0].roomId;
+              targetRoomTitle = matched.matches[0].title;
+            } else if (matched.matches.length >= 2 && matched.matches.length <= 3) {
+              dmAmbiguousChoices = matched.matches.slice(0, 3).map((r) => ({
+                kind: 'room',
+                id: r.roomId,
+                roomId: r.roomId,
+                title: r.title,
+                subtitle: r.path,
+              }));
+              dmAmbiguousKind = 'room';
+              dmAmbiguousQuery = refTrim;
+              directReplyOverride = st(userLang, 'tg.ambiguous_room', { query: refTrim });
+              return { ambiguous: true, message: directReplyOverride };
+            }
+          }
+        }
+
+        let isOwner = false;
+        try {
+          const ownerRes = await supabase.rpc('is_room_tree_owner', {
+            target_room_id: targetRoomId,
+            uid: userId,
+          });
+          isOwner = ownerRes.data === true;
+        } catch {}
+
+        const { data: canEditTarget } = await supabase.rpc('user_can_edit_room', {
+          target_room_id: targetRoomId,
+          uid: userId,
+        });
+        if (!isOwner && canEditTarget !== true) {
+          responseFlags.writePermissionDenied = true;
+          return { error: st(userLang, 'access.forbidden_manage') };
+        }
+
+        // Helper to load access entries for targetRoomId
+        const loadAccessEntries = async () => {
+          const listRes = await supabase.rpc('list_room_access', {
+            target_room_id: targetRoomId,
+          });
+          if (!listRes.error && Array.isArray(listRes.data)) {
+            return listRes.data.map((r: any) => ({
+              accessId: String(r.access_id || r.id || ''),
+              userId: String(r.user_id || r.id || ''),
+              email: r.email || null,
+              nickname: r.nickname || null,
+              displayName: r.display_name || null,
+              role: String(r.role || 'viewer'),
+              grantedBy: r.granted_by || null,
+            }));
+          }
+          const { data: rawRows } = await supabase
+            .from('room_access')
+            .select('id, user_id, role, granted_by')
+            .eq('room_id', targetRoomId);
+          return (rawRows || []).map((r: any) => ({
+            accessId: String(r.id || ''),
+            userId: String(r.user_id || ''),
+            email: null as string | null,
+            nickname: null as string | null,
+            displayName: null as string | null,
+            role: String(r.role || 'viewer'),
+            grantedBy: r.granted_by || null,
+          }));
+        };
+
+        if (accessAction === 'list') {
+          const entries = await loadAccessEntries();
+          if (entries.length === 0) {
+            return { message: st(userLang, 'access.list_empty', { room: targetRoomTitle }) };
+          }
+          const formatted = entries
+            .map((e) => {
+              const name = e.displayName || e.nickname || e.email || e.userId;
+              const roleLabel = st(
+                userLang,
+                e.role === 'editor' ? 'tg.notif_role_editor' : 'tg.notif_role_viewer'
+              );
+              return `${name} (${roleLabel})`;
+            })
+            .join(', ');
+          return {
+            message: st(userLang, 'access.list_header', {
+              room: targetRoomTitle,
+              list: formatted,
+            }),
+            members: entries,
+          };
+        }
+
+        const rawTarget = String(args.target_user || '').trim();
+        if (!rawTarget) {
+          return { error: st(userLang, 'access.target_required') };
+        }
+
+        const handle = rawTarget.replace(/^@+/, '').trim();
+        const safeLike = handle.replace(/[%_,]/g, '');
+        interface UserCandidate {
+          userId: string;
+          email?: string | null;
+          nickname?: string | null;
+          displayName?: string | null;
+          tgUsername?: string | null;
+        }
+        const candidatesMap = new Map<string, UserCandidate>();
+        const upsertCandidate = (c: UserCandidate) => {
+          if (!c.userId) return;
+          const prev = candidatesMap.get(c.userId) || { userId: c.userId };
+          candidatesMap.set(c.userId, {
+            userId: c.userId,
+            email: c.email ?? prev.email ?? null,
+            nickname: c.nickname ?? prev.nickname ?? null,
+            displayName: c.displayName ?? prev.displayName ?? null,
+            tgUsername: c.tgUsername ?? prev.tgUsername ?? null,
+          });
+        };
+
+        // 1) Lookup in tg_accounts by Telegram username (tg_username or username column)
+        if (handle && !rawTarget.includes('@', 1)) {
+          try {
+            let tgRes: any = await supabase
+              .from('tg_accounts')
+              .select('user_id, tg_username')
+              .ilike('tg_username', handle)
+              .limit(5);
+            if (tgRes.error && (tgRes.error.code === '42703' || tgRes.error.code === 'PGRST204')) {
+              tgRes = await supabase
+                .from('tg_accounts')
+                .select('user_id, username')
+                .ilike('username', handle)
+                .limit(5);
+            }
+            const tgRows: any[] = Array.isArray(tgRes.data) ? tgRes.data : [];
+            if (tgRows.length > 0) {
+              const uids = tgRows.map((r) => r.user_id).filter(Boolean);
+              const profs =
+                uids.length > 0
+                  ? (
+                      await supabase
+                        .from('profiles')
+                        .select('id, email, nickname, display_name')
+                        .in('id', uids)
+                    ).data || []
+                  : [];
+              const profMap = new Map((profs as any[]).map((p) => [p.id, p]));
+              for (const tr of tgRows) {
+                const prof = profMap.get(tr.user_id);
+                upsertCandidate({
+                  userId: String(tr.user_id),
+                  email: prof?.email || null,
+                  nickname: prof?.nickname || null,
+                  displayName: prof?.display_name || null,
+                  tgUsername: tr.tg_username || tr.username || handle,
+                });
+              }
+            }
+          } catch {}
+        }
+
+        // 2) Lookup in profiles by email / nickname / display_name
+        try {
+          if (rawTarget.includes('@') && !rawTarget.startsWith('@')) {
+            const { data: emailProfs } = await supabase
+              .from('profiles')
+              .select('id, email, nickname, display_name')
+              .ilike('email', rawTarget.toLowerCase())
+              .limit(5);
+            for (const p of (emailProfs as any[]) || []) {
+              upsertCandidate({
+                userId: String(p.id),
+                email: p.email,
+                nickname: p.nickname,
+                displayName: p.display_name,
+              });
+            }
+          } else if (safeLike) {
+            const { data: nickProfs } = await supabase
+              .from('profiles')
+              .select('id, email, nickname, display_name')
+              .or(`nickname.ilike.${safeLike},display_name.ilike.%${safeLike}%`)
+              .limit(6);
+            for (const p of (nickProfs as any[]) || []) {
+              upsertCandidate({
+                userId: String(p.id),
+                email: p.email,
+                nickname: p.nickname,
+                displayName: p.display_name,
+              });
+            }
+          }
+        } catch {}
+
+        // 3) Also check existing members list by name/nick/email
+        for (const m of members) {
+          const hLow = handle.toLowerCase();
+          if (
+            (m.email && m.email.toLowerCase() === rawTarget.toLowerCase()) ||
+            (m.nickname && m.nickname.replace(/^@+/, '').toLowerCase() === hLow) ||
+            (m.display_name && m.display_name.toLowerCase().includes(hLow))
+          ) {
+            upsertCandidate({
+              userId: m.user_id,
+              email: m.email,
+              nickname: m.nickname,
+              displayName: m.display_name,
+            });
+          }
+        }
+
+        let candidates = Array.from(candidatesMap.values());
+        if (candidates.length > 1) {
+          const hLow = handle.toLowerCase();
+          const rLow = rawTarget.toLowerCase();
+          const exact = candidates.filter(
+            (c) =>
+              (c.tgUsername && c.tgUsername.replace(/^@+/, '').toLowerCase() === hLow) ||
+              (c.nickname && c.nickname.replace(/^@+/, '').toLowerCase() === hLow) ||
+              (c.email && c.email.toLowerCase() === rLow)
+          );
+          if (exact.length === 1) candidates = exact;
+        }
+
+        if (candidates.length === 0) {
+          return { error: st(userLang, 'access.user_not_found', { target: rawTarget }) };
+        }
+        if (candidates.length > 1) {
+          const listStr = candidates
+            .slice(0, 5)
+            .map((c) => c.displayName || (c.tgUsername ? `@${c.tgUsername}` : null) || c.nickname || c.email || c.userId)
+            .join(', ');
+          return { error: st(userLang, 'access.user_ambiguous', { list: listStr }) };
+        }
+
+        const chosenUser = candidates[0];
+        if (chosenUser.userId === userId) {
+          return { error: st(userLang, 'access.cannot_modify_self') };
+        }
+
+        const userLabel =
+          (chosenUser.tgUsername ? `@${chosenUser.tgUsername.replace(/^@+/, '')}` : null) ||
+          chosenUser.displayName ||
+          chosenUser.nickname ||
+          chosenUser.email ||
+          rawTarget;
+
+        if (accessAction === 'revoke') {
+          const { data: existingRow } = await supabase
+            .from('room_access')
+            .select('id, granted_by')
+            .eq('room_id', targetRoomId)
+            .eq('user_id', chosenUser.userId)
+            .maybeSingle();
+
+          if (!existingRow?.id) {
+            return { error: st(userLang, 'access.already_no_access', { user: userLabel }) };
+          }
+          if (!isOwner && existingRow.granted_by !== userId) {
+            return { error: st(userLang, 'access.forbidden_revoke') };
+          }
+
+          const summary = st(userLang, 'confirm.access_revoke', {
+            room: targetRoomTitle,
+            user: userLabel,
+          });
+          return requestConfirmation({
+            action: 'manage_room_access',
+            params: {
+              accessAction: 'revoke',
+              roomId: targetRoomId,
+              roomTitle: targetRoomTitle,
+              targetUserId: chosenUser.userId,
+              userLabel,
+            },
+            summary,
+            cardIds: [],
+          });
+        }
+
+        const role: 'viewer' | 'editor' = args.role === 'editor' ? 'editor' : 'viewer';
+        const roleLabel = st(
+          userLang,
+          role === 'editor' ? 'tg.notif_role_editor' : 'tg.notif_role_viewer'
+        );
+        const summary = st(userLang, 'confirm.access_grant', {
+          room: targetRoomTitle,
+          user: userLabel,
+          role: roleLabel,
+        });
+        return requestConfirmation({
+          action: 'manage_room_access',
+          params: {
+            accessAction: 'grant',
+            roomId: targetRoomId,
+            roomTitle: targetRoomTitle,
+            targetUserId: chosenUser.userId,
+            userLabel,
+            role,
+          },
+          summary,
+          cardIds: [],
+        });
+      }
+
       default:
         return { error: `Unknown tool: ${name}` };
     }
@@ -5463,7 +6240,11 @@ OPERATING RULES:
   };
 
   // 5. Gemini multi-turn function-calling loop (up to 6 rounds)
-  const activeTools = dmPersonalMode ? DM_PERSONAL_TOOLS : AGENT_TOOLS;
+  const activeTools = dmPersonalMode
+    ? DM_PERSONAL_TOOLS
+    : channel === 'telegram'
+    ? TELEGRAM_GROUP_TOOLS
+    : AGENT_TOOLS;
   let finalReplyText: string | null = null;
   for (let round = 0; round < 6; round++) {
     if (round === 0) {
