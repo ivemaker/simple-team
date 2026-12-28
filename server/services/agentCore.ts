@@ -24,7 +24,32 @@ import {
   setUserFocusRoom,
   UserRoomInfo,
 } from '../telegram/focus';
-import { ensureUserInboxRoom } from '../telegram/inbox';
+import {
+  ensureUserInboxRoom,
+  getLocalizedInboxTitle,
+  isInboxAlias,
+} from '../telegram/inbox';
+
+async function loadProtectedInboxCardId(
+  supabase: SupabaseAdminClient,
+  userId: string | null | undefined
+): Promise<string | null> {
+  if (!userId) return null;
+  try {
+    const query = supabase.from?.('tg_accounts');
+    if (!query || typeof query.select !== 'function') return null;
+    const { data, error } = await query
+      .select('inbox_card_id')
+      .eq('user_id', userId)
+      .maybeSingle();
+    if (error || !data) return null;
+    return typeof data.inbox_card_id === 'string' && data.inbox_card_id.trim()
+      ? data.inbox_card_id.trim()
+      : null;
+  } catch {
+    return null;
+  }
+}
 import {
   HttpServiceError,
   attachGoogleLinkForUser,
@@ -1710,18 +1735,27 @@ async function executeConfirmedAction(params: {
 }): Promise<string> {
   const { pending, supabase, userId, roomId, lang, channel, flags } = params;
   const p = pending.params;
+  const protectedInboxCardId = await loadProtectedInboxCardId(supabase, userId);
+  const isProtectedInbox = (id?: string | null) =>
+    Boolean(protectedInboxCardId && id && id === protectedInboxCardId);
 
   switch (pending.action) {
     case 'delete_all_cards_in_room': {
-      const cardIds: string[] = Array.isArray(p.cardIds) ? p.cardIds : [];
-      if (cardIds.length === 0) return st(lang, 'card.delete_none_in_room');
+      const rawCardIds: string[] = Array.isArray(p.cardIds) ? p.cardIds : [];
+      const cardIds = rawCardIds.filter((id) => !isProtectedInbox(id));
+      const skippedProtected = rawCardIds.length - cardIds.length;
+      if (cardIds.length === 0) {
+        return skippedProtected > 0
+          ? st(lang, 'tg.inbox_protected')
+          : st(lang, 'card.delete_none_in_room');
+      }
       const { error } = await supabase.rpc('delete_cards', {
         card_ids: cardIds,
         requesting_user_id: userId,
       });
-      if (error) return st(lang, 'action.failed_text_reply') + `: ${error.message}`;
+      if (error) return st(lang, 'action.failed_text_reply') + `: ${translateServerDbError(error, lang)}`;
       flags.cardDeleted = true;
-      const preserved = Number(p.preservedCount || 0);
+      const preserved = Number(p.preservedCount || 0) + skippedProtected;
       return (
         st(lang, 'card.delete_all_success', { count: cardIds.length }) +
         (preserved > 0 ? st(lang, 'card.delete_all_rooms_preserved', { count: preserved }) : '')
@@ -1729,14 +1763,19 @@ async function executeConfirmedAction(params: {
     }
 
     case 'delete_card': {
-      const cardIds: string[] = Array.isArray(p.cardIds) ? p.cardIds : [];
+      const rawCardIds: string[] = Array.isArray(p.cardIds) ? p.cardIds : [];
+      const cardIds = rawCardIds.filter((id) => !isProtectedInbox(id));
       const names: string = p.names || '';
-      if (cardIds.length === 0) return st(lang, 'card.delete_not_found');
+      if (cardIds.length === 0) {
+        return rawCardIds.some((id) => isProtectedInbox(id))
+          ? st(lang, 'tg.inbox_protected')
+          : st(lang, 'card.delete_not_found');
+      }
       const { error } = await supabase.rpc('delete_cards', {
         card_ids: cardIds,
         requesting_user_id: userId,
       });
-      if (error) return error.message;
+      if (error) return translateServerDbError(error, lang);
       flags.cardDeleted = true;
       if (cardIds.length === 1) {
         return st(lang, 'card.deleted_single', { name: names });
@@ -1825,12 +1864,15 @@ async function executeConfirmedAction(params: {
     }
 
     case 'group_cards_into_room': {
+      if (Array.isArray(p.cardIds) && p.cardIds.some((id: string) => isProtectedInbox(id))) {
+        return st(lang, 'tg.inbox_protected');
+      }
       const { data, error } = await supabase.rpc('group_cards_into_room', {
         card_ids: p.cardIds,
         requesting_user_id: userId,
         new_card_title: p.title || null,
       });
-      if (error) return st(lang, 'group.failed', { message: error.message });
+      if (error) return st(lang, 'group.failed', { message: translateServerDbError(error, lang) });
       flags.cardCreated = true;
       if (data?.new_card_id) flags.newCardId = data.new_card_id;
       return st(lang, 'group.success', {
@@ -1840,12 +1882,15 @@ async function executeConfirmedAction(params: {
     }
 
     case 'merge_cards': {
+      if (Array.isArray(p.cardIds) && p.cardIds.some((id: string) => isProtectedInbox(id))) {
+        return st(lang, 'tg.inbox_protected');
+      }
       const { data, error } = await supabase.rpc('merge_cards_into_one', {
         card_ids: p.cardIds,
         requesting_user_id: userId,
         new_title: p.title || null,
       });
-      if (error) return st(lang, 'merge.failed', { message: error.message });
+      if (error) return st(lang, 'merge.failed', { message: translateServerDbError(error, lang) });
       flags.cardCreated = true;
       flags.cardDeleted = true;
       const newCardId = data?.new_card_id || null;
@@ -1863,6 +1908,9 @@ async function executeConfirmedAction(params: {
     }
 
     case 'move_cards_up': {
+      if (Array.isArray(p.cardIds) && p.cardIds.some((id: string) => isProtectedInbox(id))) {
+        return st(lang, 'tg.inbox_protected');
+      }
       const { error } = await supabase.rpc('move_cards_up', {
         card_ids: p.cardIds,
         requesting_user_id: userId,
@@ -2446,6 +2494,9 @@ export async function runRoomAgentTurn(params: {
     uid: userId,
   });
   const canEditRoom = canEditData === true;
+  const protectedInboxCardId = await loadProtectedInboxCardId(supabase, userId);
+  const isProtectedInboxCard = (id?: string | null) =>
+    Boolean(protectedInboxCardId && id && id === protectedInboxCardId);
 
   // 2. Save incoming user message to agent_messages (web chat only unless explicitly persisted)
   const messageSource: 'web' | 'telegram' = channel === 'telegram' ? 'telegram' : 'web';
@@ -2836,10 +2887,11 @@ export async function runRoomAgentTurn(params: {
       ? `\nACCESSIBLE WORKSPACE ROOMS (${Math.min(40, accessibleRooms.length)} of ${accessibleRooms.length}):\n` +
         accessibleRooms
           .slice(0, 40)
-          .map(
-            (r) =>
-              `- "${r.title}" | path: ${r.path}${r.isFavorite ? ' [FAV]' : ''}${r.isInbox ? ' [INBOX]' : ''} (id: ${r.roomId})`
-          )
+          .map((r) => {
+            const displayTitle = r.isInbox ? getLocalizedInboxTitle(userLang) : r.title;
+            const displayPath = r.isInbox ? displayTitle : r.path;
+            return `- "${displayTitle}" | path: ${displayPath}${r.isFavorite ? ' [FAV]' : ''}${r.isInbox ? ' [INBOX]' : ''} (id: ${r.roomId})`;
+          })
           .join('\n')
       : '';
 
@@ -2883,7 +2935,8 @@ export async function runRoomAgentTurn(params: {
    - For "Что горит?", "мои задачи", or deadline questions, call get_my_tasks.
    - For "что нового в уведомлениях?", "непрочитанные", or "отметь всё прочитанным", call get_my_notifications or mark_notifications_read.
    - If the user asks about a card or wants to modify/reschedule a card that is NOT in the current room, call search_all_rooms(intent="modify" or "read"). If search_all_rooms returns ambiguous:true with multiple choices, DO NOT guess — tell the user concisely to pick from the buttons below.
-   - If the user wants to switch rooms ("перейди в Лендинг", "верни во Входящие"), call switch_focus.
+   - Terms «Входящие», «инбокс», «inbox», «несортированное», «комната по умолчанию», and "default room" ALWAYS refer to the system room marked [INBOX] (is_inbox: true). It is protected: never try to delete, rename, or move it; adding cards/tasks inside it is always allowed.
+   - If the user wants to switch rooms ("перейди в Лендинг", "верни во Входящие", "в инбокс", "default room"), call switch_focus (use to_inbox: true for any inbox synonym).
    - Keep replies crisp, structured, and Telegram-friendly.${voiceRule}${forwardedRule}`
     : `${voiceRule}${forwardedRule}`;
 
@@ -3509,6 +3562,9 @@ OPERATING RULES:
 
         if (typeof args.title === 'string' && args.title.trim()) {
           const desiredTitle = args.title.trim();
+          if (isProtectedInboxCard(card.id) && desiredTitle !== card.title) {
+            return { error: st(userLang, 'tg.inbox_protected') };
+          }
           let finalTitle = desiredTitle;
           const { data: nextTitle } = await supabase.rpc('next_available_card_title', {
             target_room_id: roomId,
@@ -3788,9 +3844,16 @@ OPERATING RULES:
           Array.from(selectedSet),
           userLang
         );
-        const deletable = cards.filter((c) => !isCardLockedBySticker(c, cardIdx));
+        const hasProtectedInbox = cards.some((c) => isProtectedInboxCard(c.id));
+        const deletable = cards.filter(
+          (c) => !isCardLockedBySticker(c, cardIdx) && !isProtectedInboxCard(c.id)
+        );
         if (deletable.length === 0) {
-          return { error: st(userLang, 'card.delete_not_found') };
+          return {
+            error: hasProtectedInbox
+              ? st(userLang, 'tg.inbox_protected')
+              : st(userLang, 'card.delete_not_found'),
+          };
         }
         const names = deletable.map((c) => `«${c.title || st(userLang, 'action.unnamed_card')}»`).join(', ');
         const needsConfirm =
@@ -3816,16 +3879,29 @@ OPERATING RULES:
         });
         if (error) return { error: translateServerDbError(error, userLang) };
         responseFlags.cardDeleted = true;
-        return { message: st(userLang, 'card.deleted_single', { name: names }) };
+        return {
+          message:
+            st(userLang, 'card.deleted_single', { name: names }) +
+            (hasProtectedInbox ? ` ${st(userLang, 'tg.inbox_protected')}` : ''),
+        };
       }
 
       case 'delete_all_cards_in_room': {
         const deletable = cardIdx.cards.filter(
-          (c) => !c.child_room_id && !isCardLockedBySticker(c, cardIdx)
+          (c) =>
+            !c.child_room_id &&
+            !isCardLockedBySticker(c, cardIdx) &&
+            !isProtectedInboxCard(c.id)
         );
-        const preservedCount = cardIdx.cards.filter((c) => Boolean(c.child_room_id)).length;
+        const preservedCount = cardIdx.cards.filter(
+          (c) => Boolean(c.child_room_id) || isProtectedInboxCard(c.id)
+        ).length;
         if (deletable.length === 0) {
-          return { error: st(userLang, 'card.delete_none_in_room') };
+          return {
+            error: cardIdx.cards.some((c) => isProtectedInboxCard(c.id))
+              ? st(userLang, 'tg.inbox_protected')
+              : st(userLang, 'card.delete_none_in_room'),
+          };
         }
         const summary = st(userLang, 'confirm.delete_all', { count: deletable.length });
         const cardIds = deletable.map((c) => c.id);
@@ -3994,13 +4070,16 @@ OPERATING RULES:
           Array.from(selectedSet),
           userLang
         );
+        if (cards.some((c) => isProtectedInboxCard(c.id))) {
+          return { error: st(userLang, 'tg.inbox_protected') };
+        }
         if (cards.length < 2) return { error: st(userLang, 'group.min_two') };
         const { data, error } = await supabase.rpc('group_cards_into_room', {
           card_ids: cards.map((c) => c.id),
           requesting_user_id: userId,
           new_card_title: args.title ? String(args.title).trim() : null,
         });
-        if (error) return { error: st(userLang, 'group.failed', { message: error.message }) };
+        if (error) return { error: st(userLang, 'group.failed', { message: translateServerDbError(error, userLang) }) };
         responseFlags.cardCreated = true;
         if (data?.new_card_id) responseFlags.newCardId = data.new_card_id;
         return {
@@ -4018,13 +4097,16 @@ OPERATING RULES:
           Array.from(selectedSet),
           userLang
         );
+        if (cards.some((c) => isProtectedInboxCard(c.id))) {
+          return { error: st(userLang, 'tg.inbox_protected') };
+        }
         if (cards.length < 2) return { error: st(userLang, 'merge.min_two') };
         const { data, error } = await supabase.rpc('merge_cards_into_one', {
           card_ids: cards.map((c) => c.id),
           requesting_user_id: userId,
           new_title: args.title ? String(args.title).trim() : null,
         });
-        if (error) return { error: st(userLang, 'merge.failed', { message: error.message }) };
+        if (error) return { error: st(userLang, 'merge.failed', { message: translateServerDbError(error, userLang) }) };
         responseFlags.cardCreated = true;
         responseFlags.cardDeleted = true;
         if (data?.new_card_id) {
@@ -4046,6 +4128,9 @@ OPERATING RULES:
         if (targetRes.error || !targetRes.card) return { error: targetRes.error || st(userLang, 'card.target_not_found') };
         const { cards } = resolveMultipleCardReferences(args.card_refs, cardIdx, [], userLang);
         if (cards.length === 0) return { error: st(userLang, 'move_inside.no_cards') };
+        if (cards.some((c) => isProtectedInboxCard(c.id))) {
+          return { error: st(userLang, 'tg.inbox_protected') };
+        }
         if (cards.some((c) => c.id === targetRes.card!.id)) {
           return { error: st(userLang, 'move_inside.self') };
         }
@@ -4095,6 +4180,9 @@ OPERATING RULES:
           targetIds = cards.map((c) => c.id);
         }
         if (targetIds.length === 0) return { error: st(userLang, 'move_up.no_cards') };
+        if (targetIds.some((id) => isProtectedInboxCard(id))) {
+          return { error: st(userLang, 'tg.inbox_protected') };
+        }
 
         const { error } = await supabase.rpc('move_cards_up', {
           card_ids: targetIds,
@@ -5611,10 +5699,10 @@ OPERATING RULES:
         const toInbox = Boolean(args.to_inbox);
         const roomName = typeof args.room_name === 'string' ? args.room_name.trim() : '';
 
-        if (toInbox || /^(входящие|inbox)$/i.test(roomName)) {
+        if (toInbox || isInboxAlias(roomName)) {
           await setUserFocusRoom(userId, null);
           const inbox = await ensureUserInboxRoom(userId, userLang);
-          const inboxTitle = st(userLang, 'tg.inbox_title');
+          const inboxTitle = getLocalizedInboxTitle(userLang);
           dmSwitchedRoom = {
             roomId: inbox.roomId,
             roomTitle: inboxTitle,
@@ -5641,18 +5729,20 @@ OPERATING RULES:
         const matched = matchRoomsByQuery(roomName, accessibleRooms);
         if (matched.matches.length === 1) {
           const picked = matched.matches[0];
+          const displayTitle = picked.isInbox ? getLocalizedInboxTitle(userLang) : picked.title;
+          const displayPath = picked.isInbox ? displayTitle : picked.path;
           await setUserFocusRoom(userId, picked.isInbox ? null : picked.roomId);
           dmSwitchedRoom = {
             roomId: picked.roomId,
-            roomTitle: picked.title,
-            roomPath: picked.path,
+            roomTitle: displayTitle,
+            roomPath: displayPath,
             isInbox: picked.isInbox,
           };
           return {
             switched: true,
             room_id: picked.roomId,
-            room_path: picked.path,
-            message: st(userLang, 'tg.focus_switched', { path: picked.path }),
+            room_path: displayPath,
+            message: st(userLang, 'tg.focus_switched', { path: displayPath }),
           };
         }
 

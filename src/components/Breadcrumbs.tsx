@@ -1,10 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { BreadcrumbItem, Card, HashedTranslationsMap } from '../types';
-import { ChevronRight, ArrowLeft, Link2, Star } from 'lucide-react';
+import { ChevronRight, ArrowLeft, Link2, Star, Lock } from 'lucide-react';
 import { displayRootTitle } from '../utils/displayRootTitle';
 import { getSupabase } from '../lib/supabase';
 import { getValidCardTitleTranslation } from '../utils/cardTranslationPieces';
+import { getLocalizedInboxTitle } from '../utils/inboxCard';
 import { useShowOriginalCardIds } from '../utils/translationJobs';
 import type { TextLang } from '../utils/textLang';
 
@@ -20,10 +21,14 @@ export function resolveBreadcrumbDisplayTitle(
   parentCard: BreadcrumbParentCardData | undefined,
   uiLang: TextLang,
   showOriginalIds: ReadonlySet<string>,
-  untitledLabel: string
+  untitledLabel: string,
+  protectedInboxCardId?: string | null
 ): string {
   if (index === 0) {
     return displayRootTitle(item.title);
+  }
+  if (protectedInboxCardId && item.parentCardId === protectedInboxCardId) {
+    return getLocalizedInboxTitle(uiLang);
   }
   if (item.parentCardId && parentCard) {
     const showOriginal = showOriginalIds.has(item.parentCardId);
@@ -47,6 +52,7 @@ interface BreadcrumbsProps {
   offlineCards?: Card[];
   isCurrentRoomFavorite?: boolean;
   onToggleCurrentRoomFavorite?: (roomId: string) => void;
+  protectedInboxCardId?: string | null;
 }
 
 export const Breadcrumbs: React.FC<BreadcrumbsProps> = ({
@@ -60,6 +66,7 @@ export const Breadcrumbs: React.FC<BreadcrumbsProps> = ({
   offlineCards,
   isCurrentRoomFavorite = false,
   onToggleCurrentRoomFavorite,
+  protectedInboxCardId = null,
 }) => {
   const { t, i18n } = useTranslation();
   const uiLang: TextLang = i18n.language?.toLowerCase().startsWith('ru') ? 'ru' : 'en';
@@ -235,7 +242,8 @@ export const Breadcrumbs: React.FC<BreadcrumbsProps> = ({
         item.parentCardId ? sourceMap[item.parentCardId] : undefined,
         uiLang,
         showOriginalIds,
-        untitledLabel
+        untitledLabel,
+        protectedInboxCardId
       )
     );
   })();
@@ -257,17 +265,25 @@ export const Breadcrumbs: React.FC<BreadcrumbsProps> = ({
       }))
     : [];
 
+  const isInboxItem = (item: BreadcrumbItem) =>
+    Boolean(protectedInboxCardId && item.parentCardId === protectedInboxCardId);
+
   const renderLevelButton = (item: BreadcrumbItem, displayName: string, keyPrefix: string) => (
     <button
       key={`${keyPrefix}-${item.roomId}`}
       type="button"
       onClick={() => onNavigate(item.roomId)}
-      title={displayName}
+      title={isInboxItem(item) ? t('card.inboxProtectedTooltip') : displayName}
       className="hover:text-neutral-900 transition-colors truncate max-w-[160px] cursor-pointer hover:underline underline-offset-2 inline-flex items-center gap-1"
     >
       {item.isShared && (
         <span title={t('canvas.sharedRoom', 'Shared room')} className="inline-flex items-center shrink-0">
           <Link2 className="w-3 h-3 text-neutral-400" />
+        </span>
+      )}
+      {isInboxItem(item) && (
+        <span title={t('card.inboxProtectedTooltip')} className="inline-flex items-center shrink-0">
+          <Lock className="w-3 h-3 text-neutral-400" />
         </span>
       )}
       <span className="truncate">{displayName}</span>
@@ -281,11 +297,16 @@ export const Breadcrumbs: React.FC<BreadcrumbsProps> = ({
     >
       <span
         className="font-semibold text-neutral-900 truncate max-w-[140px] sm:max-w-[220px] inline-flex items-center gap-1"
-        title={displayName}
+        title={isInboxItem(item) ? t('card.inboxProtectedTooltip') : displayName}
       >
         {item.isShared && (
           <span title={t('canvas.sharedRoom', 'Shared room')} className="inline-flex items-center shrink-0">
             <Link2 className="w-3 h-3 text-neutral-400" />
+          </span>
+        )}
+        {isInboxItem(item) && (
+          <span title={t('card.inboxProtectedTooltip')} className="inline-flex items-center shrink-0">
+            <Lock className="w-3 h-3 text-neutral-400" />
           </span>
         )}
         <span className="truncate">{displayName}</span>

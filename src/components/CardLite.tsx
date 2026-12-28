@@ -29,6 +29,8 @@ import {
   getValidCardTitleTranslation,
   getValidChecklistEntryTranslation,
 } from '../utils/cardTranslationPieces';
+import { Lock } from 'lucide-react';
+import { getLocalizedInboxTitle } from '../utils/inboxCard';
 import { useCardShowOriginal } from '../utils/translationJobs';
 import { useExpandedBodiesMap } from '../lib/expandedBodiesStorage';
 import type { ClaimedCardHolder } from '../hooks/useRoomPresence';
@@ -57,6 +59,7 @@ export interface CardLiteProps {
   onOpenRoom?: (card: Card, cardDomRect: DOMRect | null) => void;
   openCommentsCount?: number;
   claimedHolder?: ClaimedCardHolder | null;
+  isProtectedInbox?: boolean;
 }
 
 const CardLiteComponent: React.FC<CardLiteProps> = ({
@@ -80,6 +83,7 @@ const CardLiteComponent: React.FC<CardLiteProps> = ({
   onOpenRoom,
   openCommentsCount = 0,
   claimedHolder = null,
+  isProtectedInbox = false,
 }) => {
   const { t, i18n } = useTranslation();
   const uiLang: TextLang = i18n.language === 'ru' ? 'ru' : 'en';
@@ -90,7 +94,9 @@ const CardLiteComponent: React.FC<CardLiteProps> = ({
   const translatedCardTitle = !showOriginal
     ? getValidCardTitleTranslation(card.title_translations, uiLang, card.title)
     : null;
-  const displayCardTitle = translatedCardTitle ?? card.title;
+  const displayCardTitle = isProtectedInbox
+    ? getLocalizedInboxTitle(uiLang)
+    : (translatedCardTitle ?? card.title);
 
   const isTask = card.type === 'task';
   const isColumnMember = columnWidth !== undefined && columnWidth > 0;
@@ -324,11 +330,17 @@ const CardLiteComponent: React.FC<CardLiteProps> = ({
             fontSize: 'calc(13px * var(--lite-title-scale, 1))',
             lineHeight: 1.2,
           }}
-          className="font-bold text-neutral-900 line-clamp-3 break-words py-0.5 flex-1 min-w-0"
+          className="font-bold text-neutral-900 line-clamp-3 break-words py-0.5 flex-1 min-w-0 flex items-center gap-1"
+          title={isProtectedInbox ? t('card.inboxProtectedTooltip') : undefined}
         >
-          {displayCardTitle || (
-            <span className="text-neutral-400 font-normal italic">{t('common.untitled')}</span>
+          {isProtectedInbox && (
+            <Lock className="w-3 h-3 text-neutral-400 shrink-0" />
           )}
+          <span className="truncate">
+            {displayCardTitle || (
+              <span className="text-neutral-400 font-normal italic">{t('common.untitled')}</span>
+            )}
+          </span>
         </div>
         {(openCommentsCount > 0 || isTask) && (
           <div className="flex items-center gap-1 shrink-0 mt-0.5">

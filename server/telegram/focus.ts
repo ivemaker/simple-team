@@ -5,7 +5,7 @@ import {
 import { ServerLang, st } from '../i18n';
 import { buildServerRoomLink, getPublicAppUrl, isValidUuid } from '../metaTags';
 import { getSupabaseAdmin } from '../supabase';
-import { ensureUserInboxRoom } from './inbox';
+import { ensureUserInboxRoom, getLocalizedInboxTitle, isInboxAlias } from './inbox';
 import { getBotInfoCached, getCachedBotUsernameSync } from './rawApi';
 
 export const FOCUS_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours
@@ -205,7 +205,7 @@ export function extractSimpleTeamLinkFromText(text?: string | null): ExtractedSi
 /**
  * Fetches all rooms accessible to a user via `tg_list_user_rooms({ p_user_id })`.
  */
-export async function getUserRooms(userId: string): Promise<UserRoomInfo[]> {
+export async function getUserRooms(userId: string, lang?: ServerLang): Promise<UserRoomInfo[]> {
   const supabase = getSupabaseAdmin();
   const { data, error } = await supabase.rpc('tg_list_user_rooms', {
     p_user_id: userId,
@@ -226,12 +226,13 @@ export async function getUserRooms(userId: string): Promise<UserRoomInfo[]> {
     if (!roomId || seen.has(roomId)) continue;
     seen.add(roomId);
 
-    const title = String(row?.title || row?.room_title || row?.name || '').trim() || 'Room';
-    const rawPath = String(row?.room_path || row?.path || row?.full_path || title).trim();
-    const path = formatBreadcrumbsPath(rawPath, title) || title;
-    const normTitle = normalizeRoomText(title);
+    const rawTitle = String(row?.title || row?.room_title || row?.name || '').trim() || 'Room';
+    const rawPath = String(row?.room_path || row?.path || row?.full_path || rawTitle).trim();
+    const normTitle = normalizeRoomText(rawTitle);
     const isInbox =
       Boolean(row?.is_inbox) || normTitle === 'входящие' || normTitle === 'inbox';
+    const title = isInbox && lang ? getLocalizedInboxTitle(lang) : rawTitle;
+    const path = isInbox && lang ? title : formatBreadcrumbsPath(rawPath, title) || title;
 
     rooms.push({
       roomId,
@@ -277,7 +278,7 @@ export function matchRoomsByQuery(
   const needle = normalizeRoomText(query);
   if (!needle) return { matches: [], matchType: 'none' };
 
-  if (needle === 'входящие' || needle === 'входящих' || needle === 'inbox') {
+  if (isInboxAlias(query)) {
     const inboxRooms = rooms.filter((r) => r.isInbox);
     if (inboxRooms.length > 0) {
       return { matches: inboxRooms, matchType: 'exact' };
@@ -392,7 +393,7 @@ export async function resolveEffectiveDmTarget(params: {
 }): Promise<DmTargetResolution> {
   const { tgAccount, userId, messageText, replyToMessageId, chatId, lang } = params;
   const supabase = getSupabaseAdmin();
-  const rooms = await getUserRooms(userId);
+  const rooms = await getUserRooms(userId, lang);
   const roomById = new Map(rooms.map((r) => [r.roomId, r]));
 
   const hasRoomAccess = async (roomId: string): Promise<boolean> => {
@@ -411,6 +412,10 @@ export async function resolveEffectiveDmTarget(params: {
   const resolveRoomMeta = async (roomId: string): Promise<{ title: string; path: string; isInbox: boolean }> => {
     const known = roomById.get(roomId);
     if (known) {
+      if (known.isInbox) {
+        const localized = getLocalizedInboxTitle(lang);
+        return { title: localized, path: localized, isInbox: true };
+      }
       return { title: known.title, path: known.path, isInbox: known.isInbox };
     }
     const { data: rRow } = await supabase
@@ -421,7 +426,8 @@ export async function resolveEffectiveDmTarget(params: {
     const title = String(rRow?.title || '').trim() || st(lang, 'format.current_room');
     const norm = normalizeRoomText(title);
     const isInbox = norm === 'входящие' || norm === 'inbox';
-    return { title, path: title, isInbox };
+    const displayTitle = isInbox ? getLocalizedInboxTitle(lang) : title;
+    return { title: displayTitle, path: displayTitle, isInbox };
   };
 
   // 1a. Explicit SimpleTeam URL in text
@@ -441,32 +447,53 @@ export async function resolveEffectiveDmTarget(params: {
     };
   }
 
-  // 1b. Explicit room mention in text ("в Маркетинг", "в комнату Лендинг", "входящие")
-  if (messageText && messageText.trim() && rooms.length > 0) {
+  // 1b. Explicit room mention in text ("в Маркетинг", "в комнату Лендинг", "в инбокс", "default room")
+  if (messageText && messageText.trim()) {
     const candidates = extractRoomMentionCandidates(messageText);
-    for (const candidate of candidates) {
-      const { matches } = matchRoomsByQuery(candidate, rooms);
-      if (matches.length === 1) {
-        const picked = matches[0];
-        return {
-          kind: 'resolved',
-          roomId: picked.roomId,
-          cardId: null,
-          roomTitle: picked.title,
-          roomPath: picked.path,
-          isInbox: picked.isInbox,
-          source: 'mention',
-          focusReset: false,
-          rooms,
-        };
-      }
-      if (matches.length >= 2 && matches.length <= 3) {
-        return {
-          kind: 'ambiguous',
-          query: candidate,
-          options: matches.slice(0, 3),
-          rooms,
-        };
+    const mentionsInbox = isInboxAlias(messageText) || candidates.some((c) => isInboxAlias(c));
+    if (mentionsInbox) {
+      const inbox = await ensureUserInboxRoom(userId, lang);
+      const inboxTitle = getLocalizedInboxTitle(lang);
+      return {
+        kind: 'resolved',
+        roomId: inbox.roomId,
+        cardId: null,
+        roomTitle: inboxTitle,
+        roomPath: inboxTitle,
+        isInbox: true,
+        source: 'mention',
+        focusReset: false,
+        rooms,
+      };
+    }
+
+    if (rooms.length > 0) {
+      for (const candidate of candidates) {
+        const { matches } = matchRoomsByQuery(candidate, rooms);
+        if (matches.length === 1) {
+          const picked = matches[0];
+          const isPickedInbox = picked.isInbox;
+          const localizedTitle = isPickedInbox ? getLocalizedInboxTitle(lang) : picked.title;
+          return {
+            kind: 'resolved',
+            roomId: picked.roomId,
+            cardId: null,
+            roomTitle: localizedTitle,
+            roomPath: isPickedInbox ? localizedTitle : picked.path,
+            isInbox: isPickedInbox,
+            source: 'mention',
+            focusReset: false,
+            rooms,
+          };
+        }
+        if (matches.length >= 2 && matches.length <= 3) {
+          return {
+            kind: 'ambiguous',
+            query: candidate,
+            options: matches.slice(0, 3),
+            rooms,
+          };
+        }
       }
     }
   }
@@ -533,7 +560,7 @@ export async function resolveEffectiveDmTarget(params: {
 
   // 4. Fallback to user's Inbox room
   const inbox = await ensureUserInboxRoom(userId, lang);
-  const inboxTitle = st(lang, 'tg.inbox_title');
+  const inboxTitle = getLocalizedInboxTitle(lang);
   return {
     kind: 'resolved',
     roomId: inbox.roomId,

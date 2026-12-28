@@ -78,6 +78,7 @@ interface FloatingSelectionMenuProps {
   onToggleFavorite?: (card: Card) => void;
   onCopyCardLink?: (card: Card) => void;
   onFitCardsToContent?: () => void;
+  protectedInboxCardId?: string | null;
 }
 
 const FIXED_BAR_STYLE: React.CSSProperties = {
@@ -118,6 +119,7 @@ export const FloatingSelectionMenu: React.FC<FloatingSelectionMenuProps> = ({
   onToggleFavorite,
   onCopyCardLink,
   onFitCardsToContent,
+  protectedInboxCardId = null,
 }) => {
   const { t, i18n } = useTranslation();
   const uiLang: TextLang = i18n.language === 'ru' ? 'ru' : 'en';
@@ -148,6 +150,9 @@ export const FloatingSelectionMenu: React.FC<FloatingSelectionMenuProps> = ({
   );
   const hasFittableSelection = normalCards.length > 0 || fittableStickers.length > 0;
   const isSingleSticker = selectedCards.length === 1 && selectedCards[0].type === 'sticker';
+  const hasProtectedInboxInSelection =
+    Boolean(protectedInboxCardId) && selectedCards.some((c) => c.id === protectedInboxCardId);
+  const isSingleProtectedInbox = selectedCards.length === 1 && hasProtectedInboxInSelection;
 
   const canRenderSingleSticker =
     isSingleSticker &&
@@ -622,7 +627,7 @@ export const FloatingSelectionMenu: React.FC<FloatingSelectionMenuProps> = ({
           )}
 
           {/* Group Action 1: Group into room (requires at least 2 normal cards) */}
-          {normalCards.length >= 2 && (
+          {normalCards.length >= 2 && !hasProtectedInboxInSelection && (
             <button
               type="button"
               title={t('selectionMenu.groupIntoRoom')}
@@ -634,7 +639,7 @@ export const FloatingSelectionMenu: React.FC<FloatingSelectionMenuProps> = ({
           )}
 
           {/* Group Action 2: Merge cards (requires at least 2 normal cards) */}
-          {normalCards.length >= 2 && onMergeCards && (
+          {normalCards.length >= 2 && onMergeCards && !hasProtectedInboxInSelection && (
             <button
               type="button"
               id="btn-floating-merge-cards"
@@ -784,7 +789,7 @@ export const FloatingSelectionMenu: React.FC<FloatingSelectionMenuProps> = ({
           )}
 
           {/* Move up button */}
-          {canMoveUp && onMoveUp && (
+          {canMoveUp && onMoveUp && !hasProtectedInboxInSelection && (
             <button
               type="button"
               id="btn-move-up-selected"
@@ -797,21 +802,23 @@ export const FloatingSelectionMenu: React.FC<FloatingSelectionMenuProps> = ({
           )}
 
           {/* Delete button */}
-          <button
-            type="button"
-            disabled={hasRunningTranslation}
-            title={t('selectionMenu.delete')}
-            onClick={() => {
-              if (!hasRunningTranslation) onDeleteSelected();
-            }}
-            className={`p-1.5 rounded-lg transition-colors ${
-              hasRunningTranslation
-                ? 'text-neutral-300 opacity-40 cursor-not-allowed'
-                : 'text-neutral-600 hover:text-rose-600 hover:bg-rose-50 cursor-pointer'
-            }`}
-          >
-            <Trash2 className="w-4 h-4 text-rose-600" />
-          </button>
+          {!isSingleProtectedInbox && (
+            <button
+              type="button"
+              disabled={hasRunningTranslation}
+              title={t('selectionMenu.delete')}
+              onClick={() => {
+                if (!hasRunningTranslation) onDeleteSelected();
+              }}
+              className={`p-1.5 rounded-lg transition-colors ${
+                hasRunningTranslation
+                  ? 'text-neutral-300 opacity-40 cursor-not-allowed'
+                  : 'text-neutral-600 hover:text-rose-600 hover:bg-rose-50 cursor-pointer'
+              }`}
+            >
+              <Trash2 className="w-4 h-4 text-rose-600" />
+            </button>
+          )}
 
           {/* Tasks bulk actions: Status & Assignee & Due Date */}
           {hasTasks && (

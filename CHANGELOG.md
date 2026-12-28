@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.22.2] — Полноценная системная папка «Входящие» / «Inbox» с защитой и синонимами
+
+### Патч 0.22.2
+- Поднята версия клиента в `src/version.ts` до `'0.22.2'`.
+- **Единый модуль гарантии и синонимов «Входящих» (`server/telegram/inbox.ts`, `focus.ts`, `dmAgent.ts`, `routes.ts`):**
+  - добавлены `isInboxAlias(text)` (русские и английские падежи/синонимы: «входящие», «во входящих», «инбокс», «несортированное», «комната по умолчанию», «дефолтная комната», `inbox`, `default room`, `unsorted`, `incoming` и др.) и `getLocalizedInboxTitle(lang)`;
+  - усилена `ensureUserInboxRoom(userId, lang?)`: сама подгружает язык, пересоздаёт удалённую/битую папку или переиспользует существующую с `title: 'Входящие'`/`'Inbox'` и `title_translations: { ru: 'Входящие', en: 'Inbox' }`, синхронизирует старое название `'Inbox'` → `'Входящие'` и `rooms.title`;
+  - безопасный вызов `ensureUserInboxRoom` добавлен в `GET /api/telegram/status` и `POST /api/auth/telegram-webapp`;
+  - `focus.ts` и `dmAgent.ts` резолвят любые синонимы «Входящих» к `ensureUserInboxRoom(userId, lang)` и всегда показывают локализованное название в ЛС.
+- **Защита «Входящих» в ИИ-агенте (`server/services/agentCore.ts`):**
+  - агент загружает `tg_accounts.inbox_card_id` (`loadProtectedInboxCardId`) и блокирует с локализованным сообщением удаление (`delete_card`, пропуск в `delete_all_cards_in_room`), переименование в `update_card` и перенос/слияние/группировку (`move_cards_into_card`, `move_cards_up`, `merge_cards`, `group_cards_into_room`), включая подтверждённые действия;
+  - в `dmPersonalMode` добавлено явное правило про синонимы системной комнаты `[INBOX]`; `switch_focus` использует `isInboxAlias`.
+- **Защита и локализация в веб-интерфейсе (`src/utils/inboxCard.ts`, `cardTranslationPieces.ts`, `App.tsx`, `Canvas.tsx`, `CardItem.tsx`, `CardLite.tsx`, `FloatingSelectionMenu.tsx`, `Breadcrumbs.tsx`, `ProfileModal.tsx`):**
+  - `App.tsx` загружает `protectedInboxCardId` через RPC `get_my_inbox_card_id()` и обновляет его после привязки/отвязки Telegram;
+  - `getValidCardTitleTranslation` поддерживает строковый формат `title_translations` (`{ ru: 'Входящие', en: 'Inbox' }`);
+  - для папки «Входящие» скрыты/заблокированы удаление (включая `Delete`/`Backspace` с тостом), переименование (карандаш и inline-редактирование), группировка, слияние и перенос на уровень выше; добавлен аккуратный значок замка с подсказкой;
+  - переводы ошибки БД «Папку «Входящие» нельзя...» добавлены в `server/dbErrorTranslator.ts`, `src/i18n/dbErrors.ts`, `server/i18n/{ru,en}.ts` и `src/i18n/{ru,en}.json`.
+- **Тесты:** добавлен `server/__tests__/telegramInbox.test.ts` (проверки `isInboxAlias`, `getLocalizedInboxTitle`, `ensureUserInboxRoom` и блокировок агента).
+
+#### Для соцсетей / релиза
+- В SimpleTeam 0.22.2 папка «Входящие» стала полноценной системной комнатой для Telegram: она всегда создаётся автоматически, отображается на языке интерфейса («Входящие» / «Inbox»), защищена от случайного удаления и переименования в вебе и у ИИ-агента, а бот понимает все популярные синонимы — «инбокс», «несортированное», «комната по умолчанию» и `default room`.
+
 ## [0.22.1] — Мобильный нижний док, touch-подсказки и фикс позиционирования уведомлений
 
 ### Патч 0.22.1

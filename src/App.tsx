@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { X } from 'lucide-react';
 import { getSupabase, isSupabaseConfigured } from './lib/supabase';
 import { Canvas } from './components/Canvas';
@@ -39,6 +39,7 @@ export default function App() {
   const [initialFocusTarget, setInitialFocusTarget] = useState<{ cardId?: string | null; roomId: string } | null>(null);
   const [initialOpenTasks, setInitialOpenTasks] = useState(false);
   const [newTgAccountBannerOpen, setNewTgAccountBannerOpen] = useState(false);
+  const [protectedInboxCardId, setProtectedInboxCardId] = useState<string | null>(null);
   const [passwordRecoveryOpen, setPasswordRecoveryOpen] = useState<boolean>(() =>
     typeof window !== 'undefined'
       ? isRecoveryUrl(window.location.hash, window.location.search)
@@ -277,6 +278,30 @@ export default function App() {
     };
   }, [loading, tgWebAppLoading, session, offlineDemo, showAdminScreen, memoryMapRoom]);
 
+  const refreshProtectedInboxCardId = useCallback(async () => {
+    const supabase = getSupabase();
+    if (!supabase || !session?.user || offlineDemo) {
+      setProtectedInboxCardId(null);
+      return;
+    }
+    try {
+      const { data, error } = await supabase.rpc('get_my_inbox_card_id');
+      if (error) return;
+      const nextId = typeof data === 'string' && data.trim() ? data.trim() : null;
+      setProtectedInboxCardId(nextId);
+    } catch {
+      // Non-critical if RPC isn't available yet
+    }
+  }, [session?.user, offlineDemo]);
+
+  useEffect(() => {
+    if (!session?.user || loading || tgWebAppLoading || offlineDemo) {
+      setProtectedInboxCardId(null);
+      return;
+    }
+    void refreshProtectedInboxCardId();
+  }, [session?.user, loading, tgWebAppLoading, offlineDemo, refreshProtectedInboxCardId]);
+
   const handleSignOut = async () => {
     const supabase = getSupabase();
     if (supabase) {
@@ -289,6 +314,7 @@ export default function App() {
     setInitialFocusTarget(null);
     setInitialOpenTasks(false);
     setNewTgAccountBannerOpen(false);
+    setProtectedInboxCardId(null);
   };
 
   const renderMainView = () => {
@@ -348,6 +374,8 @@ export default function App() {
             onClearInitialFocusTarget={() => setInitialFocusTarget(null)}
             initialOpenTasks={initialOpenTasks}
             onClearInitialOpenTasks={() => setInitialOpenTasks(false)}
+            protectedInboxCardId={protectedInboxCardId}
+            onRefreshProtectedInboxCardId={refreshProtectedInboxCardId}
           />
         </CanvasErrorBoundary>
       );

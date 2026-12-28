@@ -506,6 +506,8 @@ export const en: TranslationDict = {
 
   // Telegram Bot (Stage 0, step 0.2)
   'tg.inbox_title': 'Inbox',
+  'tg.inbox_protected':
+    'The "Inbox" folder cannot be deleted or renamed — it is a Telegram system room.',
   'tg.root_title': 'My Root',
   'tg.link_success':
     '✅ Telegram is now connected to SimpleTeam!\n\nYour "Inbox" folder is ready.\n\nComing soon in this chat:\n• "Create a task: prepare release by Friday"\n• "What is urgent?"\n• Sending voice notes or files directly to a card\n\nWhat is your timezone? Is Moscow (GMT+3) right?',

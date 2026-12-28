@@ -172,6 +172,8 @@ interface CanvasProps {
   onClearInitialFocusTarget?: () => void;
   initialOpenTasks?: boolean;
   onClearInitialOpenTasks?: () => void;
+  protectedInboxCardId?: string | null;
+  onRefreshProtectedInboxCardId?: () => void;
 }
 
 const HINTS_KEYS = [
@@ -271,6 +273,8 @@ export const Canvas: React.FC<CanvasProps> = ({
   onClearInitialFocusTarget,
   initialOpenTasks,
   onClearInitialOpenTasks,
+  protectedInboxCardId = null,
+  onRefreshProtectedInboxCardId,
 }) => {
   recordCanvasRender();
   const { t, i18n } = useTranslation();
@@ -5916,6 +5920,10 @@ export const Canvas: React.FC<CanvasProps> = ({
       return;
     }
 
+    if (protectedInboxCardId && id === protectedInboxCardId && existingCard) {
+      title = existingCard.title;
+    }
+
     setCards((prev) =>
       prev.map((c) => {
         if (c.id !== id) return c;
@@ -11090,7 +11098,12 @@ export const Canvas: React.FC<CanvasProps> = ({
     (ids: string[]) => {
       if (ids.length === 0 || !canEditRoom) return;
       let firstBlockedId: string | null = null;
+      let skippedProtectedInbox = false;
       const deletableIds = ids.filter((id) => {
+        if (protectedInboxCardId && id === protectedInboxCardId) {
+          skippedProtectedInbox = true;
+          return false;
+        }
         if (isCardTranslationRunning(id)) return false;
         const c = cardsRef.current.find((card) => card.id === id);
         const holder =
@@ -11103,8 +11116,15 @@ export const Canvas: React.FC<CanvasProps> = ({
         return !(c && isCardInLockedSticker(c, cardsRef.current));
       });
       if (deletableIds.length === 0) {
-        if (firstBlockedId) notifyCardOccupied(firstBlockedId);
+        if (skippedProtectedInbox) {
+          showToast(t('errors.inboxProtected'));
+        } else if (firstBlockedId) {
+          notifyCardOccupied(firstBlockedId);
+        }
         return;
+      }
+      if (skippedProtectedInbox) {
+        showToast(t('errors.inboxProtected'));
       }
       if (deletableIds.length === 1) {
         const single = cardsRef.current.find((c) => c.id === deletableIds[0]);
@@ -11141,12 +11161,16 @@ export const Canvas: React.FC<CanvasProps> = ({
         });
       }
     },
-    [canEditRoom, executeDeleteCards, getStickerMemberClaimHolder, notifyCardOccupied, requestDeleteSticker, t]
+    [canEditRoom, executeDeleteCards, getStickerMemberClaimHolder, notifyCardOccupied, requestDeleteSticker, protectedInboxCardId, showToast, t]
   );
 
   const handleDeleteCard = useCallback(
     (id: string) => {
       if (!canEditRoom) return;
+      if (protectedInboxCardId && id === protectedInboxCardId) {
+        showToast(t('errors.inboxProtected'));
+        return;
+      }
       if (isCardTranslationRunning(id)) return;
       const target = cardsRef.current.find((c) => c.id === id);
       const holder =
@@ -11163,7 +11187,7 @@ export const Canvas: React.FC<CanvasProps> = ({
       }
       executeDeleteCards([id]);
     },
-    [canEditRoom, executeDeleteCards, getStickerMemberClaimHolder, notifyCardOccupied, requestDeleteSticker]
+    [canEditRoom, executeDeleteCards, getStickerMemberClaimHolder, notifyCardOccupied, requestDeleteSticker, protectedInboxCardId, showToast, t]
   );
 
   useEffect(() => {
@@ -14306,6 +14330,10 @@ export const Canvas: React.FC<CanvasProps> = ({
 
   const handleBulkGroupIntoRoom = useCallback(async () => {
     const allSelected = cards.filter((c) => selectedCardIds.has(c.id) && c.type !== 'sticker');
+    if (protectedInboxCardId && allSelected.some((c) => c.id === protectedInboxCardId)) {
+      showToast(t('errors.inboxProtected'));
+      return;
+    }
     const selected = allSelected.filter((c) => !claimedCardsMapRef.current.has(c.id));
     if (selected.length === 0 || !currentRoomId) {
       if (allSelected.length > 0) {
@@ -14458,6 +14486,10 @@ export const Canvas: React.FC<CanvasProps> = ({
 
   const handleMergeCards = useCallback(async () => {
     const allSelected = cards.filter((c) => selectedCardIds.has(c.id) && c.type !== 'sticker');
+    if (protectedInboxCardId && allSelected.some((c) => c.id === protectedInboxCardId)) {
+      showToast(t('errors.inboxProtected'));
+      return;
+    }
     const selected = allSelected.filter((c) => !claimedCardsMapRef.current.has(c.id));
     const cardIds = selected.map((c) => c.id);
     if (selected.length < 2 || !currentRoomId) {
@@ -14846,6 +14878,10 @@ export const Canvas: React.FC<CanvasProps> = ({
     const rawSelected = cards.filter(
       (c) => selectedCardIds.has(c.id) || c.id === selectedCardId
     );
+    if (protectedInboxCardId && rawSelected.some((c) => c.id === protectedInboxCardId)) {
+      showToast(t('errors.inboxProtected'));
+      return;
+    }
     const isItemClaimed = (c: Card) =>
       claimedCardsMapRef.current.has(c.id) ||
       (c.type === 'sticker' && Boolean(getStickerMemberClaimHolder(c.id)));
@@ -17345,6 +17381,7 @@ export const Canvas: React.FC<CanvasProps> = ({
                       onOpenRoom={handleOpenRoom}
                       openCommentsCount={openCommentsByCardId.get(card.id) || 0}
                       claimedHolder={claimedCardsMap.get(card.id) ?? null}
+                      isProtectedInbox={Boolean(protectedInboxCardId && card.id === protectedInboxCardId)}
                     />
                   ) : (
                     <CardItem
@@ -17412,6 +17449,7 @@ export const Canvas: React.FC<CanvasProps> = ({
                     onToggleFavorite={handleToggleCardFavorite}
                     onCopyCardLink={handleCopyCardLink}
                     onOpenAuditLog={canEditRoom ? handleOpenCardAuditLog : undefined}
+                    isProtectedInbox={Boolean(protectedInboxCardId && card.id === protectedInboxCardId)}
                   />
                 )}
               </div>
@@ -17649,6 +17687,7 @@ export const Canvas: React.FC<CanvasProps> = ({
                     profiles={roomMembers}
                     userId={userId}
                     canEdit={canEditRoom}
+                    protectedInboxCardId={protectedInboxCardId}
                     onCommentCard={handleOpenCardComments}
                     isSingleFavorite={
                       selectedActionCards.length === 1 &&
@@ -17892,6 +17931,7 @@ export const Canvas: React.FC<CanvasProps> = ({
                 onToggleCurrentRoomFavorite={(roomId) =>
                   void handleToggleRoomFavorite(roomId)
                 }
+                protectedInboxCardId={protectedInboxCardId}
               />
             )}
 
@@ -19132,6 +19172,9 @@ export const Canvas: React.FC<CanvasProps> = ({
           currentRoomId={currentRoomId}
           activeCardId={selectedCardId}
           onShowToast={showToast}
+          onTelegramStatusChange={() => {
+            onRefreshProtectedInboxCardId?.();
+          }}
           onProfileUpdated={(updated) => {
             setMyProfile((prev) => ({
               id: prev?.id || userId || '',

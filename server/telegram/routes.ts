@@ -14,6 +14,7 @@ import {
 import { processTelegramBufferedBatch, processTelegramUpdate } from './bot';
 import { maybeRunDueAndDigestTick } from './digest';
 import { checkIsRoomTreeOwner } from './focus';
+import { ensureUserInboxRoom } from './inbox';
 import { isForwardedMessage } from './media';
 import {
   DEFAULT_QUIET_HOURS,
@@ -466,6 +467,9 @@ export function createTelegramRouter(): Router {
       }
 
       const account = await provisionOrFindTelegramUser(parsed.user);
+      await ensureUserInboxRoom(account.userId).catch((inboxErr) => {
+        console.warn('ensureUserInboxRoom on /api/auth/telegram-webapp failed:', inboxErr?.message || inboxErr);
+      });
       const otp = await issueSupabaseSessionOtp(account.email);
 
       return res.json({
@@ -614,16 +618,27 @@ export function createTelegramRouter(): Router {
       ]);
 
       const profAny = profile as any;
+      const userLang: 'ru' | 'en' = profAny?.language === 'ru' ? 'ru' : 'en';
+      let inboxCardId: string | null = tgAcc?.inbox_card_id ?? null;
+      if (tgAcc) {
+        const ensured = await ensureUserInboxRoom(user.id, userLang).catch((inboxErr) => {
+          console.warn('ensureUserInboxRoom on /api/telegram/status failed:', inboxErr?.message || inboxErr);
+          return null;
+        });
+        if (ensured?.cardId) {
+          inboxCardId = ensured.cardId;
+        }
+      }
       return res.json({
         linked: Boolean(tgAcc),
         tg_user_id: tgAcc?.tg_user_id ?? null,
         username: tgAcc?.tg_username ?? tgAcc?.username ?? null,
         first_name: tgAcc?.tg_first_name ?? tgAcc?.first_name ?? null,
         blocked_at: tgAcc?.blocked_at ?? null,
-        inbox_card_id: tgAcc?.inbox_card_id ?? null,
+        inbox_card_id: inboxCardId,
         linked_at: tgAcc?.linked_at ?? tgAcc?.created_at ?? null,
         timezone: profAny?.timezone ?? 'Europe/Moscow',
-        language: profAny?.language === 'ru' ? 'ru' : 'en',
+        language: userLang,
         has_real_email: profAny?.has_real_email ?? true,
         can_unlink_telegram: checkTelegramUnlinkAllowed(profAny),
         digest_time: normalizeDigestTime(tgAcc?.digest_time),

@@ -43,6 +43,7 @@ export const DB_ERROR_MAP: Record<string, string> = {
   'Неверный сигнал': 'errors.pingInvalidSignal',
   'Комната не найдена': 'errors.roomNotFound',
   'Менять превью ссылок может только владелец': 'errors.ownerOnlyLinkPreview',
+  'Папку «Входящие» нельзя': 'errors.inboxProtected',
 };
 
 /**

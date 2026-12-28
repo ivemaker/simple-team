@@ -312,6 +312,7 @@
     "descriptionPlaceholder": "Description…",
     "titleTooltip": "Pencil icon — rename • Double click — enter card",
     "renameCard": "Rename card",
+    "inboxProtectedTooltip": "Telegram system room — cannot be deleted or renamed",
     "attachTooltip": "Attach…",
     "unmarkTask": "Remove task status (make a note)",
     "markTask": "Make a task",
@@ -983,7 +984,8 @@
     "pingRateLimit": "Too many signals sent (limit is 30 per minute)",
     "pingInvalidSignal": "Invalid signal type",
     "roomNotFound": "Room not found",
-    "ownerOnlyLinkPreview": "Only the owner can change link preview settings"
+    "ownerOnlyLinkPreview": "Only the owner can change link preview settings",
+    "inboxProtected": "The \"Inbox\" folder cannot be deleted or renamed — it is a Telegram system room."
   },
   "mediaPreview": {
     "mb": "MB",

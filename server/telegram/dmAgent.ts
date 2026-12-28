@@ -23,6 +23,7 @@ import {
   TgAccountRow,
   UserRoomInfo,
 } from './focus';
+import { getLocalizedInboxTitle } from './inbox';
 
 export const DM_RATE_LIMIT_PER_MINUTE = 20;
 export const DM_HISTORY_LIMIT = 16;
@@ -215,11 +216,11 @@ export async function runTelegramDmTurn(params: {
   let accessibleRooms: UserRoomInfo[] = [];
 
   if (resolvedRoomId) {
-    accessibleRooms = await getUserRooms(userId);
+    accessibleRooms = await getUserRooms(userId, lang);
     const matched = accessibleRooms.find((r) => r.roomId === resolvedRoomId);
     if (matched) {
-      resolvedRoomPath = matched.path;
       resolvedIsInbox = matched.isInbox;
+      resolvedRoomPath = matched.isInbox ? getLocalizedInboxTitle(lang) : matched.path;
     } else {
       const supabase = getSupabaseAdmin();
       const { data: rRow } = await supabase
@@ -227,9 +228,10 @@ export async function runTelegramDmTurn(params: {
         .select('id, title')
         .eq('id', resolvedRoomId)
         .maybeSingle();
-      resolvedRoomPath = String(rRow?.title || '').trim() || st(lang, 'format.current_room');
-      const norm = resolvedRoomPath.toLowerCase();
+      const rawTitle = String(rRow?.title || '').trim() || st(lang, 'format.current_room');
+      const norm = rawTitle.toLowerCase();
       resolvedIsInbox = norm === 'входящие' || norm === 'inbox';
+      resolvedRoomPath = resolvedIsInbox ? getLocalizedInboxTitle(lang) : rawTitle;
     }
   } else {
     const resolution = await resolveEffectiveDmTarget({
@@ -422,7 +424,7 @@ export async function getTasksForCommand(params: {
   const supabase = getSupabaseAdmin();
   const [userTimezone, rooms, tasksRes] = await Promise.all([
     getUserTimezone(userId),
-    getUserRooms(userId),
+    getUserRooms(userId, lang),
     supabase.rpc('get_my_tasks', { p_user_id: userId }),
   ]);
 

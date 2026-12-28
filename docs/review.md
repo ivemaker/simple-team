@@ -1,6 +1,6 @@
-# SimpleTeam — архитектурный обзор (релиз 0.22.1)
+# SimpleTeam — архитектурный обзор (релиз 0.22.2)
 
-Актуальная версия клиента: `0.22.1` (`src/version.ts`).
+Актуальная версия клиента: `0.22.2` (`src/version.ts`).
 
 ## 1. Текущая архитектура
 
@@ -46,21 +46,26 @@
 - **Авто-онбординг групп и заявки владельцу (`0.21.2`):** `resolveRoomTreeOwnerId` / `checkIsRoomTreeOwner`, уведомления о заявках только владельцу дерева, авто-`viewer` в привязанных группах с `getChatMember` и кнопкой запроса прав редактора, блок входящих заявок в `ShareRoomModal.tsx`.
 
 - **Мобильная адаптация и touch-жесты (`0.22.0`):** `viewport-fit=cover`, `.mobile-viewport-root` (`100dvh` + `--tg-viewport-stable-height`), защита от iOS auto-zoom, `canvasTouchMath.ts` + non-passive 2-пальцевый pinch-zoom поверх `e.touches`, компактная шапка/нижний док `< 640px`, `FloatingSelectionMenu` с горизонтальным скроллом, кнопки аудио-карточки над плеером, адаптивные панели/модалки.
+- **Мобильный док, подсказки и уведомления (`0.22.1`):** в нижнем доке `< 640px` убрана `+`, добавлены «Стикер» и «Избранное», в `•••` возвращены «Подсказки» с разделом «Жесты на экране», окно уведомлений выровнено как `fixed left-2 right-2` под колокольчиком, соседние меню шапки ограничены по ширине экрана.
 
-## 3. Последнее изменение — Патч `0.22.1` (мобильный док, подсказки и попап уведомлений)
+## 3. Последнее изменение — Патч `0.22.2` (системная комната «Входящие» / «Inbox»)
 
 > Правило ведения этого файла: сохранять компактную структуру (~120–150 строк) — обновлять разделы 1–2 точечно, а детали нового релиза описывать только в разделе 3, перенося прошлые релизы в одну строку архива.
 
 ### Что реализовано
-1. **Мобильный нижний док и меню `•••` (`< 640px`, `src/components/Canvas.tsx`):**
-   - Убрана кнопка `+`; из меню `•••` в док вынесены **«Стикер»** и **«Избранное»** — порядок: `[ИИ-чат]`, `[Задачи]`, `[Комментарии]`, `[Стикер]`, `[Избранное]`, `[•••]` (`min-w-[44px] h-10`, без переполнения на `390px`).
-   - В bottom-sheet `•••` убраны дубли и добавлен пункт **«Подсказки»** (`HelpCircle`), открывающий попап подсказок.
-2. **Адаптивный попап подсказок (`src/components/Canvas.tsx`, `src/i18n/{ru,en}.json`):**
-   - Ограничен `max-w-[calc(100vw-24px)]` и `max-h-[80dvh]` со скроллом; добавлен мобильный блок **«Жесты на экране»** (`sm:hidden`, десктоп не изменён) + переводы `canvas.tips`, `canvas.categories.touch`, `canvas.touch*`.
-3. **Позиционирование попапов шапки (`NotificationsMenu.tsx`, `Canvas.tsx`, `Breadcrumbs.tsx`):**
-   - На `< 640px` выпадающее окно уведомлений рендерится как `fixed left-2 right-2` с `top` под колокольчиком (`getBoundingClientRect().bottom + 8`), `max-h-[75dvh]` и `min-h-0 overflow-y-auto`; на `>= 640px` сохранено `sm:absolute sm:right-0 sm:top-full`.
-   - Меню профиля и выпадашка скрытых уровней хлебных крошек безопасно ограничены в пределах `calc(100vw - 16px)` / `calc(100vw - 24px)`.
-4. **Версия:** `src/version.ts` (`'0.22.1'`), `CHANGELOG.md`.
+1. **Единый модуль гарантии и синонимов (`server/telegram/inbox.ts`, `focus.ts`, `dmAgent.ts`, `routes.ts`):**
+   - Добавлены `isInboxAlias` (русские/английские падежи и синонимы без ложных совпадений) и `getLocalizedInboxTitle(lang)`.
+   - `ensureUserInboxRoom(userId, lang?)` подгружает язык, пересоздаёт отсутствующую/удалённую папку с `title_translations: { ru: 'Входящие', en: 'Inbox' }` и синхронизирует старые имена (`'Inbox'` → `'Входящие'`).
+   - Безопасный вызов подключён в `GET /api/telegram/status` и `POST /api/auth/telegram-webapp`; `focus.ts` и `dmAgent.ts` всегда резолвят синонимы к `ensureUserInboxRoom` и локализуют название.
+2. **Защита в ИИ-агенте (`server/services/agentCore.ts`):**
+   - Загружается `protectedInboxCardId` (`tg_accounts.inbox_card_id`); блокируются `delete_card`, пропуск в `delete_all_cards_in_room`, переименование в `update_card`, `move_cards_into_card`, `move_cards_up`, `merge_cards`, `group_cards_into_room` (и в `executeConfirmedAgentAction`).
+   - В `dmPersonalMode` зафиксировано правило про синонимы `[INBOX]`, `switch_focus` переведён на `isInboxAlias`.
+3. **Защита и локализация в вебе (`src/utils/inboxCard.ts`, `cardTranslationPieces.ts`, `App.tsx`, `Canvas.tsx`, `CardItem.tsx`, `CardLite.tsx`, `FloatingSelectionMenu.tsx`, `Breadcrumbs.tsx`, `ProfileModal.tsx`):**
+   - `App.tsx` запрашивает `get_my_inbox_card_id()`, обновляя его после привязки/отвязки Telegram.
+   - `getValidCardTitleTranslation` поддерживает плоские строки `{ ru: 'Входящие', en: 'Inbox' }`.
+   - Скрыты/заблокированы удаление (в т.ч. `Delete`/`Backspace` с тостом), переименование, группировка, слияние и перенос выше; добавлен компактный значок замка с tooltip.
+   - Перевод ошибок добавлен в `server/dbErrorTranslator.ts`, `src/i18n/dbErrors.ts`, `server/i18n/{ru,en}.ts` и `src/i18n/{ru,en}.json`.
+4. **Тесты и версия:** `server/__tests__/telegramInbox.test.ts`, `src/version.ts` (`'0.22.2'`), `CHANGELOG.md`.
 
 ### Сборка и проверка
 - `npx tsc --noEmit`

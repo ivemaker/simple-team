@@ -31,6 +31,13 @@ const DB_ERROR_MESSAGES: Array<[string, LocalizedPair]> = [
   ['Нет прав', { ru: 'Недостаточно прав для этого действия.', en: 'You do not have permission for this action.' }],
   ['Слишком много карточек за раз', { ru: 'Слишком много карточек за один раз.', en: 'Too many cards at once.' }],
   ['Комната не найдена', { ru: 'Комната не найдена.', en: 'Room not found.' }],
+  [
+    'Папку «Входящие» нельзя',
+    {
+      ru: 'Папку «Входящие» нельзя удалить или переименовать — это системная комната Telegram.',
+      en: 'The "Inbox" folder cannot be deleted or renamed — it is a Telegram system room.',
+    },
+  ],
 ];
 
 /**

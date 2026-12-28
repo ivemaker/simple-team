@@ -49,6 +49,7 @@ interface ProfileModalProps {
   activeCardId?: string | null;
   onProfileUpdated: (updated: Partial<Profile>) => void;
   onShowToast?: (msg: string) => void;
+  onTelegramStatusChange?: (inboxCardId: string | null) => void;
 }
 
 const NICKNAME_REGEX = /^[a-z0-9_]{3,30}$/;
@@ -114,6 +115,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
   activeCardId,
   onProfileUpdated,
   onShowToast,
+  onTelegramStatusChange,
 }) => {
   const { t } = useTranslation();
 
@@ -213,11 +215,19 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
       if (data.linked) {
         setTgLinkData(null);
         setTgNotice(null);
+        onTelegramStatusChange?.(
+          typeof data.inbox_card_id === 'string' && data.inbox_card_id.trim()
+            ? data.inbox_card_id.trim()
+            : null
+        );
         if (showCheckingNotice) {
           onShowToast?.(t('profile.telegramLinkedToast'));
         }
-      } else if (showCheckingNotice) {
-        setTgNotice(t('profile.telegramNotYetLinked'));
+      } else {
+        onTelegramStatusChange?.(null);
+        if (showCheckingNotice) {
+          setTgNotice(t('profile.telegramNotYetLinked'));
+        }
       }
     } catch (err: any) {
       setTgError(err?.message || t('profile.telegramError'));

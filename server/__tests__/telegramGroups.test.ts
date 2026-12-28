@@ -57,9 +57,13 @@ vi.mock('../telegram/rawApi', async (importOriginal) => {
   };
 });
 
-vi.mock('../telegram/inbox', () => ({
-  ensureUserInboxRoom: mockEnsureUserInboxRoom,
-}));
+vi.mock('../telegram/inbox', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../telegram/inbox')>();
+  return {
+    ...actual,
+    ensureUserInboxRoom: mockEnsureUserInboxRoom,
+  };
+});
 
 vi.mock('../services/attachments', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../services/attachments')>();

@@ -51,6 +51,10 @@ export function getValidCardTitleTranslation(
   sourceTitle: string | null | undefined
 ): string | null {
   if (!titleTranslations || typeof titleTranslations !== 'object') return null;
+  const rawEntry = (titleTranslations as Record<string, unknown>)[target];
+  if (typeof rawEntry === 'string' && rawEntry.trim()) {
+    return rawEntry.trim();
+  }
   return getValidHashedTranslation(titleTranslations[target], sourceTitle);
 }
 

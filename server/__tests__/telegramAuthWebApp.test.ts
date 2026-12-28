@@ -26,9 +26,13 @@ vi.mock('../supabase', () => ({
   requireOwnerAdmin: mockRequireOwnerAdmin,
 }));
 
-vi.mock('../telegram/inbox', () => ({
-  ensureUserInboxRoom: mockEnsureUserInboxRoom,
-}));
+vi.mock('../telegram/inbox', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../telegram/inbox')>();
+  return {
+    ...actual,
+    ensureUserInboxRoom: mockEnsureUserInboxRoom,
+  };
+});
 
 vi.mock('../telegram/rawApi', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../telegram/rawApi')>();

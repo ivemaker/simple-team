@@ -172,6 +172,7 @@ import { RescheduleModal, RescheduleMode } from './RescheduleModal';
 import { ChecklistItemRow } from './ChecklistItemRow';
 import { CardTranslationButton } from './CardTranslationButton';
 import type { TextLang } from '../utils/textLang';
+import { getLocalizedInboxTitle } from '../utils/inboxCard';
 import {
   getValidCardTitleTranslation,
   getValidChecklistEntryTranslation,
@@ -360,6 +361,7 @@ interface CardItemProps {
   onToggleFavorite?: (card: Card) => void;
   onCopyCardLink?: (card: Card) => void;
   onOpenAuditLog?: (card: Card) => void;
+  isProtectedInbox?: boolean;
 }
 
 const MAX_FILE_SIZE = 50 * 1024 * 1024; // 50MB
@@ -444,6 +446,7 @@ const CardItemComponent: React.FC<CardItemProps> = ({
   onToggleFavorite,
   onCopyCardLink,
   onOpenAuditLog,
+  isProtectedInbox = false,
 }) => {
   const { t, i18n: i18nInstance } = useTranslation();
   useEffect(() => {
@@ -490,12 +493,12 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
 }
 
   useEffect(() => {
-    if (autoSelectTitle && canEdit && variant !== 'shared' && !claimedHolder) {
+    if (autoSelectTitle && canEdit && variant !== 'shared' && !claimedHolder && !isProtectedInbox) {
       setIsEditingTitle(true);
     } else {
       setIsEditingTitle(false);
     }
-  }, [autoSelectTitle, canEdit, variant, claimedHolder]);
+  }, [autoSelectTitle, canEdit, variant, claimedHolder, isProtectedInbox]);
 
   useEffect(() => {
     if (isEditingTitle && titleInputRef.current) {
@@ -841,7 +844,9 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
   const translatedCardTitle = !showOriginal
     ? getValidCardTitleTranslation(card.title_translations, uiLang, card.title)
     : null;
-  const displayTitle = translatedCardTitle ?? title;
+  const displayTitle = isProtectedInbox
+    ? getLocalizedInboxTitle(uiLang)
+    : (translatedCardTitle ?? title);
 
   const translatedCardBody = !showOriginal
     ? getValidPlainTranslation(card.body_translations, uiLang)
@@ -3245,10 +3250,12 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
     if (!isEditable) return;
     markLocalHeightDirty();
 
-    const userInputTitle = title.trim();
-    let finalTitle = title;
+    const userInputTitle = isProtectedInbox ? initialContentRef.current.title.trim() : title.trim();
+    let finalTitle = isProtectedInbox ? initialContentRef.current.title : title;
 
-    const titleChanged = userInputTitle !== initialContentRef.current.title.trim() || userInputTitle === '';
+    const titleChanged =
+      !isProtectedInbox &&
+      (userInputTitle !== initialContentRef.current.title.trim() || userInputTitle === '');
     const bodyChanged = body !== initialContentRef.current.body;
     const widthChanged = !isColumnMember && currentSize.width !== (card.width || 240);
 
@@ -4810,7 +4817,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
               >
                 {displayTitle || ''}
               </div>
-            ) : isEditingTitle ? (
+            ) : isEditingTitle && !isProtectedInbox ? (
               <input
                 ref={titleInputRef}
                 id={`card-title-${card.id}`}
@@ -4865,10 +4872,16 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
               />
             ) : (
               <div
-                className={`w-full text-sm font-semibold text-neutral-900 truncate select-none leading-tight py-0.5 ${
+                className={`w-full text-sm font-semibold text-neutral-900 truncate select-none leading-tight py-0.5 flex items-center gap-1 ${
                   isClaimed ? 'cursor-not-allowed' : 'cursor-grab'
                 }`}
-                title={canEditContent ? t("card.titleTooltip") : (displayTitle || "")}
+                title={
+                  isProtectedInbox
+                    ? t("card.inboxProtectedTooltip")
+                    : canEditContent
+                    ? t("card.titleTooltip")
+                    : (displayTitle || "")
+                }
                 onDoubleClick={(e) => {
                   setIsEditingTitle(false);
                   e.stopPropagation();
@@ -4876,7 +4889,12 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
                   onOpenRoom?.(card, rect);
                 }}
               >
-                {displayTitle || <span className="text-neutral-400 font-normal italic">{t("common.untitled")}</span>}
+                {isProtectedInbox && (
+                  <Lock className="w-3 h-3 text-neutral-400 shrink-0" />
+                )}
+                <span className="truncate">
+                  {displayTitle || <span className="text-neutral-400 font-normal italic">{t("common.untitled")}</span>}
+                </span>
               </div>
             )}
           </div>
@@ -4949,7 +4967,7 @@ function measureTitleWidth(text: string, hasAvatars = false): number {
             {variant !== 'shared' && (isEditable || (isClaimed && canNormallyEdit)) && (
               <div className="flex items-center gap-0.5 shrink-0 relative">
                 {/* Pencil icon button to rename card */}
-                {!isEditingTitle && (
+                {!isEditingTitle && !isProtectedInbox && (
                   <button
                     type="button"
                     id={`card-edit-title-${card.id}`}
