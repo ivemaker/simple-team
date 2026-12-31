@@ -2074,7 +2074,7 @@ const MemoryChunkDrawerContent: React.FC<MemoryChunkDrawerContentProps> = ({
             sourceEventIds.length > 0
               ? supabase
                   .from('room_audit_log')
-                  .select('id, room_id, card_id, action_type, actor_id, source, before_state, after_state, created_at')
+                  .select('id, room_id, card_id, action_type, user_id, source, before_state, after_state, created_at')
                   .in('id', sourceEventIds)
                   .order('created_at', { ascending: true })
               : Promise.resolve({ data: [] as any[], error: null }),
@@ -2270,7 +2270,8 @@ const MemoryChunkDrawerContent: React.FC<MemoryChunkDrawerContentProps> = ({
                         card_title: cardRow?.title || ev.after_state?.title || ev.before_state?.title || null,
                         card_type: cardRow?.type || ev.after_state?.type || null,
                         action_type: String(ev.action_type || ''),
-                        actor_id: ev.actor_id,
+                        user_id: ev.user_id,
+                        actor_id: ev.user_id,
                         source: ev.source,
                         before_state: ev.before_state || {},
                         after_state: ev.after_state || {},

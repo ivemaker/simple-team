@@ -3267,7 +3267,7 @@ OPERATING RULES:
           sourceEventIds.length > 0
             ? supabase
                 .from('room_audit_log')
-                .select('id, card_id, action_type, actor_id, source, before_state, after_state, created_at')
+                .select('id, card_id, action_type, user_id, source, before_state, after_state, created_at')
                 .in('id', sourceEventIds)
                 .order('created_at', { ascending: true })
                 .limit(30)

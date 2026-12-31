@@ -1,6 +1,6 @@
-# SimpleTeam — архитектурный обзор (патч 0.23.2)
+# SimpleTeam — архитектурный обзор (патч 0.23.3)
 
-Актуальная версия клиента: `0.23.2` (`src/version.ts`).
+Актуальная версия клиента: `0.23.3` (`src/version.ts`).
 
 ## 1. Текущая архитектура
 
@@ -51,22 +51,22 @@
 - **Системная папка «Входящие» / «Inbox» (`0.22.2`):** `isInboxAlias` + `getLocalizedInboxTitle`, авто-восстановление `ensureUserInboxRoom` в `/status` и `/telegram-webapp`, защита от удаления/переименования/переноса/группировки в вебе и ИИ-агенте, значок замка и локализация ошибок.
 - **Карта памяти 2.0 (`0.23.0`):** иерархическая пирамида 8→L1→8→L2+ (`memoryService.ts`), RPC-блокировки, AI-описания вложений, поиск сверху вниз (`search_memory_tree`), фильтр удалённых/стикеров, иконки, буфер и режим «Карта / Пирамида».
 - **Авто-сжатие и поиск по поддереву (`0.23.1`):** фоновый тик в `POST /api/telegram/flush`, поиск по всему поддереву (`relativePath`, имена/описания файлов), порог `0.48`, `CardMarkdown`, админ-карточка памяти и форматирование `comment_add` / `comment_resolve` / `attachment_described`.
+- **Хлебные крошки и синхронизация `rooms.title` (`0.23.2`):** `roomBreadcrumbTitle.ts`, полный путь `›` от карточек-дверей в `MemoryMapView.tsx`, синхронизация `rooms.title` при переименовании, фикс `+` в админке и поле `memory` в `/api/telegram/flush`.
 
-## 3. Последнее изменение — Патч `0.23.2` (хлебные крошки, синхронизация `rooms.title` и полировка)
+## 3. Последнее изменение — Патч `0.23.3` (фикс колонок `user_id` и `storage_path` в памяти)
 
 > Правило ведения этого файла: сохранять компактную структуру (~120–150 строк) — обновлять разделы 1–2 точечно, а детали нового релиза описывать только в разделе 3, перенося прошлые релизы в одну строку архива.
 
 ### Что реализовано
-1. **Хлебные крошки и названия комнат (`src/utils/roomBreadcrumbTitle.ts`, `src/components/MemoryMapView.tsx`):**
-   - Единый приоритет названия комнаты: `doorCard.title_translations[lang]` → `doorCard.title` → `rooms.title` → `common.untitled` (корень через `displayRootTitle`, защищённые «Входящие» локализованы).
-   - `loadRoomBreadcrumbTrail` поднимается по `rooms.parent_card_id -> cards.room_id` (с защитой от циклов и RLS) и рисует полную кликабельную цепочку через `›` (`Карта памяти · Мой рут › VORPAL x Goodies › ПРЕЗЕНТАЦИИ`).
-   - В центре радиального круга отображается то же актуальное название, что и последний сегмент крошек; подкомнаты обогащаются живыми `title` / `title_translations`.
-2. **Синхронизация `rooms.title` (`server/services/agentCore.ts`, `src/components/Canvas.tsx`):**
-   - При переименовании карточки с `child_room_id` в `update_card` (агент) и в `handleContentChange` / `handleUpdateCardFields` (веб) дополнительно безопасно обновляется `rooms.title` в `try/catch`.
-3. **Админка и `/api/telegram/flush` (`src/i18n/{ru,en}.json`, `server/telegram/routes.ts`):**
-   - Убран лишний `+` в `admin.addSection` (`Добавить раздел` / `Add section`).
-   - Ответ `POST /api/telegram/flush` возвращает статистику фонового сжатия под ключом `memory`.
-4. **Тесты и версия:** добавлен `src/__tests__/roomBreadcrumbTitle.test.ts`, обновлён `server/__tests__/telegramWebhook.test.ts`, обновлены `src/version.ts` (`'0.23.2'`) и `CHANGELOG.md`.
+1. **Реальные колонки Supabase (`server/services/memoryService.ts`, `agentCore.ts`, `MemoryMapView.tsx`, `auditLogFormatter.ts`):**
+   - `room_audit_log`: во всех выборках заменён несуществующий `actor_id` на `user_id` (`triggerCompression`, `searchMemoryTopDown`, `expand_memory_chunk`, раскрытие узла L1 в `MemoryMapView.tsx`).
+   - `attachments`: в `loadCardEnrichmentMap` заменён несуществующий `filename` на `storage_path`; имя файла для контекста L1 извлекается через `.split('/').pop()`.
+   - `AuditLogEntry` дополнен опциональным `user_id`.
+2. **Логирование ошибок и `pending_activity`:**
+   - Явные `console.warn` при ошибках запросов `agent_messages`, `room_audit_log`, `cards`, `attachments`, `leafMsgsRes`, `leafAuditRes` и `match_cards`.
+   - `triggerCompression` возвращает `ok: false` с `skippedReason` при ошибке `msgsRes.error` или `auditRes.error` (ошибка сразу попадает в `memory.errors` ответа `/api/telegram/flush`).
+   - В `getRoomMemoryBufferStatus` добавлен фолбэк `row.pending_activity`.
+3. **Сверка `match_cards` и тесты:** подтверждено совпадение параметров `match_cards` в `searchMemoryTopDown` и `agentCore.ts`; расширен `server/__tests__/memoryService.test.ts` (проверки `user_id` / `storage_path` и `ok: false` при ошибке `room_audit_log`), обновлены `src/version.ts` (`'0.23.3'`) и `CHANGELOG.md`.
 
 ### Сборка и проверка
 - `npx tsc --noEmit`

@@ -5,6 +5,7 @@ export interface AuditLogEntry {
   card_title?: string | null;
   card_type?: string | null;
   action_type: string;
+  user_id?: string | null;
   actor_id?: string | null;
   actor_email?: string | null;
   actor_display_name?: string | null;

@@ -204,6 +204,19 @@ describe('memoryService (0.23.0)', () => {
       };
     });
 
+    const selectedCols: Record<string, string[]> = {};
+    const trackSelect = (table: string, base: any) => {
+      const origSelect = base.select;
+      base.select = (cols?: string) => {
+        if (cols) {
+          selectedCols[table] = selectedCols[table] || [];
+          selectedCols[table].push(cols);
+        }
+        return origSelect(cols);
+      };
+      return base;
+    };
+
     const supabaseMock: any = {
       rpc: async (fn: string, params: any) => {
         rpcCalls.push({ fn, params });
@@ -213,48 +226,48 @@ describe('memoryService (0.23.0)', () => {
       },
       from: (table: string) => {
         if (table === 'agent_messages') {
-          return makeChain(
+          return trackSelect(table, makeChain(
             { data: messages, error: null },
             (patch, filters) => updatedMessages.push({ patch, ids: filters['in:id'] || [] })
-          );
+          ));
         }
         if (table === 'room_audit_log') {
-          return makeChain(
+          return trackSelect(table, makeChain(
             { data: auditRows, error: null },
             (patch, filters) => updatedAudit.push({ patch, ids: filters['in:id'] || [] })
-          );
+          ));
         }
         if (table === 'cards') {
-          return makeChain({
+          return trackSelect(table, makeChain({
             data: [
               { id: CARD_1, room_id: ROOM_ID, title: 'Лендинг', body: 'Собрать первый экран', type: 'task', status: 'doing' },
               { id: CARD_2, room_id: ROOM_ID, title: 'Дизайн', body: 'Цвета и шрифты', type: 'note' },
             ],
             error: null,
-          });
+          }));
         }
         if (table === 'attachments') {
-          return makeChain({
+          return trackSelect(table, makeChain({
             data: [
               {
                 card_id: CARD_1,
-                filename: 'voice_brief.ogg',
+                storage_path: `${ROOM_ID}/${CARD_1}/voice_brief.ogg`,
                 content_type: 'audio/ogg',
                 description: 'AI-расшифровка голосового: согласован тёмный шрифт и кнопка CTA',
               },
             ],
             error: null,
-          });
+          }));
         }
         if (table === 'memory_chunks') {
-          return makeChain(
+          return trackSelect(table, makeChain(
             { data: [], error: null },
             undefined,
             (row) => {
               insertedChunks.push(row);
               return { data: { id: `chunk-${insertedChunks.length}` }, error: null };
             }
-          );
+          ));
         }
         return makeChain({ data: [], error: null });
       },
@@ -275,8 +288,14 @@ describe('memoryService (0.23.0)', () => {
     ]);
     expect(rpcCalls[0].params.p_ttl_seconds).toBe(90);
 
-    // Attachment AI description included in LLM prompt
-    expect(lastGeminiPrompt).toContain('AI-расшифровка голосового: согласован тёмный шрифт и кнопка CTA');
+    // Verify real DB schema column names were selected (no actor_id, no filename)
+    expect(selectedCols.room_audit_log?.join(',')).toContain('user_id');
+    expect(selectedCols.room_audit_log?.join(',')).not.toContain('actor_id');
+    expect(selectedCols.attachments?.join(',')).toContain('storage_path');
+    expect(selectedCols.attachments?.join(',')).not.toContain('filename');
+
+    // Attachment AI description and basename derived from storage_path included in LLM prompt
+    expect(lastGeminiPrompt).toContain('voice_brief.ogg: AI-расшифровка голосового: согласован тёмный шрифт и кнопка CTA');
     expect(lastGeminiPrompt).toContain('Транскрибация кружка: дедлайн пятница');
     expect(lastGeminiPrompt).not.toContain('evt-noise-move');
 
@@ -747,5 +766,44 @@ describe('memoryService (0.23.0)', () => {
     expect(tickRes.roomsChecked).toBe(2);
     expect(tickRes.errors).toBe(1);
     expect(tickRes.compressedL1).toBe(0);
+  });
+
+  it('returns ok: false (not silent success) when room_audit_log query returns a Supabase error (0.23.3)', async () => {
+    const selectedAuditCols: string[] = [];
+    const released: string[] = [];
+    const supabaseMock: any = {
+      rpc: async (fn: string, params: any) => {
+        if (fn === 'acquire_memory_compress_lock') return { data: true, error: null };
+        if (fn === 'release_memory_compress_lock') {
+          released.push(params.p_room_id);
+          return { data: true, error: null };
+        }
+        return { data: null, error: null };
+      },
+      from: (table: string) => {
+        if (table === 'room_audit_log') {
+          const chain = makeChain({
+            data: null,
+            error: { message: 'column room_audit_log.actor_id does not exist' },
+          });
+          const origSelect = chain.select;
+          chain.select = (cols?: string) => {
+            if (cols) selectedAuditCols.push(cols);
+            return origSelect(cols);
+          };
+          return chain;
+        }
+        return makeChain({ data: [], error: null });
+      },
+    };
+
+    const res = await triggerCompression(ROOM_ID, USER_ID, 'web', { supabase: supabaseMock });
+
+    expect(selectedAuditCols.join(',')).toContain('user_id');
+    expect(selectedAuditCols.join(',')).not.toContain('actor_id');
+    expect(res.ok).toBe(false);
+    expect(res.locked).toBe(false);
+    expect(res.skippedReason).toContain('room_audit_log_error');
+    expect(released).toEqual([ROOM_ID]);
   });
 });

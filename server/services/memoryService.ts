@@ -139,6 +139,7 @@ export interface MemoryTopDownSearchResult {
     id: string;
     action_type: string;
     card_id?: string | null;
+    user_id?: string | null;
     actor_id?: string | null;
     source?: string | null;
     summary: string;
@@ -513,7 +514,14 @@ export async function getRoomMemoryBufferStatus(
       const row = Array.isArray(data) ? data[0] : data;
       if (row && typeof row === 'object') {
         const msgCount = Number(row.uncompressed_messages ?? row.pending_messages ?? 0) || 0;
-        const auditCount = Number(row.uncompressed_audit_events ?? row.pending_events ?? row.pending_audit_events ?? 0) || 0;
+        const auditCount =
+          Number(
+            row.uncompressed_audit_events ??
+              row.pending_activity ??
+              row.pending_events ??
+              row.pending_audit_events ??
+              0
+          ) || 0;
         const total = Number(row.uncompressed_total ?? row.pending_total ?? msgCount + auditCount) || 0;
         const batchSize = Number(row.batch_size ?? MEMORY_BATCH_SIZE) || MEMORY_BATCH_SIZE;
         return {
@@ -580,10 +588,10 @@ async function loadCardEnrichmentMap(
   cardIds: string[]
 ): Promise<{
   cardMap: Map<string, any>;
-  attMap: Map<string, Array<{ filename?: string | null; content_type?: string | null; description?: string | null }>>;
+  attMap: Map<string, Array<{ storage_path?: string | null; filename?: string | null; content_type?: string | null; description?: string | null }>>;
 }> {
   const cardMap = new Map<string, any>();
-  const attMap = new Map<string, Array<{ filename?: string | null; content_type?: string | null; description?: string | null }>>();
+  const attMap = new Map<string, Array<{ storage_path?: string | null; filename?: string | null; content_type?: string | null; description?: string | null }>>();
   if (cardIds.length === 0) return { cardMap, attMap };
 
   try {
@@ -594,9 +602,15 @@ async function loadCardEnrichmentMap(
         .in('id', cardIds),
       supabase
         .from('attachments')
-        .select('card_id, filename, content_type, description')
+        .select('card_id, storage_path, content_type, description')
         .in('card_id', cardIds),
     ]);
+    if (cardsRes?.error) {
+      console.warn('loadCardEnrichmentMap cards error:', cardsRes.error.message || cardsRes.error);
+    }
+    if (attsRes?.error) {
+      console.warn('loadCardEnrichmentMap attachments error:', attsRes.error.message || attsRes.error);
+    }
     for (const c of cardsRes?.data || []) {
       if (c?.id) cardMap.set(c.id, c);
     }
@@ -830,12 +844,37 @@ export async function triggerCompression(
         .limit(100),
       supabase
         .from('room_audit_log')
-        .select('id, room_id, card_id, action_type, actor_id, source, before_state, after_state, created_at')
+        .select('id, room_id, card_id, action_type, user_id, source, before_state, after_state, created_at')
         .eq('room_id', roomId)
         .is('memory_compressed_at', null)
         .order('created_at', { ascending: true })
         .limit(150),
     ]);
+
+    if (msgsRes?.error) {
+      console.warn(`triggerCompression agent_messages error (${roomId}):`, msgsRes.error.message || msgsRes.error);
+      return {
+        ok: false,
+        locked: false,
+        createdL1,
+        createdRollups,
+        compressedMessages,
+        compressedAuditEvents,
+        skippedReason: `agent_messages_error: ${msgsRes.error.message || String(msgsRes.error)}`,
+      };
+    }
+    if (auditRes?.error) {
+      console.warn(`triggerCompression room_audit_log error (${roomId}):`, auditRes.error.message || auditRes.error);
+      return {
+        ok: false,
+        locked: false,
+        createdL1,
+        createdRollups,
+        compressedMessages,
+        compressedAuditEvents,
+        skippedReason: `room_audit_log_error: ${auditRes.error.message || String(auditRes.error)}`,
+      };
+    }
 
     const rawMsgs = Array.isArray(msgsRes?.data) ? msgsRes.data : [];
     const rawAudit = Array.isArray(auditRes?.data) ? auditRes.data : [];
@@ -899,7 +938,7 @@ export async function triggerCompression(
           lines.push(`[MSG] ${who}${src} (${ev.created_at}): ${String(m.content || '').slice(0, 1200)}${att}`);
         } else {
           const a = ev.row;
-          const actorTag = a.actor_id ? `actor:${String(a.actor_id).slice(0, 8)}` : 'actor:system';
+          const actorTag = a.user_id ? `actor:${String(a.user_id).slice(0, 8)}` : 'actor:system';
           const srcTag = a.source ? ` [${a.source}]` : '';
           const cardId = typeof a.card_id === 'string' ? a.card_id : null;
           const cardRow = cardId ? cardMap.get(cardId) : null;
@@ -911,7 +950,8 @@ export async function triggerCompression(
               card_title: cardRow?.title || a.after_state?.title || a.before_state?.title || null,
               card_type: cardRow?.type || a.after_state?.type || null,
               action_type: String(a.action_type || ''),
-              actor_id: a.actor_id || null,
+              user_id: a.user_id || null,
+              actor_id: a.user_id || null,
               source: a.source || null,
               before_state: asObject(a.before_state),
               after_state: asObject(a.after_state),
@@ -931,7 +971,10 @@ export async function triggerCompression(
         const atts = attMap.get(cid) || [];
         const attDescs = atts
           .filter((a) => typeof a.description === 'string' && a.description.trim())
-          .map((a) => `${a.filename || a.content_type || 'file'}: ${String(a.description).trim().slice(0, 450)}`);
+          .map((a) => {
+            const fileName = String(a.storage_path || '').split('/').pop() || null;
+            return `${fileName || a.content_type || 'file'}: ${String(a.description).trim().slice(0, 450)}`;
+          });
 
         if (card) {
           const cleanBody = String(card.body || '')
@@ -1595,7 +1638,9 @@ export async function searchMemoryTopDown(params: {
         match_count: 15,
         requesting_user_id: params.userId || null,
       });
-      if (!error && Array.isArray(data)) {
+      if (error) {
+        console.warn('match_cards subtree error:', error.message || error);
+      } else if (Array.isArray(data)) {
         return data.filter((r: any) => {
           const rid = String(r?.room_id || '');
           const sim = Number(r?.similarity ?? 0);
@@ -1671,11 +1716,18 @@ export async function searchMemoryTopDown(params: {
     leafAuditIds.length > 0
       ? supabase
           .from('room_audit_log')
-          .select('id, room_id, card_id, action_type, actor_id, source, before_state, after_state, created_at')
+          .select('id, room_id, card_id, action_type, user_id, source, before_state, after_state, created_at')
           .in('id', leafAuditIds)
           .order('created_at', { ascending: true })
-      : Promise.resolve({ data: [] as any[] }),
+      : Promise.resolve({ data: [] as any[], error: null }),
   ]);
+
+  if ((leafMsgsRes as any)?.error) {
+    console.warn('searchMemoryTopDown leafMsgs error:', (leafMsgsRes as any).error.message || (leafMsgsRes as any).error);
+  }
+  if ((leafAuditRes as any)?.error) {
+    console.warn('searchMemoryTopDown leafAudit error:', (leafAuditRes as any).error.message || (leafAuditRes as any).error);
+  }
 
   const leafMessages = (Array.isArray(leafMsgsRes?.data) ? leafMsgsRes.data : []).map((m: any) => ({
     id: String(m.id),
@@ -1707,7 +1759,8 @@ export async function searchMemoryTopDown(params: {
         card_title: cardRow?.title || a.after_state?.title || a.before_state?.title || null,
         card_type: cardRow?.type || a.after_state?.type || null,
         action_type: String(a.action_type || ''),
-        actor_id: a.actor_id || null,
+        user_id: a.user_id || null,
+        actor_id: a.user_id || null,
         source: a.source || null,
         before_state: asObject(a.before_state),
         after_state: asObject(a.after_state),
@@ -1719,7 +1772,8 @@ export async function searchMemoryTopDown(params: {
       id: String(a.id),
       action_type: String(a.action_type || ''),
       card_id: typeof a.card_id === 'string' ? a.card_id : null,
-      actor_id: typeof a.actor_id === 'string' ? a.actor_id : null,
+      user_id: typeof a.user_id === 'string' ? a.user_id : null,
+      actor_id: typeof a.user_id === 'string' ? a.user_id : null,
       source: typeof a.source === 'string' ? a.source : null,
       summary: formatted.summary,
       created_at: a.created_at || null,

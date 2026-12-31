@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.23.3] — Фикс реальных колонок Supabase (`user_id`, `storage_path`) и видимость ошибок в компрессии памяти
+
+### Патч 0.23.3
+- Поднята версия клиента в `src/version.ts` до `'0.23.3'`.
+- **Исправлены имена колонок в `server/services/memoryService.ts` (а также `agentCore.ts` и `MemoryMapView.tsx`):**
+  - `room_audit_log`: во всех выборках (`triggerCompression`, `searchMemoryTopDown`, `expand_memory_chunk`, раскрытие узла L1 в `MemoryMapView.tsx`) несуществующая колонка `actor_id` заменена на реальную `user_id`;
+  - `attachments`: в `loadCardEnrichmentMap` несуществующая колонка `filename` заменена на реальную `storage_path`, имя файла для контекста L1 извлекается через `storage_path.split('/').pop()`;
+  - `AuditLogEntry` дополнен опциональным полем `user_id`.
+- **Видимость ошибок Supabase и `pending_activity`:**
+  - добавлено явное логирование `console.warn` при ошибках `msgsRes.error`, `auditRes.error`, `cardsRes.error`, `attsRes.error`, `leafMsgsRes.error`, `leafAuditRes.error` и `match_cards`;
+  - `triggerCompression` при ошибке `msgsRes.error` или `auditRes.error` возвращает `ok: false` с `skippedReason` (вместо тихого успеха с `0`), чтобы сбой сразу попадал в `memory.errors` ответа `/api/telegram/flush`;
+  - в `getRoomMemoryBufferStatus` добавлен фолбэк `row.pending_activity`.
+- **Сверка `match_cards`:** подтверждено полное совпадение параметров вызова `match_cards` в `searchMemoryTopDown` и `agentCore.ts` (`query_embedding`, `match_threshold`, `match_count`, `requesting_user_id`).
+- **Тесты:** расширен `server/__tests__/memoryService.test.ts` (проверки выбора `user_id` без `actor_id`, `storage_path` без `filename`, возврата `ok: false` при ошибке запроса к `room_audit_log`).
+
+#### Для соцсетей / релиза
+- В SimpleTeam 0.23.3 исправлены названия колонок при чтении истории действий и описаний вложений для Карты памяти — теперь сжатие L1 и поиск стабильно подтягивают события доски и файлы с их AI-описаниями, а ошибки запросов не скрываются и сразу видны в ответе фонового тика.
+
 ## [0.23.2] — Полные хлебные крошки и актуальные названия комнат в Карте памяти, синхронизация `rooms.title` и полировка админки
 
 ### Патч 0.23.2
