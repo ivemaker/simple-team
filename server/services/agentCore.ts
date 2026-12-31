@@ -3657,6 +3657,19 @@ OPERATING RULES:
         }
 
         Object.assign(card, dbUpdate);
+        if (dbUpdate.title && card.child_room_id) {
+          try {
+            const { error: roomSyncErr } = await supabase
+              .from('rooms')
+              .update({ title: dbUpdate.title })
+              .eq('id', card.child_room_id);
+            if (roomSyncErr) {
+              console.warn('Failed to sync rooms.title on agent update_card:', roomSyncErr.message || roomSyncErr);
+            }
+          } catch (roomSyncErr: any) {
+            console.warn('Exception syncing rooms.title on agent update_card:', roomSyncErr?.message || roomSyncErr);
+          }
+        }
         if (Object.keys(stateAfter).length > 0) {
           await callLogActionRpc(supabase, channel, {
             target_room_id: roomId,

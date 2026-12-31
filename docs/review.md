@@ -1,6 +1,6 @@
-# SimpleTeam — архитектурный обзор (патч 0.23.1)
+# SimpleTeam — архитектурный обзор (патч 0.23.2)
 
-Актуальная версия клиента: `0.23.1` (`src/version.ts`).
+Актуальная версия клиента: `0.23.2` (`src/version.ts`).
 
 ## 1. Текущая архитектура
 
@@ -50,23 +50,23 @@
 - **Мобильный док, подсказки и уведомления (`0.22.1`):** в нижнем доке `< 640px` убрана `+`, добавлены «Стикер» и «Избранное», в `•••` возвращены «Подсказки» с разделом «Жесты на экране», окно уведомлений выровнено как `fixed left-2 right-2` под колокольчиком, соседние меню шапки ограничены по ширине экрана.
 - **Системная папка «Входящие» / «Inbox» (`0.22.2`):** `isInboxAlias` + `getLocalizedInboxTitle`, авто-восстановление `ensureUserInboxRoom` в `/status` и `/telegram-webapp`, защита от удаления/переименования/переноса/группировки в вебе и ИИ-агенте, значок замка и локализация ошибок.
 - **Карта памяти 2.0 (`0.23.0`):** иерархическая пирамида 8→L1→8→L2+ (`memoryService.ts`), RPC-блокировки, AI-описания вложений, поиск сверху вниз (`search_memory_tree`), фильтр удалённых/стикеров, иконки, буфер и режим «Карта / Пирамида».
+- **Авто-сжатие и поиск по поддереву (`0.23.1`):** фоновый тик в `POST /api/telegram/flush`, поиск по всему поддереву (`relativePath`, имена/описания файлов), порог `0.48`, `CardMarkdown`, админ-карточка памяти и форматирование `comment_add` / `comment_resolve` / `attachment_described`.
 
-## 3. Последнее изменение — Патч `0.23.1` (авто-сжатие памяти, поиск по поддереву и полировка UI)
+## 3. Последнее изменение — Патч `0.23.2` (хлебные крошки, синхронизация `rooms.title` и полировка)
 
 > Правило ведения этого файла: сохранять компактную структуру (~120–150 строк) — обновлять разделы 1–2 точечно, а детали нового релиза описывать только в разделе 3, перенося прошлые релизы в одну строку архива.
 
 ### Что реализовано
-1. **Фоновое авто-сжатие памяти (`server/services/memoryService.ts`, `server/telegram/routes.ts`):**
-   - `runMemoryAutoCompressionTick` / `maybeRunMemoryAutoCompressionTick` (кулдаун 50с, лимит `maxRooms` и `maxL1Batches`, изоляция ошибок на комнату), вызов в `POST /api/telegram/flush` после `flushTelegramOutbox` и `cleanupOldUpdates` (пропуск при `?skip_digest=1`).
-   - В L1-промпт добавлена дедупликация и явное сохранение `comment_add`, `comment_resolve`, имён файлов и `attachment_described`.
-2. **Поиск по поддереву и порог релевантности (`server/services/memoryService.ts`, `server/services/agentCore.ts`):**
-   - Подключены `get_room_subtree_with_paths` и `search_subtree_cards_and_attachments` (`relativePath`, вложения вроде `Zoomies_monetization.pdf`).
-   - Строгий порог `MEMORY_RELEVANCE_THRESHOLD = 0.48` для карточек и чанков памяти (keyword-фолбэк только по точному вхождению подстроки); удалённые карточки отмечаются `isDeleted: true` / `deletedCardIds`. `search_memory_tree` остаётся строго внутренним.
-3. **Карта памяти и админка (`src/components/MemoryMapView.tsx`, `src/components/AdminDashboardView.tsx`, `server.ts`, `src/utils/auditLogFormatter.ts`):**
-   - Рендер сводок через `CardMarkdown`, разделение выдачи поиска на «Карточки и файлы» и «Сводки памяти» с честным пустым состоянием, бейдж `(удалена)` без нерабочей кнопки перехода, перенос длинного названия комнаты в центре круга (`foreignObject`, `line-clamp-2`).
-   - Owner-only эндпоинты `GET /api/admin/memory-status` и `POST /api/admin/memory-compress-batch` (`resetAll: true` только с `ConfirmDialog`) + компактная карточка «Иерархическая память (L1 → L2 → …)» во вкладке `knowledge`.
-   - Форматирование `comment_add`, `comment_resolve`, `attachment_described` в RU/EN.
-4. **Тесты и версия:** расширены `server/__tests__/memoryService.test.ts` и `src/__tests__/auditLogFormatter.test.ts`, обновлены `src/version.ts` (`'0.23.1'`) и `CHANGELOG.md`.
+1. **Хлебные крошки и названия комнат (`src/utils/roomBreadcrumbTitle.ts`, `src/components/MemoryMapView.tsx`):**
+   - Единый приоритет названия комнаты: `doorCard.title_translations[lang]` → `doorCard.title` → `rooms.title` → `common.untitled` (корень через `displayRootTitle`, защищённые «Входящие» локализованы).
+   - `loadRoomBreadcrumbTrail` поднимается по `rooms.parent_card_id -> cards.room_id` (с защитой от циклов и RLS) и рисует полную кликабельную цепочку через `›` (`Карта памяти · Мой рут › VORPAL x Goodies › ПРЕЗЕНТАЦИИ`).
+   - В центре радиального круга отображается то же актуальное название, что и последний сегмент крошек; подкомнаты обогащаются живыми `title` / `title_translations`.
+2. **Синхронизация `rooms.title` (`server/services/agentCore.ts`, `src/components/Canvas.tsx`):**
+   - При переименовании карточки с `child_room_id` в `update_card` (агент) и в `handleContentChange` / `handleUpdateCardFields` (веб) дополнительно безопасно обновляется `rooms.title` в `try/catch`.
+3. **Админка и `/api/telegram/flush` (`src/i18n/{ru,en}.json`, `server/telegram/routes.ts`):**
+   - Убран лишний `+` в `admin.addSection` (`Добавить раздел` / `Add section`).
+   - Ответ `POST /api/telegram/flush` возвращает статистику фонового сжатия под ключом `memory`.
+4. **Тесты и версия:** добавлен `src/__tests__/roomBreadcrumbTitle.test.ts`, обновлён `server/__tests__/telegramWebhook.test.ts`, обновлены `src/version.ts` (`'0.23.2'`) и `CHANGELOG.md`.
 
 ### Сборка и проверка
 - `npx tsc --noEmit`

@@ -1318,7 +1318,7 @@
     "knowledgeTitle": "SimpleTeam Knowledge Base",
     "knowledgeDescription": "Knowledge base sections are automatically injected into the AI agent system prompt on every chat message.",
     "refreshListTooltip": "Refresh list",
-    "addSection": "+ Add section",
+    "addSection": "Add section",
     "newSectionTitle": "New Knowledge Base section",
     "sectionName": "Section title",
     "sectionNamePlaceholder": "Example: Working with cards and canvas",

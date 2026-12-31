@@ -5970,16 +5970,33 @@ export const Canvas: React.FC<CanvasProps> = ({
 
       if (error) {
         console.error('Error updating content:', error);
-      } else if (
-        beforeContent &&
-        (beforeContent.title !== title || beforeContent.body !== body)
-      ) {
-        logCardAction(
-          'update',
-          id,
-          { title: beforeContent.title, body: beforeContent.body },
-          { title, body }
-        );
+      } else {
+        if (existingCard?.child_room_id && title.trim() && existingCard.title !== title) {
+          void (async () => {
+            try {
+              const { error: roomSyncErr } = await supabase
+                .from('rooms')
+                .update({ title: title.trim() })
+                .eq('id', existingCard.child_room_id);
+              if (roomSyncErr) {
+                console.warn('Failed to sync rooms.title on card rename:', roomSyncErr.message || roomSyncErr);
+              }
+            } catch (roomSyncErr) {
+              console.warn('Exception syncing rooms.title on card rename:', roomSyncErr);
+            }
+          })();
+        }
+        if (
+          beforeContent &&
+          (beforeContent.title !== title || beforeContent.body !== body)
+        ) {
+          logCardAction(
+            'update',
+            id,
+            { title: beforeContent.title, body: beforeContent.body },
+            { title, body }
+          );
+        }
       }
     } catch (err) {
       console.error('Content error:', err);
@@ -6236,6 +6253,26 @@ export const Canvas: React.FC<CanvasProps> = ({
           setSyncStatus('error');
         } else {
           setSyncStatus('synced');
+          const renamedDoorCard = cardsRef.current.find((c) => c.id === id);
+          if (
+            renamedDoorCard?.child_room_id &&
+            typeof dbPayload.title === 'string' &&
+            dbPayload.title.trim()
+          ) {
+            void (async () => {
+              try {
+                const { error: roomSyncErr } = await supabase
+                  .from('rooms')
+                  .update({ title: dbPayload.title.trim() })
+                  .eq('id', renamedDoorCard.child_room_id);
+                if (roomSyncErr) {
+                  console.warn('Failed to sync rooms.title on field rename:', roomSyncErr.message || roomSyncErr);
+                }
+              } catch (roomSyncErr) {
+                console.warn('Exception syncing rooms.title on field rename:', roomSyncErr);
+              }
+            })();
+          }
           if (beforeFields && Object.keys(beforeFields).length > 0) {
             logCardAction('update', id, beforeFields, fields);
           }

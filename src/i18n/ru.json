@@ -1328,7 +1328,7 @@
     "knowledgeTitle": "База знаний SimpleTeam",
     "knowledgeDescription": "Разделы базы знаний автоматически подставляются в системную инструкцию ИИ-агента при каждом обращении в чате.",
     "refreshListTooltip": "Обновить список",
-    "addSection": "+ Добавить раздел",
+    "addSection": "Добавить раздел",
     "newSectionTitle": "Новый раздел базы знаний",
     "sectionName": "Название раздела (section)",
     "sectionNamePlaceholder": "Например: Работа с карточками и холстом",

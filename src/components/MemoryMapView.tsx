@@ -4,7 +4,12 @@ import { getLocale } from '../i18n';
 import { translateDbError } from '../i18n/dbErrors';
 import { displayRootTitle } from '../utils/displayRootTitle';
 import { formatAuditLogEntry } from '../utils/auditLogFormatter';
-import { MemoryChunk, AgentMessage, TaskStatus } from '../types';
+import {
+  loadRoomBreadcrumbTrail,
+  resolveDoorRoomTitle,
+  type RoomBreadcrumbStep,
+} from '../utils/roomBreadcrumbTitle';
+import { MemoryChunk, AgentMessage, TaskStatus, HashedTranslationsMap } from '../types';
 import { getSupabase } from '../lib/supabase';
 import { CARD_COLUMNS } from '../lib/cardColumns';
 import { formatMskDate } from '../lib/dateUtils';
@@ -40,6 +45,7 @@ export interface MemoryMapCard {
   id: string;
   room_id: string;
   title: string;
+  title_translations?: HashedTranslationsMap | Record<string, string> | null;
   body?: string;
   body_translations?: Record<string, string> | null;
   type?: 'note' | 'task' | 'sticker' | string;
@@ -153,10 +159,7 @@ interface MemoryMapViewProps {
   onNavigateToCanvasCard: (cardId: string, roomId: string) => void;
 }
 
-interface BreadcrumbStep {
-  roomId: string;
-  title: string;
-}
+type BreadcrumbStep = RoomBreadcrumbStep;
 
 type ViewMode = 'map' | 'pyramid';
 
@@ -349,16 +352,20 @@ export const MemoryMapView: React.FC<MemoryMapViewProps> = ({
       }
 
       try {
-        const [roomRes, canEditRes, liveCardsRes, rpcCardsRes, rpcEdgesRes, chunksRes] =
+        const [breadcrumbTrail, canEditRes, liveCardsRes, rpcCardsRes, rpcEdgesRes, chunksRes] =
           await Promise.all([
-            supabase.from('rooms').select('id, title').eq('id', roomId).maybeSingle(),
+            loadRoomBreadcrumbTrail(supabase, roomId, {
+              lang: uiLang,
+              untitledLabel: t('common.untitled'),
+              fallbackTitle: roomId === initialRoomId ? initialRoomTitle : null,
+            }),
             userId
               ? supabase.rpc('user_can_edit_room', { target_room_id: roomId, uid: userId })
               : Promise.resolve({ data: false, error: null }),
-            // Authoritative live filter to prevent deleted cards or stickers from appearing
+            // Authoritative live filter + latest card title/translations to prevent deleted cards, stickers, or stale titles
             supabase
               .from('cards')
-              .select('id, type, deleted_at')
+              .select('id, type, deleted_at, title, title_translations')
               .eq('room_id', roomId)
               .is('deleted_at', null)
               .neq('type', 'sticker'),
@@ -381,17 +388,25 @@ export const MemoryMapView: React.FC<MemoryMapViewProps> = ({
               .order('covers_until', { ascending: true }),
           ]);
 
-        if (roomRes?.data?.title) {
-          setCurrentRoomTitle(roomRes.data.title);
+        if (breadcrumbTrail.length > 0) {
+          setRoomBreadcrumbs(breadcrumbTrail);
+          setCurrentRoomTitle(breadcrumbTrail[breadcrumbTrail.length - 1].title);
         }
 
         setCanEditRoom(canEditRes?.data === true);
 
-        const liveIdSet = new Set<string>(
-          (liveCardsRes?.data || [])
-            .filter((c: any) => !c.deleted_at && c.type !== 'sticker' && c.id)
-            .map((c: any) => String(c.id))
-        );
+        const liveCardMeta = new Map<string, { title?: string | null; title_translations?: HashedTranslationsMap | Record<string, string> | null }>();
+        const liveIdSet = new Set<string>();
+        for (const c of liveCardsRes?.data || []) {
+          if (!c.deleted_at && c.type !== 'sticker' && c.id) {
+            const cid = String(c.id);
+            liveIdSet.add(cid);
+            liveCardMeta.set(cid, {
+              title: c.title ?? null,
+              title_translations: (c.title_translations as HashedTranslationsMap | Record<string, string> | null | undefined) ?? null,
+            });
+          }
+        }
 
         let finalCards: MemoryMapCard[] = [];
         if (rpcCardsRes.error) {
@@ -411,11 +426,30 @@ export const MemoryMapView: React.FC<MemoryMapViewProps> = ({
               attachment_count: Array.isArray(c.attachments) ? c.attachments.length : 0,
             }));
         } else {
-          finalCards = ((rpcCardsRes.data || []) as MemoryMapCard[]).filter((c) => {
-            if (!isVisibleMapCard(c)) return false;
-            if (liveCardsRes.error) return true;
-            return liveIdSet.has(c.id);
-          });
+          finalCards = ((rpcCardsRes.data || []) as MemoryMapCard[])
+            .filter((c) => {
+              if (!isVisibleMapCard(c)) return false;
+              if (liveCardsRes.error) return true;
+              return liveIdSet.has(c.id);
+            })
+            .map((c) => {
+              const meta = liveCardMeta.get(c.id);
+              const nextTitle = meta?.title ?? c.title;
+              const nextTranslations = meta?.title_translations ?? c.title_translations ?? null;
+              const displayTitle = c.child_room_id
+                ? resolveDoorRoomTitle({
+                    doorCard: { id: c.id, title: nextTitle, title_translations: nextTranslations },
+                    roomTitle: nextTitle,
+                    lang: uiLang,
+                    untitledLabel: t('common.untitled'),
+                  })
+                : nextTitle;
+              return {
+                ...c,
+                title: displayTitle,
+                title_translations: nextTranslations,
+              };
+            });
         }
         setCards(finalCards);
 
@@ -447,7 +481,7 @@ export const MemoryMapView: React.FC<MemoryMapViewProps> = ({
         setLoading(false);
       }
     },
-    [userId, isOfflineDemo, t, fetchBufferStatus]
+    [userId, isOfflineDemo, t, fetchBufferStatus, uiLang, initialRoomId, initialRoomTitle]
   );
 
   useEffect(() => {
@@ -551,12 +585,16 @@ export const MemoryMapView: React.FC<MemoryMapViewProps> = ({
 
   // Navigate to child room within memory map
   const handleEnterChildRoom = (childRoomId: string, cardTitle: string) => {
-    setRoomBreadcrumbs((prev) => [
-      ...prev,
-      { roomId: childRoomId, title: cardTitle || t('memoryMap.childRoom') },
-    ]);
+    const resolvedTitle = cardTitle?.trim() || t('memoryMap.childRoom');
+    setRoomBreadcrumbs((prev) => {
+      const existingIdx = prev.findIndex((s) => s.roomId === childRoomId);
+      if (existingIdx >= 0) {
+        return prev.slice(0, existingIdx + 1);
+      }
+      return [...prev, { roomId: childRoomId, title: resolvedTitle }];
+    });
     setCurrentRoomId(childRoomId);
-    setCurrentRoomTitle(cardTitle || t('memoryMap.childRoom'));
+    setCurrentRoomTitle(resolvedTitle);
   };
 
   // Breadcrumb navigation within memory map
@@ -835,25 +873,39 @@ export const MemoryMapView: React.FC<MemoryMapViewProps> = ({
 
           <span className="hidden sm:inline-block w-1 h-1 rounded-full bg-neutral-300 shrink-0" />
 
-          <nav className="flex items-center gap-1 text-xs min-w-0 overflow-hidden">
+          <nav
+            aria-label={t('memoryMap.title')}
+            className="flex items-center gap-1 text-xs min-w-0 overflow-x-auto no-scrollbar"
+          >
             <span className="hidden md:inline font-medium text-neutral-500 shrink-0">
-              {t('memoryMap.title')} /
+              {t('memoryMap.title')} ·
             </span>
             {roomBreadcrumbs.map((step, idx) => {
               const isLast = idx === roomBreadcrumbs.length - 1;
-              const stepTitle = idx === 0 ? displayRootTitle(step.title) : step.title || t('common.untitled');
+              const stepTitle =
+                idx === 0 && !step.parentCardId
+                  ? displayRootTitle(step.title)
+                  : step.title || t('common.untitled');
               return (
                 <React.Fragment key={step.roomId}>
-                  {idx > 0 && <span className="text-neutral-300 shrink-0">/</span>}
+                  {idx > 0 && (
+                    <span className="text-neutral-400 shrink-0 select-none" aria-hidden="true">
+                      ›
+                    </span>
+                  )}
                   {isLast ? (
-                    <span className="font-semibold text-neutral-900 max-w-[140px] sm:max-w-[200px] truncate">
+                    <span
+                      title={stepTitle}
+                      className="font-semibold text-neutral-900 max-w-[160px] sm:max-w-[240px] truncate shrink-0"
+                    >
                       {stepTitle}
                     </span>
                   ) : (
                     <button
                       type="button"
+                      title={stepTitle}
                       onClick={() => handleBreadcrumbClick(idx)}
-                      className="text-neutral-600 hover:text-neutral-900 transition-colors truncate max-w-[96px] sm:max-w-[140px] cursor-pointer"
+                      className="text-neutral-600 hover:text-neutral-900 transition-colors truncate max-w-[110px] sm:max-w-[180px] cursor-pointer shrink-0"
                     >
                       {stepTitle}
                     </button>

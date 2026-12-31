@@ -442,10 +442,10 @@ export function createTelegramRouter(): Router {
       const stats = await flushTelegramOutbox(limit);
       const cleanedUpdates = await cleanupOldUpdates();
 
-      let memoryTick: Awaited<ReturnType<typeof maybeRunMemoryAutoCompressionTick>> | null = null;
+      let memory: Awaited<ReturnType<typeof maybeRunMemoryAutoCompressionTick>> | null = null;
       if (!skipDigest) {
         try {
-          memoryTick = await maybeRunMemoryAutoCompressionTick({
+          memory = await maybeRunMemoryAutoCompressionTick({
             maxRooms: 2,
             maxL1Batches: 2,
           });
@@ -458,7 +458,7 @@ export function createTelegramRouter(): Router {
         ok: true,
         ...stats,
         cleanedUpdates,
-        memoryTick,
+        memory,
       });
     } catch (err: any) {
       console.error('POST /api/telegram/flush error:', err);
