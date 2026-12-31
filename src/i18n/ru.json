@@ -1249,7 +1249,14 @@
     "taskCard": "Карточка задачи",
     "roomCard": "Вложенная комната",
     "legendSearchBranch": "Найденная ветка поиска",
-    "itemsCount": "{{count}} эл."
+    "itemsCount": "{{count}} эл.",
+    "searchCardsSection": "Карточки и файлы ({{count}})",
+    "searchSummariesSection": "Сводки памяти ({{count}})",
+    "searchNoResults": "По запросу ничего не найдено ни в карточках и файлах поддерева, ни в сводках памяти.",
+    "deletedCardBadge": "(удалена)",
+    "goToRoom": "Перейти в комнату",
+    "matchedFile": "Файл",
+    "currentRoomLabel": "Текущая комната"
   },
   "admin": {
     "title": "Администрирование SimpleTeam",
@@ -1385,7 +1392,25 @@
     "telegramSetWebhook": "Установить Webhook",
     "telegramSettingWebhook": "Установка…",
     "telegramWebhookSaved": "Webhook успешно установлен",
-    "telegramWebhookError": "Ошибка Telegram Webhook: {{message}}"
+    "telegramWebhookError": "Ошибка Telegram Webhook: {{message}}",
+    "memoryCardTitle": "Иерархическая память (L1 → L2 → …)",
+    "memoryCardDesc": "Автоматическое фоновое сжатие событий, сообщений и описаний вложений по всем комнатам.",
+    "memoryQueuedRooms": "Комнат в очереди",
+    "memoryUncompressed": "Несжатых событий",
+    "memoryMissingEmbeddings": "Без эмбеддингов",
+    "memoryTotalChunks": "Всего узлов",
+    "memoryLevelsEmpty": "Сводки памяти ещё не сформированы",
+    "memoryCompressQueueBtn": "Сжать очередь сейчас",
+    "memoryCompressing": "Сжатие…",
+    "memoryCompressDone": "Обработано комнат: {{rooms}} (+{{l1}} L1, +{{rollups}} св.)",
+    "memoryCompressNone": "Очередь памяти пуста — все комнаты уже сжаты",
+    "memoryRebuildBtn": "Пересобрать память с нуля",
+    "memoryRebuildTitle": "Пересобрать память с нуля?",
+    "memoryRebuildConfirm": "Все текущие узлы памяти (L1/L2/…) будут удалены, а отметки сжатия у сообщений и событий сброшены. После этого фоновая очередь пересоберёт пирамиду заново.",
+    "memoryRebuildDone": "Память сброшена и поставлена в очередь пересборки",
+    "memoryLastTick": "Последний фоновый тик: {{time}}",
+    "memoryError": "Ошибка работы с памятью: {{message}}",
+    "memoryRebuildConfirmBtn": "Пересобрать"
   },
   "translate": {
     "button": "Перевести",
@@ -1705,6 +1730,10 @@
       "itemAbsorb": "Карточки превращены в пункты чек-листа",
       "deleteList": "Удалён список чек-листа",
       "addList": "Добавлен список чек-листа",
+      "commentAdd": "Добавлен комментарий к «{{title}}»",
+      "commentResolve": "Закрыт комментарий к «{{title}}»",
+      "attachmentDescribedNamed": "Распознано вложение «{{name}}»",
+      "attachmentDescribed": "Распознано вложение к «{{title}}»",
       "genericNamed": "Действие: {{type}}",
       "generic": "Изменение в комнате"
     },

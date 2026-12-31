@@ -28,6 +28,7 @@ import {
 } from './notifications';
 import { callTelegramApi, getBotInfoCached, syncTelegramBotCommands } from './rawApi';
 import { cleanupOldUpdates, flushTelegramOutbox } from './outbox';
+import { maybeRunMemoryAutoCompressionTick } from '../services/memoryService';
 
 function safeSecretMatch(provided: string | undefined, expected: string | undefined): boolean {
   const a = (provided || '').trim();
@@ -430,19 +431,34 @@ export function createTelegramRouter(): Router {
           ? Math.floor(req.body.limit)
           : 50;
 
+      const skipDigest = req.query?.skip_digest === '1' || req.body?.skip_digest === true;
+
       await flushTelegramMediaBuffer();
 
       await maybeRunDueAndDigestTick({
-        skip: req.query?.skip_digest === '1' || req.body?.skip_digest === true,
+        skip: skipDigest,
       });
 
       const stats = await flushTelegramOutbox(limit);
       const cleanedUpdates = await cleanupOldUpdates();
 
+      let memoryTick: Awaited<ReturnType<typeof maybeRunMemoryAutoCompressionTick>> | null = null;
+      if (!skipDigest) {
+        try {
+          memoryTick = await maybeRunMemoryAutoCompressionTick({
+            maxRooms: 2,
+            maxL1Batches: 2,
+          });
+        } catch (memErr: any) {
+          console.error('Background memory auto-compression tick error:', memErr?.message || memErr);
+        }
+      }
+
       return res.json({
         ok: true,
         ...stats,
         cleanedUpdates,
+        memoryTick,
       });
     } catch (err: any) {
       console.error('POST /api/telegram/flush error:', err);

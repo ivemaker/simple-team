@@ -27,7 +27,9 @@ vi.mock('../gemini', async (importOriginal) => {
 });
 
 import {
+  MEMORY_RELEVANCE_THRESHOLD,
   isMeaningfulAuditEntry,
+  runMemoryAutoCompressionTick,
   searchMemoryTopDown,
   triggerCompression,
 } from '../services/memoryService';
@@ -558,5 +560,192 @@ describe('memoryService (0.23.0)', () => {
     expect(res.createdRollups).toBe(0);
     expect(mockGeminiPost).not.toHaveBeenCalled();
     expect(rpcCalls).toEqual(['acquire_memory_compress_lock']);
+  });
+
+  it('drops memory chunks below relevance threshold (0.48) and returns honest empty result', async () => {
+    const supabaseMock: any = {
+      rpc: async (fn: string) => {
+        if (fn === 'get_room_subtree_with_paths') {
+          return { data: [{ room_id: ROOM_ID, relative_path: 'Root' }], error: null };
+        }
+        if (fn === 'search_subtree_cards_and_attachments') {
+          return { data: [], error: null };
+        }
+        if (fn === 'match_cards') {
+          return { data: [{ id: CARD_1, similarity: 0.31 }], error: null };
+        }
+        if (fn === 'match_memory_chunks') {
+          return {
+            data: [
+              {
+                id: 'weak-chunk',
+                level: 1,
+                title: 'Нерелевантная тема',
+                summary: 'Что-то совсем другое',
+                child_ids: ['msg-1'],
+                card_ids: [],
+                source_event_ids: [],
+                similarity: MEMORY_RELEVANCE_THRESHOLD - 0.1,
+                is_top: true,
+              },
+            ],
+            error: null,
+          };
+        }
+        return { data: [], error: null };
+      },
+      from: () => makeChain({ data: [], error: null }),
+    };
+
+    const res = await searchMemoryTopDown({
+      roomId: ROOM_ID,
+      query: 'квантовая телепортация',
+      userId: USER_ID,
+      supabase: supabaseMock,
+    });
+
+    expect(res.pathNodes).toEqual([]);
+    expect(res.pathIds).toEqual([]);
+    expect(res.matchedCards).toEqual([]);
+    expect(res.hasResults).toBe(false);
+  });
+
+  it('finds nested sub-room attachment Zoomies_monetization.pdf with relativePath via subtree RPC', async () => {
+    const SUB_ROOM_ID = '44444444-4444-4444-8444-444444444444';
+    const SUB_CARD_ID = '55555555-5555-4555-8555-555555555555';
+
+    const supabaseMock: any = {
+      rpc: async (fn: string, params: any) => {
+        if (fn === 'get_room_subtree_with_paths') {
+          return {
+            data: [
+              { room_id: ROOM_ID, relative_path: 'Main' },
+              { room_id: SUB_ROOM_ID, relative_path: 'Main / Zoomies / Strategy' },
+            ],
+            error: null,
+          };
+        }
+        if (fn === 'search_subtree_cards_and_attachments') {
+          expect(params.p_query).toBe('Zoomies monetization');
+          return {
+            data: [
+              {
+                card_id: SUB_CARD_ID,
+                room_id: SUB_ROOM_ID,
+                title: 'Монетизация приложения',
+                body: 'Тарифы и подписка',
+                type: 'note',
+                status: null,
+                child_room_id: null,
+                relative_path: 'Main / Zoomies / Strategy',
+                matched_attachment_name: 'Zoomies_monetization.pdf',
+                matched_attachment_desc: 'План подписки $9.99/мес',
+                match_reason: 'attachment_filename',
+                similarity: 0.95,
+              },
+            ],
+            error: null,
+          };
+        }
+        if (fn === 'match_memory_chunks') return { data: [], error: null };
+        if (fn === 'match_cards') return { data: [], error: null };
+        return { data: [], error: null };
+      },
+      from: (table: string) => {
+        if (table === 'cards') {
+          return makeChain({
+            data: [
+              {
+                id: SUB_CARD_ID,
+                room_id: SUB_ROOM_ID,
+                title: 'Монетизация приложения',
+                body: 'Тарифы и подписка',
+                type: 'note',
+                deleted_at: null,
+              },
+            ],
+            error: null,
+          });
+        }
+        if (table === 'attachments') {
+          return makeChain({
+            data: [
+              {
+                card_id: SUB_CARD_ID,
+                filename: 'Zoomies_monetization.pdf',
+                description: 'План подписки $9.99/мес',
+              },
+            ],
+            error: null,
+          });
+        }
+        return makeChain({ data: [], error: null });
+      },
+    };
+
+    const res = await searchMemoryTopDown({
+      roomId: ROOM_ID,
+      query: 'Zoomies monetization',
+      userId: USER_ID,
+      supabase: supabaseMock,
+    });
+
+    expect(res.hasResults).toBe(true);
+    expect(res.matchedCards).toHaveLength(1);
+    expect(res.matchedCards[0].id).toBe(SUB_CARD_ID);
+    expect(res.matchedCards[0].roomId).toBe(SUB_ROOM_ID);
+    expect(res.matchedCards[0].relativePath).toBe('Main / Zoomies / Strategy');
+    expect(res.matchedCards[0].matchedAttachmentName).toBe('Zoomies_monetization.pdf');
+    expect(res.matchedCards[0].isDeleted).toBe(false);
+  });
+
+  it('runMemoryAutoCompressionTick processes bounded rooms and continues on per-room errors', async () => {
+    const ROOM_A = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const ROOM_B = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+
+    const lockCalls: string[] = [];
+    const releasedCalls: string[] = [];
+    let currentRoom = '';
+    const supabaseMock: any = {
+      rpc: async (fn: string, params: any) => {
+        if (fn === 'get_rooms_needing_memory_compression') {
+          return {
+            data: [
+              { room_id: ROOM_A, uncompressed_total: 10 },
+              { room_id: ROOM_B, uncompressed_total: 8 },
+            ],
+            error: null,
+          };
+        }
+        if (fn === 'acquire_memory_compress_lock') {
+          currentRoom = params.p_room_id;
+          lockCalls.push(params.p_room_id);
+          return { data: true, error: null };
+        }
+        if (fn === 'release_memory_compress_lock') {
+          releasedCalls.push(params.p_room_id);
+          return { data: true, error: null };
+        }
+        return { data: [], error: null };
+      },
+      from: (table: string) => {
+        if (table === 'agent_messages' && currentRoom === ROOM_A) {
+          throw new Error('simulated transient DB error for ROOM_A');
+        }
+        return makeChain({ data: [], error: null });
+      },
+    };
+
+    const tickRes = await runMemoryAutoCompressionTick({
+      maxRooms: 2,
+      maxL1Batches: 2,
+      supabase: supabaseMock,
+    });
+
+    expect(lockCalls).toEqual([ROOM_A, ROOM_B]);
+    expect(releasedCalls).toEqual([ROOM_A, ROOM_B]);
+    expect(tickRes.roomsChecked).toBe(2);
+    expect(tickRes.errors).toBe(1);
+    expect(tickRes.compressedL1).toBe(0);
   });
 });

@@ -242,4 +242,53 @@ describe('auditLogFormatter (0.19.11)', () => {
     expect(formatAuditTimestamp(null, 'ru')).toBe('');
     expect(formatAuditTimestamp('2026-06-15T10:30:00.000Z', 'ru').length).toBeGreaterThan(0);
   });
+
+  it('formats comment_add, comment_resolve and attachment_described in RU and EN (0.23.1)', () => {
+    const addedRu = formatAuditLogEntry(
+      makeEntry({
+        action_type: 'comment_add',
+        card_title: 'План запуска',
+        after_state: { body: 'Нужно проверить дедлайн на пятницу' },
+      }),
+      { lang: 'ru' }
+    );
+    expect(addedRu.summary).toBe('Добавлен комментарий к «План запуска»');
+    expect(addedRu.details).toEqual(['Нужно проверить дедлайн на пятницу']);
+
+    const resolvedEn = formatAuditLogEntry(
+      makeEntry({
+        action_type: 'comment_resolve',
+        card_title: 'Launch Plan',
+        before_state: { body: 'Check Friday deadline' },
+      }),
+      { lang: 'en' }
+    );
+    expect(resolvedEn.summary).toBe('Resolved comment on "Launch Plan"');
+    expect(resolvedEn.details).toEqual(['Check Friday deadline']);
+
+    const attachedRu = formatAuditLogEntry(
+      makeEntry({
+        action_type: 'attachment_described',
+        card_title: 'Монетизация',
+        after_state: {
+          filename: 'Zoomies_monetization.pdf',
+          description: 'Тарифная сетка и прогноз выручки',
+        },
+      }),
+      { lang: 'ru' }
+    );
+    expect(attachedRu.summary).toBe('Распознано вложение «Zoomies_monetization.pdf»');
+    expect(attachedRu.details).toEqual(['Тарифная сетка и прогноз выручки']);
+
+    const attachedEnNoFile = formatAuditLogEntry(
+      makeEntry({
+        action_type: 'attachment_described',
+        card_title: 'Brief',
+        after_state: { description: 'Voice memo summary' },
+      }),
+      { lang: 'en' }
+    );
+    expect(attachedEnNoFile.summary).toBe('Analyzed attachment on "Brief"');
+    expect(attachedEnNoFile.details).toEqual(['Voice memo summary']);
+  });
 });

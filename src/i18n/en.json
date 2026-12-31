@@ -1239,7 +1239,14 @@
     "taskCard": "Task card",
     "roomCard": "Nested room",
     "legendSearchBranch": "Matched search branch",
-    "itemsCount": "{{count}} items"
+    "itemsCount": "{{count}} items",
+    "searchCardsSection": "Cards & files ({{count}})",
+    "searchSummariesSection": "Memory summaries ({{count}})",
+    "searchNoResults": "No matching cards, nested files, or memory summaries found for this query.",
+    "deletedCardBadge": "(deleted)",
+    "goToRoom": "Go to room",
+    "matchedFile": "File",
+    "currentRoomLabel": "Current room"
   },
   "admin": {
     "title": "SimpleTeam Administration",
@@ -1375,7 +1382,25 @@
     "telegramSetWebhook": "Set Webhook",
     "telegramSettingWebhook": "Setting…",
     "telegramWebhookSaved": "Webhook configured successfully",
-    "telegramWebhookError": "Telegram Webhook error: {{message}}"
+    "telegramWebhookError": "Telegram Webhook error: {{message}}",
+    "memoryCardTitle": "Hierarchical memory (L1 → L2 → …)",
+    "memoryCardDesc": "Automatic background compression of room messages, board events, and attachment transcripts.",
+    "memoryQueuedRooms": "Rooms queued",
+    "memoryUncompressed": "Uncompressed events",
+    "memoryMissingEmbeddings": "Missing embeddings",
+    "memoryTotalChunks": "Total nodes",
+    "memoryLevelsEmpty": "No memory summaries generated yet",
+    "memoryCompressQueueBtn": "Compress queue now",
+    "memoryCompressing": "Compressing…",
+    "memoryCompressDone": "Processed rooms: {{rooms}} (+{{l1}} L1, +{{rollups}} rollup)",
+    "memoryCompressNone": "Memory queue is empty — all rooms are up to date",
+    "memoryRebuildBtn": "Rebuild memory from scratch",
+    "memoryRebuildTitle": "Rebuild memory from scratch?",
+    "memoryRebuildConfirm": "All existing memory nodes (L1/L2/…) will be cleared and compression timestamps reset. The background queue will then rebuild the pyramid fresh.",
+    "memoryRebuildDone": "Memory cleared and queued for rebuild",
+    "memoryLastTick": "Last background tick: {{time}}",
+    "memoryError": "Memory operation error: {{message}}",
+    "memoryRebuildConfirmBtn": "Rebuild"
   },
   "translate": {
     "button": "Translate",
@@ -1693,6 +1718,10 @@
       "itemAbsorb": "Cards converted into checklist items",
       "deleteList": "Checklist deleted",
       "addList": "Checklist added",
+      "commentAdd": "Added comment on \"{{title}}\"",
+      "commentResolve": "Resolved comment on \"{{title}}\"",
+      "attachmentDescribedNamed": "Analyzed attachment \"{{name}}\"",
+      "attachmentDescribed": "Analyzed attachment on \"{{title}}\"",
       "genericNamed": "Action: {{type}}",
       "generic": "Room change"
     },

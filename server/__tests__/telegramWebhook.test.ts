@@ -172,7 +172,7 @@ describe('Telegram Webhook & Flush Routes', () => {
       .send({});
 
     expect(okRes.status).toBe(200);
-    expect(okRes.body).toEqual({
+    expect(okRes.body).toMatchObject({
       ok: true,
       scanned: 2,
       sent: 2,
@@ -181,6 +181,7 @@ describe('Telegram Webhook & Flush Routes', () => {
       failed: 0,
       cleanedUpdates: 5,
     });
+    expect(okRes.body.memoryTick).toBeDefined();
     expect(mockFlushTelegramOutbox).toHaveBeenCalledWith(50);
     expect(mockCleanupOldUpdates).toHaveBeenCalledTimes(1);
   });

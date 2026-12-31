@@ -9,6 +9,7 @@ import { getSupabase } from '../lib/supabase';
 import { CARD_COLUMNS } from '../lib/cardColumns';
 import { formatMskDate } from '../lib/dateUtils';
 import { TranslatableText } from './TranslatableText';
+import { CardMarkdown } from './CardMarkdown';
 import {
   ArrowLeft,
   ChevronRight,
@@ -96,18 +97,30 @@ interface MemorySearchPathNode {
 
 interface MemorySearchMatchedCard {
   id: string;
+  cardId?: string;
   room_id: string;
+  roomId?: string;
   title: string;
   body?: string;
+  bodySnippet?: string;
   type?: string | null;
   status?: string | null;
   due_at?: string | null;
   child_room_id?: string | null;
+  childRoomId?: string | null;
+  relativePath?: string | null;
+  matchedAttachmentName?: string | null;
+  matchedAttachmentDesc?: string | null;
+  matchReason?: string | null;
+  similarity?: number | null;
+  isDeleted?: boolean;
   attachment_descriptions: string[];
 }
 
 interface MemorySearchResult {
   query: string;
+  hasResults?: boolean;
+  deletedCardIds?: string[];
   pathNodes: MemorySearchPathNode[];
   pathIds: string[];
   leafMessages: Array<{
@@ -1159,30 +1172,27 @@ export const MemoryMapView: React.FC<MemoryMapViewProps> = ({
                     onMouseEnter={() => setHoveredNodeId('center-room')}
                     onMouseLeave={() => setHoveredNodeId(null)}
                   >
-                    <circle cx="0" cy="0" r="38" fill="#1e293b" stroke="#ffffff" strokeWidth="3" />
+                    <circle cx="0" cy="0" r="44" fill="#1e293b" stroke="#ffffff" strokeWidth="3" />
                     <circle
                       cx="0"
                       cy="0"
-                      r="42"
+                      r="48"
                       fill="none"
                       stroke="#cbd5e1"
                       strokeWidth="1"
                       opacity="0.7"
                     />
-                    <text
-                      x="0"
-                      y="1"
-                      textAnchor="middle"
-                      dominantBaseline="central"
-                      fill="#ffffff"
-                      fontSize="10.5"
-                      fontWeight="600"
-                      className="pointer-events-none tracking-tight"
-                    >
-                      {currentRoomTitle.length > 13
-                        ? `${currentRoomTitle.slice(0, 12)}…`
-                        : currentRoomTitle}
-                    </text>
+                    <foreignObject x="-38" y="-28" width="76" height="56" className="pointer-events-none">
+                      <div className="w-full h-full flex items-center justify-center text-center px-1">
+                        <span
+                          className={`text-white font-semibold leading-tight line-clamp-2 break-words ${
+                            currentRoomTitle.length > 16 ? 'text-[10.5px]' : 'text-[11.5px]'
+                          }`}
+                        >
+                          {currentRoomTitle}
+                        </span>
+                      </div>
+                    </foreignObject>
                   </g>
 
                   {cards.length === 0 && (
@@ -1698,116 +1708,223 @@ export const MemoryMapView: React.FC<MemoryMapViewProps> = ({
               )}
 
               {/* SEARCH RESULTS SUMMARY */}
-              {!selectedCard && !selectedChunk && searchResult && (
-                <div className="space-y-4">
-                  <div className="text-[11px] text-neutral-500">
-                    “{searchResult.query}”
-                  </div>
+              {!selectedCard && !selectedChunk && searchResult && (() => {
+                const liveMatchedCards = searchResult.matchedCards || [];
+                const pathNodes = searchResult.pathNodes || [];
+                const hasAnyResults =
+                  typeof searchResult.hasResults === 'boolean'
+                    ? searchResult.hasResults
+                    : liveMatchedCards.length > 0 || pathNodes.length > 0;
 
-                  {searchResult.pathNodes.length === 0 ? (
-                    <p className="text-neutral-500 text-xs">{t('memoryMap.memorySearchEmpty')}</p>
-                  ) : (
-                    <>
-                      <div className="space-y-2">
-                        <div className="text-[11px] font-semibold text-neutral-800">
-                          {t('memoryMap.memorySearchPath', { count: searchResult.pathNodes.length })}
-                        </div>
-                        {searchResult.pathNodes.map((node) => {
-                          const kindMeta = getSourceKindMeta(node.source_kind, t);
-                          const range = formatDateRange(node.covers_from, node.covers_until, locale);
-                          return (
-                            <div
-                              key={node.id}
-                              className="p-2.5 rounded-lg border border-blue-200/80 bg-blue-50/30 space-y-1.5"
-                            >
-                              <div className="flex items-center gap-1.5 flex-wrap">
-                                <span className="px-1.5 py-0.5 rounded bg-slate-900 text-white text-[10px] font-semibold">
-                                  L{node.level}
-                                </span>
-                                <span className={`px-1.5 py-0.5 rounded border text-[10px] ${kindMeta.className}`}>
-                                  {kindMeta.label}
-                                </span>
-                                {range && <span className="text-[10px] text-neutral-400 font-mono">{range}</span>}
-                              </div>
-                              {node.title && (
-                                <div className="font-semibold text-neutral-900 text-xs">{node.title}</div>
-                              )}
-                              <div className="text-neutral-700 leading-relaxed whitespace-pre-wrap">
-                                {node.summary}
-                              </div>
-                            </div>
-                          );
-                        })}
+                return (
+                  <div className="space-y-4">
+                    <div className="text-[11px] text-neutral-500">
+                      “{searchResult.query}”
+                    </div>
+
+                    {!hasAnyResults ? (
+                      <div className="p-3.5 rounded-lg border border-neutral-200/80 bg-neutral-50 text-neutral-600 text-xs leading-relaxed">
+                        {t('memoryMap.searchNoResults')}
                       </div>
+                    ) : (
+                      <>
+                        {/* Section 1: Cards & Files across entire subtree */}
+                        {liveMatchedCards.length > 0 && (
+                          <div className="space-y-2">
+                            <div className="text-[11px] font-semibold text-neutral-800">
+                              {t('memoryMap.searchCardsSection', { count: liveMatchedCards.length })}
+                            </div>
+                            <div className="flex flex-col gap-2">
+                              {liveMatchedCards.map((c) => {
+                                const cid = c.cardId || c.id;
+                                const rid = c.roomId || c.room_id || currentRoomId;
+                                const childRid = c.childRoomId || c.child_room_id || null;
+                                const isOtherRoom = rid && rid !== currentRoomId;
+                                const isDeleted = Boolean(
+                                  c.isDeleted ||
+                                    (Array.isArray(searchResult.deletedCardIds) &&
+                                      searchResult.deletedCardIds.includes(cid))
+                                );
+                                const snippet = c.bodySnippet || c.body || '';
+                                return (
+                                  <div
+                                    key={`${cid}-${rid}`}
+                                    className={`p-2.5 rounded-lg border space-y-1.5 ${
+                                      isDeleted
+                                        ? 'border-neutral-200 bg-neutral-50/70 opacity-75'
+                                        : 'border-neutral-200 bg-white'
+                                    }`}
+                                  >
+                                    <div className="flex items-start justify-between gap-2">
+                                      <div className="flex items-center gap-1.5 font-medium text-neutral-900 min-w-0">
+                                        {childRid ? (
+                                          <FolderTree className="w-3.5 h-3.5 text-neutral-500 shrink-0" />
+                                        ) : c.type === 'task' ? (
+                                          <CheckSquare className="w-3.5 h-3.5 text-neutral-500 shrink-0" />
+                                        ) : (
+                                          <FileText className="w-3.5 h-3.5 text-neutral-500 shrink-0" />
+                                        )}
+                                        <span className="break-words">{c.title || t('common.untitled')}</span>
+                                      </div>
+                                      {isDeleted && (
+                                        <span className="px-1.5 py-0.5 rounded bg-neutral-200/80 text-neutral-500 text-[10px] shrink-0">
+                                          {t('memoryMap.deletedCardBadge')}
+                                        </span>
+                                      )}
+                                    </div>
 
-                      {searchResult.matchedCards.length > 0 && (
-                        <div className="space-y-1.5 pt-2 border-t border-neutral-100">
-                          <div className="text-[11px] font-semibold text-neutral-800">
-                            {t('memoryMap.memorySearchCards', { count: searchResult.matchedCards.length })}
-                          </div>
-                          <div className="flex flex-col gap-1.5">
-                            {searchResult.matchedCards.map((c) => (
-                              <button
-                                key={c.id}
-                                type="button"
-                                onClick={() => openCardById(c.id)}
-                                className="w-full text-left px-2.5 py-2 rounded-lg border border-neutral-200 hover:border-neutral-400 hover:bg-neutral-50 transition-colors cursor-pointer"
-                              >
-                                <div className="flex items-center gap-1.5 font-medium text-neutral-900">
-                                  {c.child_room_id ? (
-                                    <FolderTree className="w-3 h-3 text-neutral-500 shrink-0" />
-                                  ) : c.type === 'task' ? (
-                                    <CheckSquare className="w-3 h-3 text-neutral-500 shrink-0" />
-                                  ) : (
-                                    <FileText className="w-3 h-3 text-neutral-500 shrink-0" />
-                                  )}
-                                  <span className="truncate">{c.title || t('common.untitled')}</span>
-                                </div>
-                                {c.attachment_descriptions.length > 0 && (
-                                  <div className="text-[10px] text-neutral-500 mt-1 line-clamp-2">
-                                    {c.attachment_descriptions[0]}
+                                    {c.relativePath && (
+                                      <div className="text-[10px] text-neutral-400 flex items-center gap-1 truncate">
+                                        <FolderTree className="w-2.5 h-2.5 shrink-0" />
+                                        <span className="truncate">{c.relativePath}</span>
+                                      </div>
+                                    )}
+
+                                    {c.matchedAttachmentName && (
+                                      <div className="text-[11px] text-neutral-700 bg-neutral-50 px-2 py-1 rounded border border-neutral-200/70 flex items-start gap-1.5">
+                                        <Paperclip className="w-3 h-3 text-neutral-400 shrink-0 mt-0.5" />
+                                        <div className="min-w-0">
+                                          <div className="font-medium break-all">
+                                            {t('memoryMap.matchedFile')}: {c.matchedAttachmentName}
+                                          </div>
+                                          {c.matchedAttachmentDesc && (
+                                            <div className="text-[10px] text-neutral-500 mt-0.5 line-clamp-3">
+                                              {c.matchedAttachmentDesc}
+                                            </div>
+                                          )}
+                                        </div>
+                                      </div>
+                                    )}
+
+                                    {!c.matchedAttachmentName && c.matchedAttachmentDesc && (
+                                      <div className="text-[10px] text-neutral-600 line-clamp-3 bg-neutral-50 px-2 py-1 rounded border border-neutral-200/70">
+                                        {c.matchedAttachmentDesc}
+                                      </div>
+                                    )}
+
+                                    {!c.matchedAttachmentName && !c.matchedAttachmentDesc && snippet && (
+                                      <div className="text-[10px] text-neutral-500 line-clamp-2">
+                                        {snippet}
+                                      </div>
+                                    )}
+
+                                    {!isDeleted && (
+                                      <div className="flex items-center gap-1.5 pt-1 flex-wrap">
+                                        <button
+                                          type="button"
+                                          onClick={() => onNavigateToCanvasCard(cid, rid)}
+                                          className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-neutral-900 hover:bg-neutral-800 text-white text-[10px] font-medium transition-colors cursor-pointer"
+                                        >
+                                          <ExternalLink className="w-2.5 h-2.5" />
+                                          <span>{t('memoryMap.openOnCanvas')}</span>
+                                        </button>
+                                        {childRid ? (
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              handleEnterChildRoom(childRid, c.title || t('memoryMap.childRoom'))
+                                            }
+                                            className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-neutral-200 hover:bg-neutral-50 text-neutral-700 text-[10px] font-medium transition-colors cursor-pointer"
+                                          >
+                                            <FolderTree className="w-2.5 h-2.5" />
+                                            <span>{t('memoryMap.goToRoom')}</span>
+                                          </button>
+                                        ) : isOtherRoom ? (
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              handleEnterChildRoom(
+                                                rid,
+                                                c.relativePath?.split(' / ').pop() || t('memoryMap.childRoom')
+                                              )
+                                            }
+                                            className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-neutral-200 hover:bg-neutral-50 text-neutral-700 text-[10px] font-medium transition-colors cursor-pointer"
+                                          >
+                                            <FolderTree className="w-2.5 h-2.5" />
+                                            <span>{t('memoryMap.goToRoom')}</span>
+                                          </button>
+                                        ) : null}
+                                      </div>
+                                    )}
                                   </div>
-                                )}
-                              </button>
-                            ))}
+                                );
+                              })}
+                            </div>
                           </div>
-                        </div>
-                      )}
+                        )}
 
-                      {(searchResult.leafEvents.length > 0 || searchResult.leafMessages.length > 0) && (
-                        <div className="space-y-1.5 pt-2 border-t border-neutral-100">
-                          <div className="text-[11px] font-semibold text-neutral-800">
-                            {t('memoryMap.memorySearchEvents', {
-                              count: searchResult.leafEvents.length + searchResult.leafMessages.length,
+                        {/* Section 2: Memory Summaries (L1/L2/...) */}
+                        {pathNodes.length > 0 && (
+                          <div className="space-y-2 pt-2 border-t border-neutral-100">
+                            <div className="text-[11px] font-semibold text-neutral-800">
+                              {t('memoryMap.searchSummariesSection', { count: pathNodes.length })}
+                            </div>
+                            {pathNodes.map((node) => {
+                              const kindMeta = getSourceKindMeta(node.source_kind, t);
+                              const range = formatDateRange(node.covers_from, node.covers_until, locale);
+                              return (
+                                <div
+                                  key={node.id}
+                                  className="p-2.5 rounded-lg border border-blue-200/80 bg-blue-50/30 space-y-1.5"
+                                >
+                                  <div className="flex items-center gap-1.5 flex-wrap">
+                                    <span className="px-1.5 py-0.5 rounded bg-slate-900 text-white text-[10px] font-semibold">
+                                      L{node.level}
+                                    </span>
+                                    <span className={`px-1.5 py-0.5 rounded border text-[10px] ${kindMeta.className}`}>
+                                      {kindMeta.label}
+                                    </span>
+                                    {range && <span className="text-[10px] text-neutral-400 font-mono">{range}</span>}
+                                  </div>
+                                  {node.title && (
+                                    <div className="font-semibold text-neutral-900 text-xs">{node.title}</div>
+                                  )}
+                                  <CardMarkdown
+                                    content={node.summary || ''}
+                                    theme="light"
+                                    className="text-neutral-700 leading-relaxed text-[11px]"
+                                  />
+                                </div>
+                              );
                             })}
                           </div>
-                          {searchResult.leafEvents.slice(0, 8).map((ev) => (
-                            <div
-                              key={ev.id}
-                              className="p-2 rounded bg-neutral-50 border border-neutral-200/70 text-[11px] text-neutral-700"
-                            >
-                              {ev.summary}
+                        )}
+
+                        {(searchResult.leafEvents.length > 0 || searchResult.leafMessages.length > 0) && (
+                          <div className="space-y-1.5 pt-2 border-t border-neutral-100">
+                            <div className="text-[11px] font-semibold text-neutral-800">
+                              {t('memoryMap.memorySearchEvents', {
+                                count: searchResult.leafEvents.length + searchResult.leafMessages.length,
+                              })}
                             </div>
-                          ))}
-                          {searchResult.leafMessages.slice(0, 8).map((msg) => (
-                            <div
-                              key={msg.id}
-                              className="p-2 rounded bg-white border border-neutral-200/70 text-[11px] space-y-0.5"
-                            >
-                              <div className="text-[10px] font-semibold text-neutral-500">
-                                {msg.role === 'user' ? t('memoryMap.roleUser') : t('memoryMap.roleAgent')}
+                            {searchResult.leafEvents.slice(0, 8).map((ev) => (
+                              <div
+                                key={ev.id}
+                                className="p-2 rounded bg-neutral-50 border border-neutral-200/70 text-[11px] text-neutral-700"
+                              >
+                                {ev.summary}
                               </div>
-                              <div className="text-neutral-800 whitespace-pre-wrap line-clamp-4">
-                                {msg.content}
+                            ))}
+                            {searchResult.leafMessages.slice(0, 8).map((msg) => (
+                              <div
+                                key={msg.id}
+                                className="p-2 rounded bg-white border border-neutral-200/70 text-[11px] space-y-0.5"
+                              >
+                                <div className="text-[10px] font-semibold text-neutral-500">
+                                  {msg.role === 'user' ? t('memoryMap.roleUser') : t('memoryMap.roleAgent')}
+                                </div>
+                                <div className="text-neutral-800 whitespace-pre-wrap line-clamp-4">
+                                  {msg.content}
+                                </div>
                               </div>
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                    </>
-                  )}
-                </div>
-              )}
+                            ))}
+                          </div>
+                        )}
+                      </>
+                    )}
+                  </div>
+                );
+              })()}
             </div>
 
             {selectedCard && (
@@ -1865,7 +1982,7 @@ const MemoryChunkDrawerContent: React.FC<MemoryChunkDrawerContentProps> = ({
   const kindMeta = getSourceKindMeta(chunk.source_kind, t);
   const periodText = formatDateRange(chunk.covers_from, chunk.covers_until, locale);
   const linkedCards = Array.isArray(chunk.card_ids)
-    ? chunk.card_ids.map((id) => ({ id, card: cardById.get(id) })).filter((x) => Boolean(x.card))
+    ? chunk.card_ids.map((id) => ({ id, card: cardById.get(id) || null }))
     : [];
 
   const handleToggleExpand = async () => {
@@ -1963,44 +2080,57 @@ const MemoryChunkDrawerContent: React.FC<MemoryChunkDrawerContentProps> = ({
         </h4>
       )}
 
-      {/* Summary text */}
-      <div className="p-3 bg-neutral-50 rounded-lg border border-neutral-200/70 text-neutral-800 leading-relaxed whitespace-pre-wrap">
+      {/* Summary text rendered with CardMarkdown */}
+      <div className="p-3 bg-neutral-50 rounded-lg border border-neutral-200/70 text-neutral-800 leading-relaxed">
         {(chunk.summary || '').trim() ? (
           <TranslatableText
             kind="memory"
             id={isOfflineDemo ? null : chunk.id}
             text={chunk.summary.trim()}
             translations={chunk.summary_translations}
+            renderText={(displayText) => (
+              <CardMarkdown content={displayText} theme="light" className="text-[11.5px] leading-relaxed" />
+            )}
           />
         ) : (
           '—'
         )}
       </div>
 
-      {/* Related clickable cards */}
+      {/* Related clickable cards (deleted cards shown muted without jump button) */}
       {linkedCards.length > 0 && (
         <div className="space-y-1">
           <div className="text-[10px] font-semibold uppercase tracking-wide text-neutral-400">
             {t('memoryMap.relatedCards')}
           </div>
           <div className="flex flex-wrap gap-1.5">
-            {linkedCards.map(({ id, card }) => (
-              <button
-                key={id}
-                type="button"
-                onClick={() => onSelectCard(id)}
-                className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-white border border-neutral-200 hover:border-neutral-400 text-[11px] text-neutral-800 transition-colors cursor-pointer max-w-full"
-              >
-                {card?.child_room_id ? (
-                  <FolderTree className="w-3 h-3 text-neutral-500 shrink-0" />
-                ) : card?.type === 'task' ? (
-                  <CheckSquare className="w-3 h-3 text-neutral-500 shrink-0" />
-                ) : (
-                  <FileText className="w-3 h-3 text-neutral-500 shrink-0" />
-                )}
-                <span className="truncate max-w-[180px]">{card?.title || t('common.untitled')}</span>
-              </button>
-            ))}
+            {linkedCards.map(({ id, card }) =>
+              card ? (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => onSelectCard(id)}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-white border border-neutral-200 hover:border-neutral-400 text-[11px] text-neutral-800 transition-colors cursor-pointer max-w-full"
+                >
+                  {card.child_room_id ? (
+                    <FolderTree className="w-3 h-3 text-neutral-500 shrink-0" />
+                  ) : card.type === 'task' ? (
+                    <CheckSquare className="w-3 h-3 text-neutral-500 shrink-0" />
+                  ) : (
+                    <FileText className="w-3 h-3 text-neutral-500 shrink-0" />
+                  )}
+                  <span className="truncate max-w-[180px]">{card.title || t('common.untitled')}</span>
+                </button>
+              ) : (
+                <span
+                  key={id}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-neutral-100 border border-neutral-200/70 text-[11px] text-neutral-400"
+                >
+                  <FileText className="w-3 h-3 shrink-0" />
+                  <span>{t('memoryMap.deletedCardBadge')}</span>
+                </span>
+              )
+            )}
           </div>
         </div>
       )}

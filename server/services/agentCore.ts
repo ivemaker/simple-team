@@ -3182,6 +3182,7 @@ OPERATING RULES:
         });
 
         for (const card of treeRes.matchedCards) {
+          if (card.isDeleted) continue;
           usedCardIdsSet.add(card.id);
           recordUsedCard({
             id: card.id,
@@ -3192,6 +3193,8 @@ OPERATING RULES:
 
         return {
           query: treeRes.query,
+          has_results: treeRes.hasResults,
+          deleted_card_ids: treeRes.deletedCardIds,
           path: treeRes.pathNodes.map((n) => ({
             id: n.id,
             level: n.level,

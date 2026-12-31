@@ -4,6 +4,7 @@ import { getLocale } from '../i18n';
 import { translateDbError } from '../i18n/dbErrors';
 import { getSupabase } from '../lib/supabase';
 import { AppKnowledge } from '../types';
+import { ConfirmDialog } from './ConfirmDialog';
 import {
   ArrowLeft,
   Shield,
@@ -29,6 +30,7 @@ import {
   Check,
   Sparkles,
   Send,
+  Network,
 } from 'lucide-react';
 
 interface AdminDashboardViewProps {
@@ -107,6 +109,27 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   const [newSection, setNewSection] = useState<{ section: string; content: string; sort_order: number } | null>(null);
   const [isCreatingSection, setIsCreatingSection] = useState(false);
   const [deleteConfirmKnowledgeId, setDeleteConfirmKnowledgeId] = useState<string | null>(null);
+
+  // Hierarchical Memory State
+  const [memoryStatus, setMemoryStatus] = useState<{
+    levels: Record<string, number>;
+    totalChunks: number;
+    queuedRoomsCount: number;
+    uncompressedMessages: number;
+    uncompressedAuditEvents: number;
+    uncompressedTotal: number;
+    missingEmbeddingsCount: number;
+    backgroundTick?: {
+      running: boolean;
+      lastRunAt: string | null;
+      lastError: string | null;
+    };
+  } | null>(null);
+  const [memoryLoading, setMemoryLoading] = useState(false);
+  const [memoryCompressing, setMemoryCompressing] = useState(false);
+  const [memoryRebuilding, setMemoryRebuilding] = useState(false);
+  const [memoryNotice, setMemoryNotice] = useState<{ text: string; tone: 'ok' | 'error' } | null>(null);
+  const [showMemoryRebuildConfirm, setShowMemoryRebuildConfirm] = useState(false);
 
   const [overallStats, setOverallStats] = useState<OverallStats>({
     total_cost_usd: 0,
@@ -417,11 +440,97 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
     }
   }, []);
 
+  const fetchMemoryStatus = useCallback(async () => {
+    setMemoryLoading(true);
+    try {
+      const token = sessionToken || (await getSupabase()?.auth.getSession())?.data.session?.access_token;
+      if (!token) return;
+      const res = await fetch('/api/admin/memory-status', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data?.error || t('admin.serverError', { status: res.status }));
+      }
+      setMemoryStatus(data);
+    } catch (err: any) {
+      setMemoryNotice({ text: t('admin.memoryError', { message: err?.message || '' }), tone: 'error' });
+    } finally {
+      setMemoryLoading(false);
+    }
+  }, [sessionToken, t]);
+
+  const handleCompressMemoryQueue = async () => {
+    setMemoryCompressing(true);
+    setMemoryNotice(null);
+    try {
+      const token = sessionToken || (await getSupabase()?.auth.getSession())?.data.session?.access_token;
+      if (!token) throw new Error(t('admin.sessionMissing'));
+      const res = await fetch('/api/admin/memory-compress-batch', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ maxRooms: 4, maxL1Batches: 3 }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data?.error || t('admin.serverError', { status: res.status }));
+      }
+      if (data?.status) setMemoryStatus(data.status);
+      const r = data?.result;
+      const rooms = Number(r?.roomsChecked ?? 0) || 0;
+      const l1 = Number(r?.compressedL1 ?? 0) || 0;
+      const rollups = Number(r?.rolledUp ?? 0) || 0;
+      setMemoryNotice({
+        text:
+          rooms === 0 && l1 === 0 && rollups === 0
+            ? t('admin.memoryCompressNone')
+            : t('admin.memoryCompressDone', { rooms, l1, rollups }),
+        tone: 'ok',
+      });
+    } catch (err: any) {
+      setMemoryNotice({ text: t('admin.memoryError', { message: err?.message || '' }), tone: 'error' });
+    } finally {
+      setMemoryCompressing(false);
+    }
+  };
+
+  const handleRebuildMemoryFromScratch = async () => {
+    setShowMemoryRebuildConfirm(false);
+    setMemoryRebuilding(true);
+    setMemoryNotice(null);
+    try {
+      const token = sessionToken || (await getSupabase()?.auth.getSession())?.data.session?.access_token;
+      if (!token) throw new Error(t('admin.sessionMissing'));
+      const res = await fetch('/api/admin/memory-compress-batch', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ resetAll: true }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data?.error || t('admin.serverError', { status: res.status }));
+      }
+      if (data?.status) setMemoryStatus(data.status);
+      setMemoryNotice({ text: t('admin.memoryRebuildDone'), tone: 'ok' });
+    } catch (err: any) {
+      setMemoryNotice({ text: t('admin.memoryError', { message: err?.message || '' }), tone: 'error' });
+    } finally {
+      setMemoryRebuilding(false);
+    }
+  };
+
   useEffect(() => {
     if (activeTab === 'knowledge') {
       fetchKnowledge();
+      fetchMemoryStatus();
     }
-  }, [activeTab, fetchKnowledge]);
+  }, [activeTab, fetchKnowledge, fetchMemoryStatus]);
 
   const handleKnowledgeFieldChange = (id: string, field: 'section' | 'content' | 'sort_order', value: any) => {
     setKnowledgeList((prev) =>
@@ -1188,6 +1297,114 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
         ) : activeTab === 'knowledge' ? (
           /* Knowledge Base Tab Section */
           <div className="space-y-6">
+            {/* Compact Hierarchical Memory Management Card */}
+            <div className="bg-white p-4 rounded-xl border border-neutral-200/80 shadow-xs space-y-3">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <h2 className="text-sm font-semibold text-neutral-900 flex items-center gap-2">
+                    <Network className="w-4 h-4 text-slate-700 shrink-0" />
+                    <span>{t('admin.memoryCardTitle')}</span>
+                  </h2>
+                  <p className="text-xs text-neutral-500 mt-0.5">{t('admin.memoryCardDesc')}</p>
+                </div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <button
+                    type="button"
+                    id="btn-admin-memory-refresh"
+                    onClick={fetchMemoryStatus}
+                    disabled={memoryLoading || memoryCompressing || memoryRebuilding}
+                    className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-neutral-200 bg-white hover:bg-neutral-50 text-xs font-medium text-neutral-700 transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 text-neutral-500 ${memoryLoading ? 'animate-spin' : ''}`} />
+                    <span>{t('admin.refresh')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    id="btn-admin-memory-compress-queue"
+                    onClick={handleCompressMemoryQueue}
+                    disabled={memoryCompressing || memoryRebuilding}
+                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-neutral-900 hover:bg-neutral-800 text-white text-xs font-medium transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    {memoryCompressing && <RefreshCw className="w-3.5 h-3.5 animate-spin" />}
+                    <span>{memoryCompressing ? t('admin.memoryCompressing') : t('admin.memoryCompressQueueBtn')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    id="btn-admin-memory-rebuild"
+                    onClick={() => setShowMemoryRebuildConfirm(true)}
+                    disabled={memoryCompressing || memoryRebuilding}
+                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-red-200 bg-red-50 hover:bg-red-100 text-red-700 text-xs font-medium transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>{t('admin.memoryRebuildBtn')}</span>
+                  </button>
+                </div>
+              </div>
+
+              {memoryStatus && (
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pt-1">
+                  <div className="rounded-lg bg-neutral-50 border border-neutral-200/70 px-3 py-2">
+                    <div className="text-[10px] text-neutral-500">{t('admin.memoryQueuedRooms')}</div>
+                    <div className="text-sm font-semibold text-neutral-900 mt-0.5">{memoryStatus.queuedRoomsCount}</div>
+                  </div>
+                  <div className="rounded-lg bg-neutral-50 border border-neutral-200/70 px-3 py-2">
+                    <div className="text-[10px] text-neutral-500">{t('admin.memoryUncompressed')}</div>
+                    <div className="text-sm font-semibold text-neutral-900 mt-0.5">
+                      {memoryStatus.uncompressedMessages + memoryStatus.uncompressedAuditEvents}
+                    </div>
+                  </div>
+                  <div className="rounded-lg bg-neutral-50 border border-neutral-200/70 px-3 py-2">
+                    <div className="text-[10px] text-neutral-500">{t('admin.memoryTotalChunks')}</div>
+                    <div className="text-sm font-semibold text-neutral-900 mt-0.5">{memoryStatus.totalChunks}</div>
+                  </div>
+                  <div className="rounded-lg bg-neutral-50 border border-neutral-200/70 px-3 py-2">
+                    <div className="text-[10px] text-neutral-500">{t('admin.memoryMissingEmbeddings')}</div>
+                    <div className="text-sm font-semibold text-neutral-900 mt-0.5">{memoryStatus.missingEmbeddingsCount}</div>
+                  </div>
+                </div>
+              )}
+
+              {memoryStatus && (
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-neutral-500 pt-1 border-t border-neutral-100">
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    {Object.keys(memoryStatus.levels || {}).length === 0 ? (
+                      <span>{t('admin.memoryLevelsEmpty')}</span>
+                    ) : (
+                      Object.entries(memoryStatus.levels)
+                        .sort((a, b) => Number(a[0].replace(/^L/i, '')) - Number(b[0].replace(/^L/i, '')))
+                        .map(([lvl, cnt]) => (
+                          <span
+                            key={lvl}
+                            className="inline-flex items-center px-2 py-0.5 rounded bg-neutral-100 border border-neutral-200 text-neutral-700 font-medium"
+                          >
+                            {lvl.toUpperCase().startsWith('L') ? lvl : `L${lvl}`}: {cnt}
+                          </span>
+                        ))
+                    )}
+                  </div>
+                  {memoryStatus.backgroundTick?.lastRunAt && (
+                    <span>
+                      {t('admin.memoryLastTick', {
+                        time: new Date(memoryStatus.backgroundTick.lastRunAt).toLocaleString(getLocale()),
+                      })}
+                    </span>
+                  )}
+                </div>
+              )}
+
+              {memoryNotice && (
+                <div
+                  className={`px-3 py-2 rounded-lg text-xs border ${
+                    memoryNotice.tone === 'error'
+                      ? 'bg-red-50 border-red-200 text-red-700'
+                      : 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                  }`}
+                >
+                  {memoryNotice.text}
+                </div>
+              )}
+            </div>
+
             {/* Header info & Add Button */}
             <div className="flex flex-wrap items-center justify-between gap-4 bg-white p-4 rounded-xl border border-neutral-200/80 shadow-xs">
               <div>
@@ -1650,6 +1867,17 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
           </div>
         </div>
       )}
+
+      <ConfirmDialog
+        isOpen={showMemoryRebuildConfirm}
+        title={t('admin.memoryRebuildTitle')}
+        message={t('admin.memoryRebuildConfirm')}
+        confirmLabel={t('admin.memoryRebuildConfirmBtn')}
+        cancelLabel={t('admin.cancel')}
+        isDestructive
+        onConfirm={handleRebuildMemoryFromScratch}
+        onCancel={() => setShowMemoryRebuildConfirm(false)}
+      />
     </div>
   );
 };

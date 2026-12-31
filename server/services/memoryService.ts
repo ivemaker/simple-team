@@ -8,6 +8,8 @@ export const MEMORY_FORCE_MIN_ITEMS = 2;
 export const MEMORY_MAX_ROLLUP_LEVELS = 5;
 export const MEMORY_LOCK_TTL_SECONDS = 90;
 export const MEMORY_MAX_L1_BATCHES_PER_RUN = 4;
+export const MEMORY_RELEVANCE_THRESHOLD = 0.48;
+export const MEMORY_AUTO_TICK_COOLDOWN_MS = 50_000;
 
 const NOISE_AUDIT_ACTIONS = new Set(['move', 'resize']);
 const COORDINATE_ONLY_KEYS = new Set([
@@ -71,18 +73,59 @@ export interface MemoryPathNode {
 
 export interface MemoryMatchedCard {
   id: string;
+  cardId: string;
   room_id: string;
+  roomId: string;
   title: string;
   body?: string;
+  bodySnippet?: string;
   type?: string | null;
   status?: string | null;
   due_at?: string | null;
   child_room_id?: string | null;
+  childRoomId?: string | null;
+  relativePath?: string | null;
+  matchedAttachmentName?: string | null;
+  matchedAttachmentDesc?: string | null;
+  matchReason?: 'exact' | 'attachment' | 'semantic' | 'memory' | 'checklist' | string | null;
+  similarity?: number | null;
+  isDeleted?: boolean;
   attachment_descriptions: string[];
+}
+
+export interface MemoryAutoTickResult {
+  roomsChecked: number;
+  compressedL1: number;
+  rolledUp: number;
+  backfilled: number;
+  skippedCooldown?: boolean;
+  errors?: number;
+}
+
+export interface AdminMemoryStatusResult {
+  levels: Record<string, number>;
+  totalChunks: number;
+  missingEmbeddingsCount: number;
+  uncompressedMessages: number;
+  uncompressedAuditEvents: number;
+  uncompressedTotal: number;
+  queuedRoomsCount: number;
+  queuedRooms: Array<{
+    roomId: string;
+    uncompressedTotal: number;
+    unembeddedCount: number;
+  }>;
+  backgroundTick: {
+    running: boolean;
+    lastRunAt: string | null;
+    lastResult: MemoryAutoTickResult | null;
+    lastError: string | null;
+  };
 }
 
 export interface MemoryTopDownSearchResult {
   query: string;
+  hasResults: boolean;
   pathNodes: MemoryPathNode[];
   pathIds: string[];
   leafMessages: Array<{
@@ -102,6 +145,7 @@ export interface MemoryTopDownSearchResult {
     created_at?: string | null;
   }>;
   matchedCardIds: string[];
+  deletedCardIds: string[];
   matchedCards: MemoryMatchedCard[];
 }
 
@@ -720,7 +764,7 @@ export async function triggerCompression(
   roomId: string,
   userId?: string | null,
   channel: AiChannel = 'web',
-  options?: { force?: boolean; supabase?: SupabaseAdminClient }
+  options?: { force?: boolean; maxL1Batches?: number; supabase?: SupabaseAdminClient }
 ): Promise<MemoryCompressionResult> {
   if (!roomId) {
     return {
@@ -736,6 +780,10 @@ export async function triggerCompression(
 
   const supabase = options?.supabase || getSupabaseAdmin();
   const force = Boolean(options?.force);
+  const maxL1Batches =
+    typeof options?.maxL1Batches === 'number' && options.maxL1Batches >= 1
+      ? Math.min(10, Math.floor(options.maxL1Batches))
+      : MEMORY_MAX_L1_BATCHES_PER_RUN;
   const lockToken = randomUUID();
 
   // Acquire distributed DB lock
@@ -815,7 +863,7 @@ export async function triggerCompression(
     // 2. Compress L1 batches
     let offset = 0;
     let batchesDone = 0;
-    while (batchesDone < MEMORY_MAX_L1_BATCHES_PER_RUN) {
+    while (batchesDone < maxL1Batches) {
       const remaining = unified.length - offset;
       let batchSize = 0;
       if (remaining >= MEMORY_BATCH_SIZE) {
@@ -905,7 +953,8 @@ export async function triggerCompression(
       const dominantLang = detectDominantLang(rawCombined);
 
       const prompt = `You are a workspace memory compressor building a level-1 summary node from sequential chat messages and manual board actions.
-Include WHO did WHAT, key decisions, created/updated/deleted cards or rooms, deadlines, assignees, checklist changes, access changes, and important facts from file/voice attachment descriptions/transcriptions.
+Include WHO did WHAT, key decisions, created/updated/deleted cards or rooms, deadlines, assignees, checklist changes, access changes, comments (comment_add/comment_resolve), exact file/attachment names, and important facts from file/voice attachment AI descriptions/transcriptions (attachment_described).
+DEDUPLICATION RULE: If an [MSG] event from agent_messages and an [ACT:*] event from room_audit_log describe the SAME action (e.g., creating or updating a card via the assistant), merge them into ONE concise bullet without duplication — take the "why/context" from the chat message and the exact "what changed" from the audit entry.
 Return STRICT JSON with this exact shape:
 {
   "title": "Short 3-6 word title in ${dominantLang === 'ru' ? 'Russian' : 'English'}",
@@ -1087,10 +1136,258 @@ export async function backfillMemoryChunkEmbeddings(
   }
 }
 
+// ---------------------------------------------------------------------------
+// Background Auto-Compression Tick & Admin Diagnostics (0.23.1)
+// ---------------------------------------------------------------------------
+
+let lastAutoTickStartedAt = 0;
+const memoryAutoTickState: {
+  running: boolean;
+  lastRunAt: string | null;
+  lastResult: MemoryAutoTickResult | null;
+  lastError: string | null;
+} = {
+  running: false,
+  lastRunAt: null,
+  lastResult: null,
+  lastError: null,
+};
+
+export function resetMemoryAutoTickCooldown(): void {
+  lastAutoTickStartedAt = 0;
+  memoryAutoTickState.running = false;
+  memoryAutoTickState.lastRunAt = null;
+  memoryAutoTickState.lastResult = null;
+  memoryAutoTickState.lastError = null;
+}
+
+export function getMemoryAutoTickState() {
+  return { ...memoryAutoTickState };
+}
+
 /**
- * Top-down hierarchical search across the room's memory pyramid.
- * Starts at `is_top = true` nodes and iteratively descends strictly into `child_ids`
- * of the best-matching branches (never scanning unrelated branches).
+ * Processes up to `maxRooms` rooms needing memory compression or embedding backfill.
+ * Isolated per room so a single failure never aborts the tick.
+ */
+export async function runMemoryAutoCompressionTick(options?: {
+  maxRooms?: number;
+  maxL1Batches?: number;
+  supabase?: SupabaseAdminClient;
+}): Promise<MemoryAutoTickResult> {
+  const supabase = options?.supabase || getSupabaseAdmin();
+  const maxRooms = Math.max(1, Math.min(20, Math.floor(options?.maxRooms ?? 2)));
+  const maxL1Batches = Math.max(1, Math.min(6, Math.floor(options?.maxL1Batches ?? 2)));
+
+  let roomsChecked = 0;
+  let compressedL1 = 0;
+  let rolledUp = 0;
+  let backfilled = 0;
+  let errors = 0;
+
+  memoryAutoTickState.running = true;
+  memoryAutoTickState.lastError = null;
+
+  try {
+    const { data: queueRows, error: queueErr } = await supabase.rpc(
+      'get_rooms_needing_memory_compression',
+      { p_limit: maxRooms }
+    );
+
+    if (queueErr) {
+      throw new Error(queueErr.message || 'get_rooms_needing_memory_compression failed');
+    }
+
+    const rooms = Array.isArray(queueRows) ? queueRows : [];
+    for (const row of rooms) {
+      const targetRoomId = String(row?.room_id || row?.id || '').trim();
+      if (!targetRoomId) continue;
+      roomsChecked++;
+
+      try {
+        const unembeddedCount = Number(row?.unembedded_count ?? row?.missing_embeddings_count ?? 0) || 0;
+        if (unembeddedCount > 0) {
+          const bf = await backfillMemoryChunkEmbeddings(targetRoomId, 5, null, 'web', supabase);
+          backfilled += bf.updated;
+        }
+
+        const comp = await triggerCompression(targetRoomId, null, 'web', {
+          maxL1Batches,
+          supabase,
+        });
+        compressedL1 += comp.createdL1;
+        rolledUp += comp.createdRollups;
+        if (!comp.ok && !comp.locked) {
+          errors++;
+        }
+      } catch (roomErr: any) {
+        errors++;
+        console.warn(`runMemoryAutoCompressionTick room error (${targetRoomId}):`, roomErr?.message || roomErr);
+      }
+    }
+
+    const result: MemoryAutoTickResult = {
+      roomsChecked,
+      compressedL1,
+      rolledUp,
+      backfilled,
+      ...(errors > 0 ? { errors } : {}),
+    };
+    memoryAutoTickState.lastRunAt = new Date().toISOString();
+    memoryAutoTickState.lastResult = result;
+    return result;
+  } catch (err: any) {
+    memoryAutoTickState.lastError = err?.message || 'auto_compress_failed';
+    memoryAutoTickState.lastRunAt = new Date().toISOString();
+    const result: MemoryAutoTickResult = {
+      roomsChecked,
+      compressedL1,
+      rolledUp,
+      backfilled,
+      errors: errors + 1,
+    };
+    memoryAutoTickState.lastResult = result;
+    return result;
+  } finally {
+    memoryAutoTickState.running = false;
+  }
+}
+
+/**
+ * Cooldown-gated wrapper for the minute cron flush endpoint (>= 50s between runs).
+ */
+export async function maybeRunMemoryAutoCompressionTick(options?: {
+  maxRooms?: number;
+  maxL1Batches?: number;
+  cooldownMs?: number;
+  supabase?: SupabaseAdminClient;
+}): Promise<MemoryAutoTickResult> {
+  const cooldownMs = options?.cooldownMs ?? MEMORY_AUTO_TICK_COOLDOWN_MS;
+  const now = Date.now();
+  if (memoryAutoTickState.running || (lastAutoTickStartedAt > 0 && now - lastAutoTickStartedAt < cooldownMs)) {
+    return {
+      roomsChecked: 0,
+      compressedL1: 0,
+      rolledUp: 0,
+      backfilled: 0,
+      skippedCooldown: true,
+    };
+  }
+  lastAutoTickStartedAt = now;
+  return await runMemoryAutoCompressionTick(options);
+}
+
+/**
+ * Admin dashboard overview of hierarchical memory pyramid counts and queue.
+ */
+export async function getAdminMemoryStatus(
+  supabaseClient?: SupabaseAdminClient
+): Promise<AdminMemoryStatusResult> {
+  const supabase = supabaseClient || getSupabaseAdmin();
+
+  const [chunksRes, queueRes, msgsCountRes, auditCountRes] = await Promise.all([
+    supabase.from('memory_chunks').select('id, level, embedding'),
+    supabase.rpc('get_rooms_needing_memory_compression', { p_limit: 20 }),
+    supabase
+      .from('agent_messages')
+      .select('id', { count: 'exact', head: true })
+      .is('memory_compressed_at', null),
+    supabase
+      .from('room_audit_log')
+      .select('id, action_type, before_state, after_state')
+      .is('memory_compressed_at', null)
+      .limit(500),
+  ]);
+
+  const chunks = Array.isArray(chunksRes?.data) ? chunksRes.data : [];
+  const levels: Record<string, number> = {};
+  let missingEmbeddingsCount = 0;
+  for (const c of chunks) {
+    const lvlKey = `L${Number(c.level) || 1}`;
+    levels[lvlKey] = (levels[lvlKey] || 0) + 1;
+    if (!c.embedding) missingEmbeddingsCount++;
+  }
+
+  const queueRows = Array.isArray(queueRes?.data) ? queueRes.data : [];
+  const queuedRooms = queueRows
+    .map((r: any) => ({
+      roomId: String(r?.room_id || r?.id || ''),
+      uncompressedTotal: Number(r?.uncompressed_total ?? r?.pending_total ?? r?.total_uncompressed ?? 0) || 0,
+      unembeddedCount: Number(r?.unembedded_count ?? r?.missing_embeddings_count ?? 0) || 0,
+    }))
+    .filter((r) => Boolean(r.roomId));
+
+  const uncompressedMessages = msgsCountRes?.count ?? 0;
+  const auditRows = Array.isArray(auditCountRes?.data) ? auditCountRes.data : [];
+  const uncompressedAuditEvents = auditRows.filter(isMeaningfulAuditEntry).length;
+
+  return {
+    levels,
+    totalChunks: chunks.length,
+    missingEmbeddingsCount,
+    uncompressedMessages,
+    uncompressedAuditEvents,
+    uncompressedTotal: uncompressedMessages + uncompressedAuditEvents,
+    queuedRoomsCount: queuedRooms.length,
+    queuedRooms,
+    backgroundTick: getMemoryAutoTickState(),
+  };
+}
+
+/**
+ * Clears all `memory_chunks` and resets `memory_compressed_at` to NULL so the
+ * entire pyramid can be rebuilt cleanly without touching cards, messages, or audit history.
+ */
+export async function resetAllMemoryChunks(
+  supabaseClient?: SupabaseAdminClient
+): Promise<{ ok: boolean; error?: string }> {
+  const supabase = supabaseClient || getSupabaseAdmin();
+  try {
+    const { error: delErr } = await supabase
+      .from('memory_chunks')
+      .delete()
+      .not('id', 'is', null);
+    if (delErr) {
+      return { ok: false, error: delErr.message };
+    }
+    await Promise.all([
+      supabase
+        .from('agent_messages')
+        .update({ memory_compressed_at: null })
+        .not('memory_compressed_at', 'is', null),
+      supabase
+        .from('room_audit_log')
+        .update({ memory_compressed_at: null })
+        .not('memory_compressed_at', 'is', null),
+    ]);
+    resetMemoryAutoTickCooldown();
+    return { ok: true };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'reset_failed' };
+  }
+}
+
+function normalizeForExactMatch(text: string): string {
+  return (text || '')
+    .toLowerCase()
+    .replace(/[_\-./]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function containsExactQuery(query: string, haystack: string): boolean {
+  const rawQ = (query || '').toLowerCase().trim();
+  if (rawQ.length < 2) return false;
+  const rawH = (haystack || '').toLowerCase();
+  if (rawH.includes(rawQ)) return true;
+  const normQ = normalizeForExactMatch(rawQ);
+  const normH = normalizeForExactMatch(rawH);
+  return normQ.length >= 2 && normH.includes(normQ);
+}
+
+/**
+ * Full-subtree search across cards, attachments (normalized filenames & AI descriptions),
+ * semantic card embeddings, and top-down memory pyramid chunks with a strict 0.48
+ * relevance threshold.
  */
 export async function searchMemoryTopDown(params: {
   roomId: string;
@@ -1109,15 +1406,40 @@ export async function searchMemoryTopDown(params: {
   if (!roomId || !query) {
     return {
       query,
+      hasResults: false,
       pathNodes: [],
       pathIds: [],
       leafMessages: [],
       leafEvents: [],
       matchedCardIds: [],
+      deletedCardIds: [],
       matchedCards: [],
     };
   }
 
+  // 1. Load room subtree and human-readable paths
+  const pathByRoomId = new Map<string, string>();
+  const subtreeRoomIdsSet = new Set<string>([roomId]);
+  try {
+    const { data: subtreeData, error: subErr } = await supabase.rpc('get_room_subtree_with_paths', {
+      p_room_id: roomId,
+      requesting_user_id: params.userId || null,
+    });
+    if (!subErr && Array.isArray(subtreeData)) {
+      for (const row of subtreeData) {
+        const rid = String(row?.room_id || row?.id || '').trim();
+        if (!rid) continue;
+        subtreeRoomIdsSet.add(rid);
+        const relPath = String(row?.relative_path || row?.path || row?.room_path || '').trim();
+        if (relPath) pathByRoomId.set(rid, relPath);
+      }
+    }
+  } catch (err: any) {
+    console.warn('get_room_subtree_with_paths fallback:', err?.message || err);
+  }
+  const subtreeRoomIds = Array.from(subtreeRoomIdsSet);
+
+  // Build query embedding once (non-fatal if embedding fails)
   let queryEmbedding: number[] = [];
   try {
     const emb = await embedText(query, {
@@ -1130,8 +1452,6 @@ export async function searchMemoryTopDown(params: {
   } catch (err: any) {
     console.warn('searchMemoryTopDown embedText fallback:', err?.message || err);
   }
-
-  const queryTokens = tokenizeQuery(query);
 
   const normalizeNode = (row: any, sim?: number | null): MemoryPathNode => ({
     id: String(row.id),
@@ -1153,37 +1473,67 @@ export async function searchMemoryTopDown(params: {
     is_top: Boolean(row.is_top),
   });
 
+  // Strict threshold ranking across subtree memory chunks
   const rankLevel = async (opts: {
     onlyTop: boolean;
     parentIds?: string[];
     level?: number | null;
   }): Promise<MemoryPathNode[]> => {
-    // 1. Primary path: pgvector RPC `match_memory_chunks`
+    const primaryResults: MemoryPathNode[] = [];
+    let rpcReturnedRows = false;
+
+    // Primary: pgvector RPC `match_memory_chunks`
     if (queryEmbedding.length > 0) {
       try {
-        const { data, error } = await supabase.rpc('match_memory_chunks', {
-          p_room_id: roomId,
-          p_query_embedding: queryEmbedding,
-          p_only_top: opts.onlyTop,
-          p_parent_ids: opts.parentIds && opts.parentIds.length > 0 ? opts.parentIds : null,
-          p_level: opts.level ?? null,
-          p_limit: maxBranches,
-        });
-        if (!error && Array.isArray(data) && data.length > 0) {
-          return data.map((r: any) => normalizeNode(r, typeof r.similarity === 'number' ? r.similarity : null));
+        const roomsToQuery = opts.onlyTop ? subtreeRoomIds.slice(0, 12) : [roomId];
+        const rpcBatch = await Promise.all(
+          roomsToQuery.map((targetRid) =>
+            supabase.rpc('match_memory_chunks', {
+              p_room_id: targetRid,
+              p_query_embedding: queryEmbedding,
+              p_only_top: opts.onlyTop,
+              p_parent_ids: opts.parentIds && opts.parentIds.length > 0 ? opts.parentIds : null,
+              p_level: opts.level ?? null,
+              p_limit: maxBranches,
+            })
+          )
+        );
+        for (const res of rpcBatch) {
+          if (!res?.error && Array.isArray(res?.data) && res.data.length > 0) {
+            rpcReturnedRows = true;
+            for (const r of res.data) {
+              const sim = typeof r.similarity === 'number' ? r.similarity : null;
+              if (sim !== null && sim >= MEMORY_RELEVANCE_THRESHOLD) {
+                primaryResults.push(normalizeNode(r, sim));
+              }
+            }
+          }
         }
       } catch (err: any) {
         console.warn('match_memory_chunks RPC fallback:', err?.message || err);
       }
     }
 
-    // 2. Fallback path: scoped DB query + JS cosine/keyword scoring
+    if (rpcReturnedRows) {
+      const dedup = new Map<string, MemoryPathNode>();
+      for (const n of primaryResults) {
+        const prev = dedup.get(n.id);
+        if (!prev || (n.similarity ?? 0) > (prev.similarity ?? 0)) {
+          dedup.set(n.id, n);
+        }
+      }
+      return Array.from(dedup.values())
+        .sort((a, b) => (b.similarity ?? 0) - (a.similarity ?? 0))
+        .slice(0, maxBranches);
+    }
+
+    // Fallback: scoped DB query using JS cosine (>= 0.48) OR exact query substring only (no stop-word guesses)
     let q = supabase
       .from('memory_chunks')
       .select(
-        'id, level, title, summary, summary_translations, source_kind, item_count, card_ids, child_ids, source_event_ids, covers_from, covers_until, is_top, embedding'
+        'id, room_id, level, title, summary, summary_translations, source_kind, item_count, card_ids, child_ids, source_event_ids, covers_from, covers_until, is_top, embedding'
       )
-      .eq('room_id', roomId);
+      .in('room_id', subtreeRoomIds);
 
     if (opts.onlyTop) {
       q = q.eq('is_top', true);
@@ -1202,66 +1552,110 @@ export async function searchMemoryTopDown(params: {
       return [];
     }
 
-    const scored = candidates.map((row: any) => {
+    const matches: Array<{ row: any; sim: number | null; rank: number }> = [];
+    for (const row of candidates) {
       const vec = parseVectorColumn(row.embedding);
-      const vecSim = vec && queryEmbedding.length === vec.length ? cosineSimilarity(queryEmbedding, vec) : 0;
-      const kwSim = keywordScore(queryTokens, `${row.title || ''} ${row.summary || ''}`);
-      const score = vec ? vecSim * 0.8 + kwSim * 0.2 : kwSim;
-      return { row, score };
-    });
+      const vecSim =
+        vec && queryEmbedding.length === vec.length ? cosineSimilarity(queryEmbedding, vec) : null;
+      const exactHit = containsExactQuery(query, `${row.title || ''} ${row.summary || ''}`);
 
-    scored.sort((a, b) => {
-      if (b.score !== a.score) return b.score - a.score;
-      const tA = new Date(a.row.covers_until || a.row.covers_from || 0).getTime() || 0;
-      const tB = new Date(b.row.covers_until || b.row.covers_from || 0).getTime() || 0;
-      return tB - tA;
-    });
-
-    return scored.slice(0, maxBranches).map((s) => normalizeNode(s.row, s.score));
-  };
-
-  const pathNodes: MemoryPathNode[] = [];
-  const visitedIds = new Set<string>();
-
-  // Step 1: start from top-level nodes
-  let frontier = await rankLevel({ onlyTop: true });
-  for (const node of frontier) {
-    if (!visitedIds.has(node.id)) {
-      visitedIds.add(node.id);
-      pathNodes.push(node);
-    }
-  }
-
-  // Step 2: iteratively descend strictly along `child_ids` of selected branches
-  let depthGuard = 0;
-  while (depthGuard < 12) {
-    const expandable = frontier.filter((n) => n.level > 1 && n.child_ids.length > 0);
-    if (expandable.length === 0) break;
-
-    const childIds = uniqueStrings(expandable.flatMap((n) => n.child_ids)).filter(
-      (id) => !visitedIds.has(id)
-    );
-    if (childIds.length === 0) break;
-
-    const nextNodes = await rankLevel({
-      onlyTop: false,
-      parentIds: childIds,
-    });
-
-    if (nextNodes.length === 0) break;
-
-    frontier = [];
-    for (const node of nextNodes) {
-      if (!visitedIds.has(node.id)) {
-        visitedIds.add(node.id);
-        pathNodes.push(node);
-        frontier.push(node);
+      if (vecSim !== null && vecSim >= MEMORY_RELEVANCE_THRESHOLD) {
+        matches.push({ row, sim: vecSim, rank: vecSim + (exactHit ? 0.1 : 0) });
+      } else if (exactHit) {
+        matches.push({ row, sim: vecSim, rank: vecSim ?? 0.5 });
       }
     }
-    depthGuard++;
-  }
 
-  // Step 3: collect leaf messages and audit events from reached L1 nodes
+    matches.sort((a, b) => b.rank - a.rank);
+    return matches.slice(0, maxBranches).map((m) => normalizeNode(m.row, m.sim));
+  };
+
+  // 2. Run exact subtree card/attachment search, semantic card search, and top-down memory search in parallel
+  const exactCardsPromise = (async (): Promise<any[]> => {
+    try {
+      const { data, error } = await supabase.rpc('search_subtree_cards_and_attachments', {
+        p_room_id: roomId,
+        p_query: query,
+        p_limit: 15,
+        requesting_user_id: params.userId || null,
+      });
+      if (!error && Array.isArray(data)) return data;
+    } catch (err: any) {
+      console.warn('search_subtree_cards_and_attachments warning:', err?.message || err);
+    }
+    return [];
+  })();
+
+  const semanticCardsPromise = (async (): Promise<any[]> => {
+    if (queryEmbedding.length === 0) return [];
+    try {
+      const { data, error } = await supabase.rpc('match_cards', {
+        query_embedding: queryEmbedding,
+        match_threshold: MEMORY_RELEVANCE_THRESHOLD,
+        match_count: 15,
+        requesting_user_id: params.userId || null,
+      });
+      if (!error && Array.isArray(data)) {
+        return data.filter((r: any) => {
+          const rid = String(r?.room_id || '');
+          const sim = Number(r?.similarity ?? 0);
+          return rid && subtreeRoomIdsSet.has(rid) && sim >= MEMORY_RELEVANCE_THRESHOLD;
+        });
+      }
+    } catch (err: any) {
+      console.warn('match_cards subtree warning:', err?.message || err);
+    }
+    return [];
+  })();
+
+  const memoryTreePromise = (async (): Promise<MemoryPathNode[]> => {
+    const collected: MemoryPathNode[] = [];
+    const visitedIds = new Set<string>();
+
+    let frontier = await rankLevel({ onlyTop: true });
+    for (const node of frontier) {
+      if (!visitedIds.has(node.id)) {
+        visitedIds.add(node.id);
+        collected.push(node);
+      }
+    }
+
+    let depthGuard = 0;
+    while (depthGuard < 12) {
+      const expandable = frontier.filter((n) => n.level > 1 && n.child_ids.length > 0);
+      if (expandable.length === 0) break;
+
+      const childIds = uniqueStrings(expandable.flatMap((n) => n.child_ids)).filter(
+        (id) => !visitedIds.has(id)
+      );
+      if (childIds.length === 0) break;
+
+      const nextNodes = await rankLevel({
+        onlyTop: false,
+        parentIds: childIds,
+      });
+      if (nextNodes.length === 0) break;
+
+      frontier = [];
+      for (const node of nextNodes) {
+        if (!visitedIds.has(node.id)) {
+          visitedIds.add(node.id);
+          collected.push(node);
+          frontier.push(node);
+        }
+      }
+      depthGuard++;
+    }
+    return collected;
+  })();
+
+  const [exactCardRows, semanticCardRows, pathNodes] = await Promise.all([
+    exactCardsPromise,
+    semanticCardsPromise,
+    memoryTreePromise,
+  ]);
+
+  // 3. Collect leaf messages and audit events from reached L1 nodes
   const leafNodes = pathNodes.filter((n) => n.level === 1);
   const leafMsgIds = uniqueStrings(leafNodes.flatMap((n) => n.child_ids)).slice(0, 30);
   const leafAuditIds = uniqueStrings(leafNodes.flatMap((n) => n.source_event_ids)).slice(0, 30);
@@ -1292,12 +1686,16 @@ export async function searchMemoryTopDown(params: {
   }));
 
   const rawLeafAudit = Array.isArray(leafAuditRes?.data) ? leafAuditRes.data : [];
-  const allCardIds = uniqueStrings([
+
+  // 4. Merge card IDs from exact subtree matches, semantic matches, memory chunks, and leaf events
+  const candidateCardIds = uniqueStrings([
+    ...exactCardRows.map((r: any) => String(r?.card_id || r?.id || '')),
+    ...semanticCardRows.map((r: any) => String(r?.card_id || r?.id || '')),
     ...pathNodes.flatMap((n) => n.card_ids),
     ...rawLeafAudit.flatMap((a: any) => extractCardIdsFromAuditRow(a)),
-  ]).slice(0, 30);
+  ]).slice(0, 40);
 
-  const { cardMap, attMap } = await loadCardEnrichmentMap(supabase, allCardIds);
+  const { cardMap, attMap } = await loadCardEnrichmentMap(supabase, candidateCardIds);
 
   const leafEvents = rawLeafAudit.map((a: any) => {
     const cardRow = typeof a.card_id === 'string' ? cardMap.get(a.card_id) : null;
@@ -1328,36 +1726,152 @@ export async function searchMemoryTopDown(params: {
     };
   });
 
-  const matchedCards: MemoryMatchedCard[] = [];
-  const matchedCardIds: string[] = [];
-  for (const cid of allCardIds) {
-    const c = cardMap.get(cid);
-    if (!c || c.deleted_at || c.type === 'sticker') continue;
-    matchedCardIds.push(c.id);
-    const atts = attMap.get(c.id) || [];
+  // Build deduplicated matchedCards list with deleted status & full subtree metadata
+  const cardsById = new Map<string, MemoryMatchedCard>();
+  const deletedCardIdsSet = new Set<string>();
+
+  const registerCard = (input: {
+    cardId: string;
+    title?: string | null;
+    type?: string | null;
+    status?: string | null;
+    roomId?: string | null;
+    relativePath?: string | null;
+    childRoomId?: string | null;
+    bodySnippet?: string | null;
+    matchedAttachmentName?: string | null;
+    matchedAttachmentDesc?: string | null;
+    matchReason: string;
+    similarity?: number | null;
+    isDeleted?: boolean;
+  }) => {
+    const cid = input.cardId;
+    if (!cid) return;
+    const liveRow = cardMap.get(cid);
+    const isDeleted = Boolean(input.isDeleted || liveRow?.deleted_at);
+    if (isDeleted) deletedCardIdsSet.add(cid);
+    if (liveRow?.type === 'sticker' || input.type === 'sticker') return;
+
+    const existing = cardsById.get(cid);
+    const atts = attMap.get(cid) || [];
     const descs = atts
       .filter((a) => typeof a.description === 'string' && a.description.trim())
       .map((a) => String(a.description).trim());
-    matchedCards.push({
-      id: c.id,
-      room_id: c.room_id || roomId,
-      title: String(c.title || ''),
-      body: typeof c.body === 'string' ? c.body.replace(/<!--card_meta:[\s\S]*?-->/g, '').trim().slice(0, 400) : '',
-      type: c.type || 'note',
-      status: c.status || null,
-      due_at: c.due_at || null,
-      child_room_id: c.child_room_id || null,
-      attachment_descriptions: descs,
+
+    const resolvedRoomId = String(input.roomId || liveRow?.room_id || roomId);
+    const resolvedPath =
+      input.relativePath || pathByRoomId.get(resolvedRoomId) || existing?.relativePath || null;
+    const cleanBody =
+      (input.bodySnippet || '')
+        .replace(/<!--card_meta:[\s\S]*?-->/g, '')
+        .trim()
+        .slice(0, 360) ||
+      (typeof liveRow?.body === 'string'
+        ? liveRow.body.replace(/<!--card_meta:[\s\S]*?-->/g, '').trim().slice(0, 360)
+        : '');
+
+    const next: MemoryMatchedCard = {
+      id: cid,
+      cardId: cid,
+      room_id: resolvedRoomId,
+      roomId: resolvedRoomId,
+      title: String(input.title || liveRow?.title || existing?.title || ''),
+      body: cleanBody,
+      bodySnippet: cleanBody,
+      type: input.type || liveRow?.type || existing?.type || 'note',
+      status: input.status ?? liveRow?.status ?? existing?.status ?? null,
+      due_at: liveRow?.due_at || existing?.due_at || null,
+      child_room_id: input.childRoomId || liveRow?.child_room_id || existing?.child_room_id || null,
+      childRoomId: input.childRoomId || liveRow?.child_room_id || existing?.childRoomId || null,
+      relativePath: resolvedPath,
+      matchedAttachmentName: input.matchedAttachmentName || existing?.matchedAttachmentName || null,
+      matchedAttachmentDesc: input.matchedAttachmentDesc || existing?.matchedAttachmentDesc || null,
+      matchReason: existing?.matchReason || input.matchReason,
+      similarity:
+        typeof input.similarity === 'number'
+          ? input.similarity
+          : existing?.similarity ?? null,
+      isDeleted,
+      attachment_descriptions: descs.length > 0 ? descs : existing?.attachment_descriptions || [],
+    };
+    cardsById.set(cid, next);
+  };
+
+  // Priority 1: exact subtree cards & attachments RPC
+  for (const r of exactCardRows) {
+    const cid = String(r?.card_id || r?.id || '').trim();
+    if (!cid) continue;
+    registerCard({
+      cardId: cid,
+      title: r?.title,
+      type: r?.type || r?.card_type,
+      status: r?.status,
+      roomId: r?.room_id,
+      relativePath: r?.relative_path || r?.room_path || null,
+      childRoomId: r?.child_room_id || null,
+      bodySnippet: r?.body_snippet || r?.body || '',
+      matchedAttachmentName: r?.matched_attachment_name || r?.attachment_name || r?.filename || null,
+      matchedAttachmentDesc: r?.matched_attachment_desc || r?.attachment_description || null,
+      matchReason: r?.match_reason || (r?.matched_attachment_name ? 'attachment' : 'exact'),
+      similarity: typeof r?.similarity === 'number' ? r.similarity : null,
+      isDeleted: Boolean(r?.deleted_at),
     });
   }
 
+  // Priority 2: semantic matches inside subtree (>= 0.48)
+  for (const r of semanticCardRows) {
+    const cid = String(r?.card_id || r?.id || '').trim();
+    if (!cid) continue;
+    registerCard({
+      cardId: cid,
+      title: r?.title,
+      type: r?.type,
+      status: r?.status,
+      roomId: r?.room_id,
+      relativePath: pathByRoomId.get(String(r?.room_id || '')) || null,
+      childRoomId: r?.child_room_id || null,
+      bodySnippet: r?.body || '',
+      matchReason: 'semantic',
+      similarity: typeof r?.similarity === 'number' ? r.similarity : null,
+      isDeleted: Boolean(r?.deleted_at),
+    });
+  }
+
+  // Priority 3: cards referenced by relevant memory chunks
+  for (const cid of uniqueStrings([
+    ...pathNodes.flatMap((n) => n.card_ids),
+    ...rawLeafAudit.flatMap((a: any) => extractCardIdsFromAuditRow(a)),
+  ])) {
+    const liveRow = cardMap.get(cid);
+    if (!liveRow) continue;
+    registerCard({
+      cardId: cid,
+      title: liveRow.title,
+      type: liveRow.type,
+      status: liveRow.status,
+      roomId: liveRow.room_id,
+      relativePath: pathByRoomId.get(String(liveRow.room_id || '')) || null,
+      childRoomId: liveRow.child_room_id || null,
+      bodySnippet: liveRow.body || '',
+      matchReason: 'memory',
+      isDeleted: Boolean(liveRow.deleted_at),
+    });
+  }
+
+  const matchedCards = Array.from(cardsById.values());
+  const matchedCardIds = matchedCards.filter((c) => !c.isDeleted).map((c) => c.cardId);
+  const deletedCardIds = Array.from(deletedCardIdsSet);
+  const hasResults = matchedCards.length > 0 || pathNodes.length > 0;
+
   return {
     query,
+    hasResults,
     pathNodes,
     pathIds: pathNodes.map((n) => n.id),
     leafMessages,
     leafEvents,
     matchedCardIds,
+    deletedCardIds,
     matchedCards,
   };
 }

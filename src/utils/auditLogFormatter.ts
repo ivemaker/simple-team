@@ -742,6 +742,52 @@ export function formatAuditLogEntry(
       break;
     }
 
+    case 'comment_add': {
+      const commentPreview = safeStr(after.body || after.content || after.text || '').trim().slice(0, 120);
+      summary = tr(
+        'auditLog.actions.commentAdd',
+        ru ? `Добавлен комментарий к «${displayCardTitle}»` : `Added comment on "${displayCardTitle}"`,
+        { title: displayCardTitle }
+      );
+      if (commentPreview) {
+        details.push(commentPreview);
+      }
+      break;
+    }
+
+    case 'comment_resolve': {
+      summary = tr(
+        'auditLog.actions.commentResolve',
+        ru ? `Закрыт комментарий к «${displayCardTitle}»` : `Resolved comment on "${displayCardTitle}"`,
+        { title: displayCardTitle }
+      );
+      const commentPreview = safeStr(after.body || before.body || after.content || '').trim().slice(0, 120);
+      if (commentPreview) {
+        details.push(commentPreview);
+      }
+      break;
+    }
+
+    case 'attachment_described': {
+      const fileName = safeStr(after.filename || after.name || before.filename || before.name || '').trim();
+      const descPreview = safeStr(after.description || after.summary || '').trim().slice(0, 160);
+      summary = fileName
+        ? tr(
+            'auditLog.actions.attachmentDescribedNamed',
+            ru ? `Распознано вложение «${fileName}»` : `Analyzed attachment "${fileName}"`,
+            { name: fileName }
+          )
+        : tr(
+            'auditLog.actions.attachmentDescribed',
+            ru ? `Распознано вложение к «${displayCardTitle}»` : `Analyzed attachment on "${displayCardTitle}"`,
+            { title: displayCardTitle }
+          );
+      if (descPreview) {
+        details.push(descPreview);
+      }
+      break;
+    }
+
     default: {
       summary = action
         ? tr('auditLog.actions.genericNamed', ru ? `Действие: ${action}` : `Action: ${action}`, { type: action })

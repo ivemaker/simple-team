@@ -59,7 +59,10 @@ import {
 } from './server/services/agentCore';
 import {
   backfillMemoryChunkEmbeddings,
+  getAdminMemoryStatus,
   getRoomMemoryBufferStatus,
+  resetAllMemoryChunks,
+  runMemoryAutoCompressionTick,
   searchMemoryTopDown,
 } from './server/services/memoryService';
 import { createTelegramRouter } from './server/telegram/routes';
@@ -1741,6 +1744,67 @@ async function startServer() {
       console.error('Admin embedding-status error:', err);
       const errLang = await getUserLang((req as any).user?.id);
       return res.status(500).json({ error: err.message || st(errLang, 'error.admin_reindex_failed') });
+    }
+  });
+
+  // API Endpoint: /api/admin/memory-status (Hierarchical memory pyramid stats - Owner only)
+  app.get('/api/admin/memory-status', async (req, res) => {
+    try {
+      const adminAuth = await requireOwnerAdmin(req, res);
+      if (!adminAuth) return;
+
+      const status = await getAdminMemoryStatus(adminAuth.supabaseAdmin);
+      return res.json(status);
+    } catch (err: any) {
+      console.error('Admin memory-status error:', err);
+      return res.status(500).json({ error: err?.message || 'Failed to load memory status' });
+    }
+  });
+
+  // API Endpoint: /api/admin/memory-compress-batch (Run batch compression or explicit full rebuild - Owner only)
+  app.post('/api/admin/memory-compress-batch', async (req, res) => {
+    try {
+      const adminAuth = await requireOwnerAdmin(req, res);
+      if (!adminAuth) return;
+
+      const { supabaseAdmin } = adminAuth;
+      if (req.body?.resetAll === true) {
+        const resetResult = await resetAllMemoryChunks(supabaseAdmin);
+        const status = await getAdminMemoryStatus(supabaseAdmin);
+        return res.json({
+          ok: true,
+          reset: true,
+          resetResult,
+          status,
+        });
+      }
+
+      const maxRoomsRaw = Number(req.body?.maxRooms);
+      const maxL1BatchesRaw = Number(req.body?.maxL1Batches);
+      const maxRooms =
+        Number.isFinite(maxRoomsRaw) && maxRoomsRaw >= 1
+          ? Math.min(10, Math.floor(maxRoomsRaw))
+          : 4;
+      const maxL1Batches =
+        Number.isFinite(maxL1BatchesRaw) && maxL1BatchesRaw >= 1
+          ? Math.min(5, Math.floor(maxL1BatchesRaw))
+          : 3;
+
+      const result = await runMemoryAutoCompressionTick({
+        maxRooms,
+        maxL1Batches,
+        supabase: supabaseAdmin,
+      });
+      const status = await getAdminMemoryStatus(supabaseAdmin);
+      return res.json({
+        ok: true,
+        reset: false,
+        result,
+        status,
+      });
+    } catch (err: any) {
+      console.error('Admin memory-compress-batch error:', err);
+      return res.status(500).json({ error: err?.message || 'Failed to compress memory queue' });
     }
   });
 
