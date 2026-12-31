@@ -29,6 +29,13 @@ import {
   getLocalizedInboxTitle,
   isInboxAlias,
 } from '../telegram/inbox';
+import {
+  MEMORY_BATCH_SIZE,
+  isMeaningfulAuditEntry,
+  searchMemoryTopDown,
+  triggerCompression,
+} from './memoryService';
+export { triggerCompression };
 
 async function loadProtectedInboxCardId(
   supabase: SupabaseAdminClient,
@@ -178,221 +185,7 @@ export interface AgentTurnResult {
   userLang: ServerLang;
 }
 
-// Track active compressions to avoid parallel runs on the same room
-const activeCompressions = new Set<string>();
-
-/**
- * Recursively merges 5 unmerged chunks of the same level into 1 chunk of level + 1.
- */
-async function compressLevel(
-  roomId: string,
-  level: number,
-  userId?: string | null,
-  channel: AiChannel = 'web'
-): Promise<void> {
-  const supabase = getSupabaseAdmin();
-
-  const { data: unmerged, error } = await supabase
-    .from('memory_chunks')
-    .select('id, summary, covers_from, covers_until, created_at')
-    .eq('room_id', roomId)
-    .eq('level', level)
-    .eq('is_top', true)
-    .order('covers_from', { ascending: true });
-
-  if (error || !unmerged || unmerged.length < 5) {
-    return;
-  }
-
-  const batch = unmerged.slice(0, 5);
-  const childIds = batch.map((c: any) => c.id);
-  const coversFrom = batch[0].covers_from || batch[0].created_at;
-  const coversUntil = batch[batch.length - 1].covers_until || batch[batch.length - 1].created_at;
-
-  const combinedText = batch
-    .map((c: any, idx: number) => `Fragment ${idx + 1} (${c.covers_from || ''}):\n${c.summary}`)
-    .join('\n\n---\n\n');
-
-  const promptText = `You are a workspace memory compressor.
-Below are ${batch.length} sequential memory summaries of level ${level} from an AI assistant conversation.
-Merge them into a single dense, factual, structured summary of level ${level + 1} in the dominant language of the fragments (Russian or English).
-Preserve key decisions, created/updated cards, tasks, dates, assignees, open questions, and facts.
-Keep it concise (under 350 words). Output ONLY the merged summary text.
-
-FRAGMENTS:
-${combinedText}`;
-
-  const model = 'gemini-3.5-flash-lite';
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
-
-  const data = await geminiPost(
-    endpoint,
-    {
-      contents: [{ role: 'user', parts: [{ text: promptText }] }],
-      generationConfig: { temperature: 0.2 },
-    },
-    'memoryCompressLevel'
-  );
-
-  if (userId) {
-    logAiUsage({
-      userId,
-      roomId,
-      channel,
-      actionType: 'memory_compress',
-      model,
-      usageMetadata: data?.usageMetadata,
-    });
-  }
-
-  const mergedSummary = (data?.candidates?.[0]?.content?.parts || [])
-    .map((p: any) => (typeof p.text === 'string' ? p.text : ''))
-    .join('')
-    .trim();
-
-  if (!mergedSummary) return;
-
-  const { data: inserted, error: insErr } = await supabase
-    .from('memory_chunks')
-    .insert({
-      room_id: roomId,
-      level: level + 1,
-      summary: mergedSummary,
-      child_ids: childIds,
-      covers_from: coversFrom,
-      covers_until: coversUntil,
-      is_top: true,
-    })
-    .select('id')
-    .single();
-
-  if (insErr || !inserted?.id) {
-    console.warn(`compressLevel insert error (room ${roomId}, level ${level}):`, insErr?.message);
-    return;
-  }
-
-  await supabase
-    .from('memory_chunks')
-    .update({ is_top: false })
-    .in('id', childIds);
-
-  await compressLevel(roomId, level + 1, userId, channel);
-}
-
-/**
- * Triggers asynchronous recursive memory compression for a room when raw messages accumulate.
- */
-export async function triggerCompression(
-  roomId: string,
-  userId?: string | null,
-  channel: AiChannel = 'web'
-): Promise<void> {
-  if (!roomId || activeCompressions.has(roomId)) return;
-  activeCompressions.add(roomId);
-
-  try {
-    const supabase = getSupabaseAdmin();
-
-    // Find latest covers_until across level 1 chunks so we only compress newer messages
-    const { data: latestChunk } = await supabase
-      .from('memory_chunks')
-      .select('covers_until')
-      .eq('room_id', roomId)
-      .eq('level', 1)
-      .order('covers_until', { ascending: false })
-      .limit(1)
-      .maybeSingle();
-
-    let msgQuery = supabase
-      .from('agent_messages')
-      .select('id, role, content, attachment_description, created_at')
-      .eq('room_id', roomId)
-      .order('created_at', { ascending: true });
-
-    if (latestChunk?.covers_until) {
-      msgQuery = msgQuery.gt('created_at', latestChunk.covers_until);
-    }
-
-    const { data: rawMsgs, error: msgErr } = await msgQuery;
-    if (msgErr || !rawMsgs || rawMsgs.length < 24) {
-      return;
-    }
-
-    // Keep the most recent 14 messages uncompressed in live context; compress older ones in chunks of 10
-    const toCompressCount = rawMsgs.length - 14;
-    if (toCompressCount < 10) return;
-
-    const batch = rawMsgs.slice(0, Math.min(toCompressCount, 12));
-    const coversFrom = batch[0].created_at;
-    const coversUntil = batch[batch.length - 1].created_at;
-
-    const transcript = batch
-      .map((m: any) => {
-        const who = m.role === 'assistant' ? 'Assistant' : 'User';
-        const att = m.attachment_description ? ` [Attachment: ${m.attachment_description}]` : '';
-        return `${who} (${m.created_at}): ${m.content || ''}${att}`;
-      })
-      .join('\n');
-
-    const prompt = `Summarize this dialogue excerpt between User and Assistant in the dominant language (Russian or English).
-Focus strictly on facts, decisions, created/modified/deleted cards, tasks, dates, assignees, and key answers.
-Keep it under 280 words. Output ONLY the summary.
-
-DIALOGUE:
-${transcript.slice(0, 24000)}`;
-
-    const model = 'gemini-3.5-flash-lite';
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
-
-    const data = await geminiPost(
-      endpoint,
-      {
-        contents: [{ role: 'user', parts: [{ text: prompt }] }],
-        generationConfig: { temperature: 0.2 },
-      },
-      'memoryCompressL1'
-    );
-
-    if (userId) {
-      logAiUsage({
-        userId,
-        roomId,
-        channel,
-        actionType: 'memory_compress',
-        model,
-        usageMetadata: data?.usageMetadata,
-      });
-    }
-
-    const summary = (data?.candidates?.[0]?.content?.parts || [])
-      .map((p: any) => (typeof p.text === 'string' ? p.text : ''))
-      .join('')
-      .trim();
-
-    if (!summary) return;
-
-    const { error: insErr } = await supabase.from('memory_chunks').insert({
-      room_id: roomId,
-      level: 1,
-      summary,
-      child_ids: batch.map((m: any) => m.id),
-      covers_from: coversFrom,
-      covers_until: coversUntil,
-      is_top: true,
-    });
-
-    if (insErr) {
-      console.warn(`triggerCompression L1 insert error (${roomId}):`, insErr.message);
-      return;
-    }
-
-    await compressLevel(roomId, 1, userId, channel);
-  } catch (err: any) {
-    console.warn(`triggerCompression failed for room ${roomId}:`, err?.message || err);
-  } finally {
-    activeCompressions.delete(roomId);
-  }
-}
+// Memory compression logic moved to ./memoryService.ts (re-exported above).
 
 /**
  * Triggers single-card embedding refresh after checking room access.
@@ -894,13 +687,26 @@ const AGENT_TOOLS = [
       {
         name: 'expand_memory_chunk',
         description:
-          'Expand a compressed memory chunk label (e.g. M1, M2) to read earlier detailed dialogue history.',
+          'Expand a compressed memory chunk label (e.g. M1, M2) to read earlier detailed dialogue history, audit log actions, and linked card IDs.',
         parameters: {
           type: 'OBJECT',
           properties: {
             chunk_label: { type: 'STRING', description: 'Memory chunk label like M1, M2.' },
           },
           required: ['chunk_label'],
+        },
+      },
+      {
+        name: 'search_memory_tree',
+        description:
+          'Internal top-down search through the room hierarchical memory pyramid (from top rollup summaries down to L1 events and referenced cards/attachments). Use for questions about history, past decisions, why something was done, or what was discussed previously. Internal server operation only — never mention opening a map view.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            query: { type: 'STRING', description: 'Focused question or keywords about room history or past decisions.' },
+            max_branches: { type: 'INTEGER', description: 'Max branches per pyramid level (default 2, range 1-4).' },
+          },
+          required: ['query'],
         },
       },
       {
@@ -2420,6 +2226,7 @@ const SEARCH_PROGRESS_TOOLS = new Set([
   'read_table',
   'list_comments',
   'expand_memory_chunk',
+  'search_memory_tree',
   'get_my_notifications',
 ]);
 
@@ -2580,12 +2387,30 @@ export async function runRoomAgentTurn(params: {
         source: messageSource,
       });
 
-      const { count: rawCount } = await supabase
-        .from('agent_messages')
-        .select('id', { count: 'exact', head: true })
-        .eq('room_id', roomId);
-
-      shouldCompress = (rawCount ?? 0) >= 24;
+      try {
+        const [{ count: msgCount }, auditRes] = await Promise.all([
+          supabase
+            .from('agent_messages')
+            .select('id', { count: 'exact', head: true })
+            .eq('room_id', roomId)
+            .is('memory_compressed_at', null),
+          supabase
+            .from('room_audit_log')
+            .select('id, action_type, before_state, after_state')
+            .eq('room_id', roomId)
+            .is('memory_compressed_at', null)
+            .limit(40),
+        ]);
+        const auditRows = Array.isArray(auditRes?.data) ? auditRes.data : [];
+        const meaningfulAuditCount = auditRows.filter(isMeaningfulAuditEntry).length;
+        shouldCompress = (msgCount ?? 0) + meaningfulAuditCount >= MEMORY_BATCH_SIZE;
+      } catch {
+        const { count: rawCount } = await supabase
+          .from('agent_messages')
+          .select('id', { count: 'exact', head: true })
+          .eq('room_id', roomId);
+        shouldCompress = (rawCount ?? 0) >= MEMORY_BATCH_SIZE;
+      }
     }
 
     const mutated = Boolean(
@@ -2703,7 +2528,7 @@ export async function runRoomAgentTurn(params: {
       ? Promise.resolve({ data: [] as any[] })
       : supabase
           .from('memory_chunks')
-          .select('id, level, summary, covers_from, covers_until')
+          .select('id, level, title, summary, child_ids, source_event_ids, card_ids, source_kind, item_count, covers_from, covers_until')
           .eq('room_id', roomId)
           .eq('is_top', true)
           .order('covers_from', { ascending: true }),
@@ -2824,7 +2649,9 @@ export async function runRoomAgentTurn(params: {
   memoryChunks.forEach((mc: any, idx: number) => {
     const label = `M${idx + 1}`;
     memoryChunkByLabel.set(label, mc);
-    memoryLines.push(`[${label}] (L${mc.level}, ${mc.covers_from || ''}): ${mc.summary}`);
+    const titlePart = mc.title ? ` ${mc.title}:` : '';
+    const kindPart = mc.source_kind ? `, ${mc.source_kind}` : '';
+    memoryLines.push(`[${label}] (L${mc.level}${kindPart}, ${mc.covers_from || ''})${titlePart} ${mc.summary}`);
   });
 
   // Format canvas context
@@ -2961,7 +2788,7 @@ ${stickerLines.join('\n') || '(none)'}
 CARDS IN CURRENT ROOM (${cardLines.length}):
 ${cardLines.join('\n') || '(empty room)'}
 
-${memoryLines.length > 0 ? `LONG-TERM MEMORY SUMMARIES (use expand_memory_chunk if details needed):\n${memoryLines.join('\n')}\n` : ''}
+${memoryLines.length > 0 ? `LONG-TERM MEMORY SUMMARIES (use search_memory_tree or expand_memory_chunk if details needed):\n${memoryLines.join('\n')}\n` : ''}
 ${
   hasAttachment
     ? params.attachmentAlreadyInFocusedCard && focusedIdClean
@@ -2988,6 +2815,7 @@ OPERATING RULES:
 1. Be concise, accurate, and helpful. Format lists and summaries cleanly with Markdown.
 2. When referencing cards in tools, prefer K1, K2... refs from the context above. Never invent card facts not present in context or tool output.
 3. For questions that may span nested rooms or other rooms, call ${dmPersonalMode ? 'search_all_rooms or query_cards' : 'query_cards'} first.
+   - For questions about room history, past decisions, «почему так сделали», «что обсуждали про ...», start with search_memory_tree to descend the room memory pyramid top-down and save tokens. This is strictly internal — never switch UI or ask the user to open a memory map view.
 4. For destructive or wide-impact actions (delete_all_cards_in_room, deleting multiple cards, bulk operations), call the corresponding tool — it will ask the user for confirmation automatically when needed.
 5. Respect locked stickers: never claim a card inside a locked sticker was edited/deleted.
 6. Creating a ROOM vs a CARD:
@@ -3332,45 +3160,137 @@ OPERATING RULES:
         return { results };
       }
 
+      case 'search_memory_tree': {
+        const query = String(args.query || '').trim();
+        if (!query) {
+          return { error: st(userLang, 'memory.query_required') };
+        }
+        const maxBranchesRaw = Number(args.max_branches);
+        const maxBranches =
+          Number.isFinite(maxBranchesRaw) && maxBranchesRaw >= 1
+            ? Math.min(4, Math.floor(maxBranchesRaw))
+            : 2;
+
+        // Strictly internal read-only lookup: never push client_actions or open MemoryMapView.
+        const treeRes = await searchMemoryTopDown({
+          roomId,
+          query,
+          userId,
+          channel,
+          maxBranches,
+          supabase,
+        });
+
+        for (const card of treeRes.matchedCards) {
+          usedCardIdsSet.add(card.id);
+          recordUsedCard({
+            id: card.id,
+            title: card.title,
+            room_id: card.room_id,
+          });
+        }
+
+        return {
+          query: treeRes.query,
+          path: treeRes.pathNodes.map((n) => ({
+            id: n.id,
+            level: n.level,
+            title: n.title,
+            summary: n.summary,
+            source_kind: n.source_kind,
+            covers_from: n.covers_from,
+            covers_until: n.covers_until,
+            card_ids: n.card_ids,
+            similarity: n.similarity,
+          })),
+          leaf_messages: treeRes.leafMessages.map((m) => ({
+            role:
+              m.role === 'assistant'
+                ? st(userLang, 'memory.role_assistant')
+                : st(userLang, 'memory.role_user'),
+            content: m.content,
+            attachment: m.attachment_description || null,
+            created_at: m.created_at,
+          })),
+          leaf_events: treeRes.leafEvents,
+          matched_cards: treeRes.matchedCards,
+        };
+      }
+
       case 'expand_memory_chunk': {
         const label = String(args.chunk_label || '').trim().toUpperCase();
         const mc = memoryChunkByLabel.get(label);
         if (!mc) return { error: st(userLang, 'memory.no_such_summary') };
         usedMemoryChunkLabelsSet.add(label);
 
+        const linkedCardIds: string[] = Array.isArray(mc.card_ids) ? mc.card_ids : [];
+
         if (mc.level > 1 && Array.isArray(mc.child_ids) && mc.child_ids.length > 0) {
           const { data: childChunks } = await supabase
             .from('memory_chunks')
-            .select('id, level, summary, covers_from, covers_until')
+            .select('id, level, title, summary, source_kind, card_ids, source_event_ids, covers_from, covers_until')
             .in('id', mc.child_ids)
             .order('covers_from', { ascending: true });
           return {
             label,
             level: mc.level,
+            title: mc.title || null,
+            card_ids: linkedCardIds,
             children: childChunks || [],
           };
         }
 
         const childIds: string[] = Array.isArray(mc.child_ids) ? mc.child_ids : [];
-        let msgsQuery = supabase
-          .from('agent_messages')
-          .select('role, content, attachment_description, created_at')
-          .eq('room_id', roomId)
-          .order('created_at', { ascending: true });
-        if (childIds.length > 0) {
-          msgsQuery = msgsQuery.in('id', childIds);
-        } else if (mc.covers_from && mc.covers_until) {
-          msgsQuery = msgsQuery.gte('created_at', mc.covers_from).lte('created_at', mc.covers_until);
-        }
-        const { data: msgs } = await msgsQuery.limit(30);
+        const sourceEventIds: string[] = Array.isArray(mc.source_event_ids) ? mc.source_event_ids : [];
+
+        const msgsPromise =
+          childIds.length > 0 || (mc.covers_from && mc.covers_until && sourceEventIds.length === 0)
+            ? (() => {
+                let msgsQuery = supabase
+                  .from('agent_messages')
+                  .select('role, content, attachment_description, created_at')
+                  .eq('room_id', roomId)
+                  .order('created_at', { ascending: true });
+                if (childIds.length > 0) {
+                  msgsQuery = msgsQuery.in('id', childIds);
+                } else if (mc.covers_from && mc.covers_until) {
+                  msgsQuery = msgsQuery.gte('created_at', mc.covers_from).lte('created_at', mc.covers_until);
+                }
+                return msgsQuery.limit(30);
+              })()
+            : Promise.resolve({ data: [] as any[] });
+
+        const eventsPromise =
+          sourceEventIds.length > 0
+            ? supabase
+                .from('room_audit_log')
+                .select('id, card_id, action_type, actor_id, source, before_state, after_state, created_at')
+                .in('id', sourceEventIds)
+                .order('created_at', { ascending: true })
+                .limit(30)
+            : Promise.resolve({ data: [] as any[] });
+
+        const [msgsRes, eventsRes] = await Promise.all([msgsPromise, eventsPromise]);
         return {
           label,
           level: mc.level,
-          messages: (msgs || []).map((m: any) => ({
+          title: mc.title || null,
+          source_kind: mc.source_kind || null,
+          card_ids: linkedCardIds,
+          messages: (msgsRes?.data || []).map((m: any) => ({
             role: m.role === 'assistant' ? st(userLang, 'memory.role_assistant') : st(userLang, 'memory.role_user'),
             content: m.content,
             attachment: m.attachment_description || null,
             created_at: m.created_at,
+          })),
+          events: (eventsRes?.data || []).map((ev: any) => ({
+            id: ev.id,
+            action_type: ev.action_type,
+            card_id: ev.card_id || null,
+            source: ev.source || null,
+            before_state: ev.before_state || null,
+            after_state: ev.after_state || null,
+            created_at: ev.created_at,
           })),
         };
       }

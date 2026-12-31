@@ -57,6 +57,11 @@ import {
   runRoomAgentTurn,
   triggerCompression,
 } from './server/services/agentCore';
+import {
+  backfillMemoryChunkEmbeddings,
+  getRoomMemoryBufferStatus,
+  searchMemoryTopDown,
+} from './server/services/memoryService';
 import { createTelegramRouter } from './server/telegram/routes';
 
 async function startServer() {
@@ -2290,6 +2295,123 @@ async function startServer() {
       console.error('DELETE /api/profile/avatar error:', err);
       const errLang = await getUserLang((req as any).user?.id);
       return res.status(500).json({ error: st(errLang, 'error.avatar_delete_failed') });
+    }
+  });
+
+  const MEMORY_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+  // Room Memory 2.0: Buffer status (viewers and editors)
+  app.get('/api/rooms/:roomId/memory/status', async (req, res) => {
+    try {
+      const auth = await requireUser(req, res);
+      if (!auth) return;
+      const { user, supabase } = auth;
+      const reqLang = await getUserLang(user.id);
+      const roomId = String(req.params.roomId || '').trim();
+      if (!MEMORY_UUID_RE.test(roomId)) {
+        return res.status(400).json({ error: st(reqLang, 'memory.invalid_room_id') });
+      }
+
+      const { data: hasAccess, error: accessErr } = await supabase.rpc('user_has_room_access', {
+        target_room_id: roomId,
+        uid: user.id,
+      });
+      if (accessErr || !hasAccess) {
+        return res.status(403).json({ error: st(reqLang, 'error.forbidden_room') });
+      }
+
+      const status = await getRoomMemoryBufferStatus(roomId, supabase);
+      return res.json(status);
+    } catch (err: any) {
+      console.error('GET /api/rooms/:roomId/memory/status error:', err);
+      return res.status(500).json({ error: err?.message || 'Failed to load memory status' });
+    }
+  });
+
+  // Room Memory 2.0: Backfill missing embeddings + forced compression (editors only)
+  app.post('/api/rooms/:roomId/memory/compress', async (req, res) => {
+    try {
+      const auth = await requireUser(req, res);
+      if (!auth) return;
+      const { user, supabase } = auth;
+      const reqLang = await getUserLang(user.id);
+      const roomId = String(req.params.roomId || '').trim();
+      if (!MEMORY_UUID_RE.test(roomId)) {
+        return res.status(400).json({ error: st(reqLang, 'memory.invalid_room_id') });
+      }
+
+      const { data: canEdit, error: permErr } = await supabase.rpc('user_can_edit_room', {
+        target_room_id: roomId,
+        uid: user.id,
+      });
+      if (permErr || canEdit !== true) {
+        return res.status(403).json({ error: st(reqLang, 'error.forbidden_room_edit') });
+      }
+
+      const backfill = await backfillMemoryChunkEmbeddings(roomId, 10, user.id, 'web', supabase);
+      const compression = await triggerCompression(roomId, user.id, 'web', {
+        force: true,
+        supabase,
+      });
+      const status = await getRoomMemoryBufferStatus(roomId, supabase);
+
+      return res.json({
+        ok: compression.ok,
+        locked: compression.locked,
+        backfill,
+        compression,
+        status,
+      });
+    } catch (err: any) {
+      console.error('POST /api/rooms/:roomId/memory/compress error:', err);
+      return res.status(500).json({ error: err?.message || 'Failed to compress room memory' });
+    }
+  });
+
+  // Room Memory 2.0: Top-down hierarchical search (viewers and editors)
+  app.post('/api/rooms/:roomId/memory/search', async (req, res) => {
+    try {
+      const auth = await requireUser(req, res);
+      if (!auth) return;
+      const { user, supabase } = auth;
+      const reqLang = await getUserLang(user.id);
+      const roomId = String(req.params.roomId || '').trim();
+      if (!MEMORY_UUID_RE.test(roomId)) {
+        return res.status(400).json({ error: st(reqLang, 'memory.invalid_room_id') });
+      }
+
+      const { data: hasAccess, error: accessErr } = await supabase.rpc('user_has_room_access', {
+        target_room_id: roomId,
+        uid: user.id,
+      });
+      if (accessErr || !hasAccess) {
+        return res.status(403).json({ error: st(reqLang, 'error.forbidden_room') });
+      }
+
+      const rawQuery = typeof req.body?.query === 'string' ? req.body.query.trim() : '';
+      if (!rawQuery) {
+        return res.status(400).json({ error: st(reqLang, 'memory.query_required') });
+      }
+      const query = rawQuery.slice(0, 500);
+      const maxBranchesRaw = Number(req.body?.maxBranches);
+      const maxBranches =
+        Number.isFinite(maxBranchesRaw) && maxBranchesRaw >= 1
+          ? Math.min(5, Math.floor(maxBranchesRaw))
+          : 2;
+
+      const result = await searchMemoryTopDown({
+        roomId,
+        query,
+        userId: user.id,
+        channel: 'web',
+        maxBranches,
+        supabase,
+      });
+
+      return res.json(result);
+    } catch (err: any) {
+      console.error('POST /api/rooms/:roomId/memory/search error:', err);
+      return res.status(500).json({ error: err?.message || 'Failed to search room memory' });
     }
   });
 

@@ -358,6 +358,8 @@ export const ru: TranslationDict = {
   'memory.no_access': 'нет доступа к данной сводке',
   'memory.role_assistant': 'Ассистент',
   'memory.role_user': 'Пользователь',
+  'memory.query_required': 'Введите вопрос для поиска по памяти.',
+  'memory.invalid_room_id': 'Некорректный идентификатор комнаты.',
 
   // Group & Merge
   'group.min_two': 'Для группировки в комнату нужно указать хотя бы две карточки.',

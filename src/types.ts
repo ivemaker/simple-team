@@ -232,9 +232,16 @@ export interface MemoryChunk {
   id: string;
   room_id: string;
   level: number;
+  title?: string | null;
   summary: string;
   summary_translations?: Record<string, string> | null;
   child_ids: string[];
+  source_event_ids?: string[] | null;
+  card_ids?: string[] | null;
+  source_kind?: 'messages' | 'activity' | 'mixed' | 'rollup' | string | null;
+  item_count?: number | null;
+  has_embedding?: boolean;
+  embedding?: number[] | string | null;
   covers_from?: string | null;
   covers_until?: string | null;
   is_top: boolean;

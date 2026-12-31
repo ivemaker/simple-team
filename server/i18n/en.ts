@@ -358,6 +358,8 @@ export const en: TranslationDict = {
   'memory.no_access': 'no access to this summary',
   'memory.role_assistant': 'Assistant',
   'memory.role_user': 'User',
+  'memory.query_required': 'Please enter a query to search memory.',
+  'memory.invalid_room_id': 'Invalid room ID.',
 
   // Group & Merge
   'group.min_two': 'To group cards into a room, specify at least two cards.',

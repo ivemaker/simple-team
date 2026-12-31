@@ -350,6 +350,7 @@ export default function App() {
           initialRoomId={memoryMapRoom.roomId}
           initialRoomTitle={memoryMapRoom.roomTitle}
           userId={session?.user?.id}
+          sessionToken={session?.access_token}
           isOfflineDemo={offlineDemo}
           onClose={() => setMemoryMapRoom(null)}
           onNavigateToCanvasCard={(cardId, roomId) => {
