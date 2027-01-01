@@ -26,6 +26,7 @@ import {
   isInsideTelegramMiniApp,
   isSyntheticTelegramEmail,
 } from './utils/telegramWebApp';
+import { preloadTelegramBotUsername } from './utils/shareLink';
 
 export default function App() {
   const [session, setSession] = useState<Session | null>(null);
@@ -48,6 +49,10 @@ export default function App() {
   const lastSyncedRealEmailRef = useRef<string | null>(null);
   const handledStartParamRef = useRef(false);
   const serverStartParamRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    void preloadTelegramBotUsername();
+  }, []);
 
   useEffect(() => {
     if (!isInsideTelegramMiniApp()) return;

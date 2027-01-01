@@ -2,7 +2,12 @@ import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import { X, UserPlus, Users, AlertCircle, Check, Loader2, Trash2, Shield, Eye, Edit3, Link as LinkIcon } from 'lucide-react';
 import { getSupabase } from '../lib/supabase';
-import { buildRoomLink, copyTextToClipboard } from '../lib/roomLinks';
+import { copyTextToClipboard } from '../lib/roomLinks';
+import {
+  buildDefaultShareLink,
+  getCachedBotUsername,
+  preloadTelegramBotUsername,
+} from '../utils/shareLink';
 import { parseCardContent } from '../utils/cardMetadata';
 import { translateDbError } from '../i18n/dbErrors';
 import { RoomMemberInfo } from '../types';
@@ -275,11 +280,17 @@ export const ShareRoomModal: React.FC<ShareRoomModalProps> = ({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isOpen, onClose, revokeConfirmItem, showChatWarning]);
 
+  useEffect(() => {
+    if (isOpen && !getCachedBotUsername()) {
+      void preloadTelegramBotUsername();
+    }
+  }, [isOpen]);
+
   if (!isOpen) return null;
 
   const handleCopyRoomLink = async () => {
     if (!currentRoomId) return;
-    const url = buildRoomLink(currentRoomId);
+    const url = buildDefaultShareLink({ roomId: currentRoomId });
     const copied = await copyTextToClipboard(url);
     if (copied) {
       onShowToast?.(t('roomLinks.linkCopied'));

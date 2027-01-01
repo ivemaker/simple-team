@@ -63,13 +63,13 @@ import {
   updateFavoriteSortOrder,
 } from '../lib/favoritesService';
 import {
-  buildRoomLink,
   clearPendingRoomLink,
   consumePendingRoomLink,
   copyTextToClipboard,
   parseRoomLinkFromUrl,
   removeCardParamFromUrl,
 } from '../lib/roomLinks';
+import { buildDefaultShareLink } from '../utils/shareLink';
 import { FavoritesPanel } from './FavoritesPanel';
 import { resolveRoomBreadcrumbs } from '../utils/roomHierarchy';
 import { displayRootTitle } from '../utils/displayRootTitle';
@@ -8741,7 +8741,7 @@ export const Canvas: React.FC<CanvasProps> = ({
       if (!card?.id) return;
       const targetRoomId = card.room_id || currentRoomIdRef.current;
       if (!targetRoomId) return;
-      const url = buildRoomLink(targetRoomId, card.id);
+      const url = buildDefaultShareLink({ roomId: targetRoomId, cardId: card.id });
       const copied = await copyTextToClipboard(url);
       if (copied) {
         showToast(t('roomLinks.linkCopied'));
@@ -8886,48 +8886,69 @@ export const Canvas: React.FC<CanvasProps> = ({
     if (!initialFocusTarget) return;
     const { cardId, roomId } = initialFocusTarget;
 
-    if (roomId && roomId !== currentRoomId) {
+    const isSameRoom = Boolean(roomId && roomId === currentRoomIdRef.current);
+
+    if (roomId && !isSameRoom) {
+      if (cardId) {
+        pendingLinkCardRef.current = { roomId, cardId };
+      }
       switchToRoom(roomId, false);
+      onClearInitialFocusTarget?.();
+      return;
     }
 
     if (cardId) {
       if (isOfflineDemo) {
-        const card = offlineCardsRef.current.find((c) => c.id === cardId);
+        const card = offlineCardsRef.current.find((c) => c.id === cardId && !c.deleted_at);
         if (card) {
-          pendingCardFocusRef.current = card;
-          pendingHighlightCardIdRef.current = card.id;
-          if (currentRoomId === roomId) {
-            requestAnimationFrame(() => {
-              handleFocusOnCard(card);
-              void flashCardAfterFocus(card.id, { selectAfter: true });
-            });
-          }
+          requestAnimationFrame(() => {
+            if (currentRoomIdRef.current !== roomId) return;
+            handleFocusOnCard(card);
+            void flashCardAfterFocus(card.id, { selectAfter: true });
+          });
+        } else {
+          showToast(t('roomLinks.cardNotFound'));
         }
       } else {
-        const supabase = getSupabase();
-        if (supabase) {
-          supabase
-            .from('cards')
-            .select(CARD_COLUMNS)
-            .eq('id', cardId)
-            .maybeSingle()
-            .then(({ data }) => {
-              if (data) {
-                pendingCardFocusRef.current = data;
-                pendingHighlightCardIdRef.current = data.id;
-                if (currentRoomId === roomId) {
-                  requestAnimationFrame(() => {
-                    handleFocusOnCard(data);
-                    void flashCardAfterFocus(data.id, { selectAfter: true });
-                  });
+        const localCard = effectiveCardsRef.current.find((c) => c.id === cardId && !c.deleted_at);
+        if (localCard) {
+          requestAnimationFrame(() => {
+            if (currentRoomIdRef.current !== roomId) return;
+            handleFocusOnCard(localCard);
+            void flashCardAfterFocus(localCard.id, { selectAfter: true });
+          });
+        } else {
+          pendingLinkCardRef.current = { roomId, cardId };
+          const supabase = getSupabase();
+          if (supabase) {
+            supabase
+              .from('cards')
+              .select(CARD_COLUMNS)
+              .eq('id', cardId)
+              .is('deleted_at', null)
+              .maybeSingle()
+              .then(({ data }) => {
+                if (!data) {
+                  if (pendingLinkCardRef.current?.cardId === cardId) {
+                    pendingLinkCardRef.current = null;
+                  }
+                  showToast(t('roomLinks.cardNotFound'));
+                  return;
                 }
-              }
-            });
+                if (currentRoomIdRef.current !== roomId) return;
+                pendingLinkCardRef.current = null;
+                requestAnimationFrame(() => {
+                  if (currentRoomIdRef.current !== roomId) return;
+                  handleFocusOnCard(data);
+                  void flashCardAfterFocus(data.id, { selectAfter: true });
+                });
+              });
+          }
         }
       }
     }
     onClearInitialFocusTarget?.();
-  }, [initialFocusTarget, currentRoomId, isOfflineDemo, handleFocusOnCard, flashCardAfterFocus, applyRoomCamera, onClearInitialFocusTarget]);
+  }, [initialFocusTarget, currentRoomId, isOfflineDemo, handleFocusOnCard, flashCardAfterFocus, onClearInitialFocusTarget, showToast, t]);
 
   useEffect(() => {
     if (!initialOpenTasks) return;

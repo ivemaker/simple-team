@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.23.4] — Ссылки «Поделиться» по умолчанию ведут в Telegram Mini App
+
+### Патч 0.23.4
+- Поднята версия клиента в `src/version.ts` до `'0.23.4'`.
+- **Публичный кэшируемый эндпоинт `GET /api/telegram/public-info` (`server/telegram/routes.ts`):**
+  - возвращает только проверенный `{ botUsername: string | null }` из `getBotInfoCached()` (без секретов, заголовок `Cache-Control: public, max-age=300`), чтобы ссылки Mini App работали сразу даже без привязки Telegram и открытия профиля.
+- **Единый хелпер ссылок (`src/utils/shareLink.ts`):**
+  - кэширует `botUsername` при старте `App.tsx` (с дозаписью из `/api/telegram/status` в `ProfileModal.tsx`);
+  - функция `buildDefaultShareLink({ roomId, cardId, view, botUsername, lang })` при известном `botUsername` генерирует `https://t.me/<botUsername>/app?startapp=r_<32hex>` / `c_<32hex>` / `tasks`, а при временной недоступности безопасно откатывается на веб-ссылку `buildRoomLink` (оставлена в коде нетронутой).
+- **Перевод всех точек копирования ссылок:**
+  - `ShareRoomModal.tsx` (ссылка на комнату), `Canvas.tsx` (`handleCopyCardLink`, обслуживающий `CardItem.tsx`, `StickerItem.tsx` и `FloatingSelectionMenu.tsx` для карточек и стикеров) переведены на `buildDefaultShareLink(...)`;
+  - кнопка «Открыть в браузере» в `ProfileModal.tsx` сохранена без изменений (`window.location.origin`).
+- **Надёжный переход к стикеру/карточке по `startapp=c_<32hex>` (`src/components/Canvas.tsx`):**
+  - убрана гонка устаревшего замыкания `currentRoomId` в `initialFocusTarget` при переключении в комнату с карточкой или стикером (`pendingLinkCardRef` + `currentRoomIdRef.current`, фильтр удалённых карточек и честный тост `cardNotFound`).
+- **Тесты:** добавлен `src/__tests__/shareLink.test.ts` (Mini App URL для комнаты/карточки/стикера, лимит `startapp <= 64`, откат на `buildRoomLink`, кэширование `preloadTelegramBotUsername`).
+
+#### Для соцсетей / релиза
+- В SimpleTeam 0.23.4 все кнопки копирования ссылок на комнаты, карточки и стикеры теперь по умолчанию создают прямые ссылки в Telegram Mini App (`t.me/<bot>/app?startapp=...`) — они мгновенно открываются в нужном месте доски с телефона и десктопа, с автоматическим откатом на веб-ссылку, если бот временно недоступен.
+
 ## [0.23.3] — Фикс реальных колонок Supabase (`user_id`, `storage_path`) и видимость ошибок в компрессии памяти
 
 ### Патч 0.23.3

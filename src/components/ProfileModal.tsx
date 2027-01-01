@@ -38,6 +38,7 @@ import {
   isSyntheticTelegramEmail,
   openExternalLinkFromMiniApp,
 } from '../utils/telegramWebApp';
+import { setCachedBotUsername } from '../utils/shareLink';
 
 interface ProfileModalProps {
   isOpen: boolean;
@@ -198,6 +199,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
       if (!res.ok) {
         throw new Error(data?.error || t('profile.telegramError'));
       }
+      setCachedBotUsername(data.botUsername ?? null);
       setTgStatus({
         linked: Boolean(data.linked),
         username: data.username ?? null,

@@ -609,6 +609,19 @@ export function createTelegramRouter(): Router {
     }
   });
 
+  router.get('/api/telegram/public-info', async (_req, res) => {
+    res.set('Cache-Control', 'public, max-age=300');
+    try {
+      const botInfo = await getBotInfoCached();
+      const rawUsername = typeof botInfo?.username === 'string' ? botInfo.username.trim().replace(/^@/, '') : '';
+      const botUsername = /^[A-Za-z0-9_]{3,64}$/.test(rawUsername) ? rawUsername : null;
+      return res.json({ botUsername });
+    } catch (err: any) {
+      console.warn('GET /api/telegram/public-info warning:', err?.message || err);
+      return res.json({ botUsername: null });
+    }
+  });
+
   router.get('/api/telegram/status', async (req, res) => {
     try {
       const auth = await requireUser(req, res);
